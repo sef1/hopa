@@ -1,0 +1,222 @@
+#!/usr/bin/env python3
+"""Offline tests for skill_v1 + hook. Evidence classes printed separately: RECORDED (real Settings-home screen and real
+scores from the 29 Nov P5 run, obs02) and SYNTHETIC (hand-built, labelled). No device, no scorer, no network."""
+import json, os, unittest
+import skill_v1 as s
+import skill_v1_hook as h
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+REC = json.load(open(os.path.join(HERE, "obs02_recs.json")))
+RANK = json.loads(open(os.path.join(HERE, "rank_step_obs02.jsonl")).readline())["rank"]
+
+def recorded_screen():
+    """RECORDED: real Settings home rows, refs and scores. Candidates: the 9 node refs the scorer saw, then the 7 fixed rows
+    in p3 FIXED_IDS order, then finish (rule-only, NEG when no forced tier)."""
+    refs = RANK["refs"]
+    texts = [r[0] for r in REC["recs"]]
+    by = {"i%d" % i: r for i, r in enumerate(REC["recs"])}
+    rows = [dict(text=by[ref][0], ref=ref, cls=by[ref][2], bounds=by[ref][3], uid=by[ref][6]) for ref in refs]
+    cands = [dict(kind="node", ref=ref) for ref in refs]
+    for sid in ("scroll:up", "scroll:down", "scroll:left", "scroll:right"):
+        cands.append(dict(kind="scroll", id=sid))
+    cands += [dict(kind="back", id="back"), dict(kind="home", id="home"), dict(kind="open_app", id="open_app"), dict(kind="finish", id="finish")]
+    scores = list(RANK["inputs"]["cands"] and RANK["scores"]) + [s.NEG]
+    return rows, cands, scores
+
+def syn(texts, start=0):
+    return [dict(text=t, ref="i%d" % (start + i)) for i, t in enumerate(texts)]
+
+def syn_cands(n_nodes, with_scroll=True, with_finish=True):
+    c = [dict(kind="node", ref="i%d" % i) for i in range(n_nodes)]
+    if with_scroll:
+        c += [dict(kind="scroll", id="scroll:up"), dict(kind="scroll", id="scroll:down")]
+    c += [dict(kind="back", id="back")]
+    if with_finish:
+        c += [dict(kind="finish", id="finish")]
+    return c
+
+class Recorded(unittest.TestCase):
+    def test_recorded_brightness_case_promotes_scroll_down(self):
+        rows, cands, scores = recorded_screen()
+        self.assertEqual(len(cands), len(scores))
+        t = s.Tracker()
+        dec = s.decide_v1("Set the screen brightness to max", cands, rows, [], t, "SIG")
+        self.assertEqual(cands[dec["promote"]["index"]]["id"], "scroll:down")
+        out = s.apply_v1(list(scores), dec)
+        best = max(range(len(out)), key=lambda k: out[k])
+        self.assertEqual(cands[best].get("id"), "scroll:down")
+        self.assertEqual(out[-1], s.NEG)                    # finish untouched (still NEG, never un-vetoed)
+
+    def test_recorded_no_scroll_when_goal_visible(self):
+        rows, cands, scores = recorded_screen()
+        dec = s.decide_v1("Open Battery settings", cands, rows, [], s.Tracker(), "SIG")
+        self.assertIsNone(dec["promote"])
+        self.assertEqual(s.apply_v1(list(scores), dec), scores)
+
+    def test_recorded_wifi_goal_inert_in_hook(self):
+        rows, cands, scores = recorded_screen()
+        req = dict(candidates=cands)
+        out, rec = h.v1_hook("Turn wifi off.", req, list(scores), rows, None, s.Tracker(), "SIG", 0,
+                             toggle_status="ok", env={"HOPA_SKILLS_V1": "1"})
+        self.assertEqual(out, scores); self.assertIn("skill_v0", rec["status"])
+
+    def test_hook_off_without_flag(self):
+        rows, cands, scores = recorded_screen()
+        out, rec = h.v1_hook("Set the screen brightness to max", dict(candidates=cands), list(scores), rows, None,
+                             s.Tracker(), "SIG", 0, env={})
+        self.assertEqual(out, scores); self.assertEqual(rec["status"], "off")
+
+    def test_hook_on_changes_scores_for_non_toggle(self):
+        rows, cands, scores = recorded_screen()
+        out, rec = h.v1_hook("Set the screen brightness to max", dict(candidates=cands), list(scores), rows, None,
+                             s.Tracker(), "SIG", 0, env={"HOPA_SKILLS_V1": "1"})
+        self.assertNotEqual(out, scores)
+
+    def test_forced_tier_untouched(self):
+        # p3 forced finish tier: everything NEG except finish at 1e9. v1 must not change it.
+        rows, cands, _ = recorded_screen()
+        scores = [s.NEG] * len(cands); scores[-1] = 1e9
+        dec = s.decide_v1("Set the screen brightness to max", cands, rows, [], s.Tracker(), "SIG")
+        out = s.apply_v1(list(scores), dec)
+        self.assertEqual(out, scores)
+        self.assertNotIn(len(cands) - 1, dec["overrides"])  # finish never vetoed (cap must end the episode)
+
+class Synthetic(unittest.TestCase):
+    def test_tokens_verb_target(self):
+        self.assertEqual(s.goal_verb("Delete the note named Budget"), "delete")
+        self.assertEqual(s.goal_verb("Create a folder called X"), "create")
+        self.assertEqual(s.goal_verb("Open the clock"), "other")
+        self.assertEqual(s.named_target("Delete the note named Budget."), "Budget")
+        self.assertEqual(s.named_target('Delete the file "report.txt" from Files'), "report.txt")
+        self.assertIsNone(s.named_target("Delete the newest note in Markor"))
+
+    def test_dialog_delete(self):
+        c = syn_cands(2, with_scroll=False)
+        r = syn(["Cancel", "Delete"])
+        ov, _, info = s.dialog_policy("Delete the note named Budget", ["Delete note Budget?"], r, c)
+        self.assertEqual(set(ov), {0}); self.assertFalse(info["wrong_target"])
+
+    def test_dialog_unrelated_destructive(self):
+        c = syn_cands(2, with_scroll=False)
+        r = syn(["Cancel", "Delete"])
+        ov, _, info = s.dialog_policy("Delete the note named Budget", ["Delete all data and reset?"], r, c)
+        self.assertEqual(set(ov), {1}); self.assertTrue(info["wrong_target"])
+
+    def test_dialog_create_and_abstain(self):
+        c = syn_cands(2, with_scroll=False)
+        r = syn(["Discard", "Save"])
+        self.assertEqual(set(s.dialog_policy("Create a folder named X", ["Save changes?"], r, c)[0]), {0})
+        self.assertEqual(s.dialog_policy("Open the clock", ["Hi"], r, c)[0], {})
+        self.assertEqual(s.dialog_policy("Delete X", [], r, c)[0], {})
+
+    def test_delete_verify(self):
+        gone, present = syn(["Ideas"]), syn(["Budget", "Ideas"])
+        self.assertEqual(s.delete_verify("Budget", present, [])["state"], "not_holds")
+        self.assertEqual(s.delete_verify("Budget", gone, [])["state"], "holds")
+        self.assertEqual(s.delete_verify("Budget", gone, ["Delete?"])["state"], "unknown")
+        self.assertEqual(s.delete_verify("Budget", [], [])["state"], "unknown")
+        self.assertEqual(s.delete_verify("", gone, [])["state"], "unknown")
+        self.assertEqual(s.delete_verify("Budget", gone, [], list_screen_ok=False)["state"], "unknown")
+
+    def test_delete_finish_promoted_only_when_verified_and_never_vetoed(self):
+        c = syn_cands(2, with_scroll=False)
+        fin = len(c) - 1
+        d = s.decide_v1("Delete the note named Budget", c, syn(["Budget", "Ideas"]), [], s.Tracker(), "S")
+        self.assertIsNone(d["promote"]); self.assertNotIn(fin, d["overrides"])
+        d2 = s.decide_v1("Delete the note named Budget", c, syn(["Ideas", "Todo"]), [], s.Tracker(), "S")
+        self.assertEqual(d2["promote"]["index"], fin)
+        sc = [-5.0, -6.0, -7.0, s.NEG]
+        self.assertEqual(s.apply_v1(sc, d2)[fin], s.NEG)   # finish was NEG (no forced tier): not resurrected
+
+    def test_finish_promote_when_p3_made_finish_available(self):
+        c = syn_cands(2, with_scroll=False); fin = len(c) - 1
+        d = s.decide_v1("Delete the note named Budget", c, syn(["Ideas"]), [], s.Tracker(), "S")
+        out = s.apply_v1([-5.0, -6.0, -7.0, 2e9], d)
+        self.assertEqual(out[fin], 2e9)                     # max(): never lowers a forced tier
+
+    def test_scroll_cap_vetoes_scrolls(self):
+        c = syn_cands(1)
+        d = s.decide_v1("Set display brightness", c, syn(["Sound"]), [], s.Tracker(), "S", scrolls_used=s.MAX_SCROLLS)
+        self.assertEqual({c[k]["kind"] for k in d["overrides"]}, {"scroll"}); self.assertIsNone(d["promote"])
+
+    def test_no_scroll_promote_on_launcher(self):
+        c = syn_cands(1)
+        d = s.decide_v1("Run the stopwatch.", c, syn(["Phone", "Messages"]), [], s.Tracker(), "S", foreground="com.google.android.apps.nexuslauncher/.NexusLauncherActivity")
+        self.assertIsNone(d["promote"]); self.assertEqual(d["scroll"]["status"], "inactive:launcher_foreground")
+        d2 = s.decide_v1("Run the stopwatch.", c, syn(["Phone", "Messages"]), [], s.Tracker(), "S", foreground="com.android.settings/.Settings")
+        self.assertIsNotNone(d2["promote"])
+
+    def test_scroll_needs_down_candidate(self):
+        c = [dict(kind="node", ref="i0"), dict(kind="scroll", id="scroll:up"), dict(kind="back", id="back")]
+        d = s.decide_v1("Set display brightness", c, syn(["Sound"]), [], s.Tracker(), "S")
+        self.assertIsNone(d["promote"])
+
+    def test_loop_breaker_by_label(self):
+        t = s.Tracker()
+        t.note("S1", "tap", "Network & internet"); t.note("S1", "tap", "Network & internet")
+        c = syn_cands(2, with_scroll=False)
+        r = syn(["Network & internet | Mobile, Wi-Fi", "Battery | 100%"])
+        ov, _ = s.loop_breaker(t, "S1", r, c)
+        self.assertEqual(set(ov), {0})
+        self.assertEqual(s.loop_breaker(t, "S2", r, c)[0], {})
+
+    def test_apply_never_resurrects_guard_block(self):
+        out = s.apply_v1([s.NEG, 0.1], dict(overrides={}, promote=dict(index=0, score=5e7)))
+        self.assertEqual(out[0], s.NEG)
+        out = s.apply_v1([0.0, 0.1], dict(overrides={}, promote=dict(index=0, score=5e7)))
+        self.assertEqual(out[0], 5e7)
+
+    def test_tier_order(self):
+        self.assertLess(s.SCROLL_PROMOTE, 1e8); self.assertLess(s.FINISH_PROMOTE, 1e9); self.assertLess(s.SCROLL_PROMOTE, s.FINISH_PROMOTE)
+
+class AppHint(unittest.TestCase):
+    def test_hints_dev_generic(self):
+        self.assertEqual(s.app_hint("Run the stopwatch."), "clock")
+        self.assertEqual(s.app_hint("Create a timer with 16 hours, 35 minutes. Do not start the timer."), "clock")
+        self.assertEqual(s.app_hint("What events do I have in the calendar next week?"), "simple calendar pro")
+        self.assertEqual(s.app_hint("Delete the file notes.txt from the Android filesystem."), "files")
+
+    def test_no_hint_for_unlisted_apps_or_unknown(self):
+        for g in ("Open the zorbl app", "Delete the quux named Taxi", "Frobnicate the widget.", "Turn the screen blue"):
+            self.assertIsNone(s.app_hint(g), g)
+
+    def test_original_wins_and_vocab_guard(self):
+        f = s.with_hint(lambda g: "settings" if "wifi" in g else None, lambda: ["Clock", "settings"])
+        self.assertEqual(f("Turn wifi off. stopwatch"), "settings")
+        self.assertEqual(f("Run the stopwatch."), "clock")
+        g = s.with_hint(lambda g: None, lambda: ["settings"])
+        self.assertIsNone(g("Run the stopwatch."))
+        self.assertEqual(s.with_hint(lambda g: None)("Run the stopwatch."), "clock")
+
+
+class FakeNode:
+    def __init__(self): self.x = 0
+class FakeWin:
+    def __init__(self, i, n): self.id = i; self.tree = type("T", (), {"nodes": [FakeNode() for _ in range(n)]})()
+class FakeForest:
+    """SYNTHETIC double of ForestCtx: main window 30 nodes, dialog window 5 nodes."""
+    def __init__(self, dialog=True):
+        self.windows = [FakeWin(1, 30)] + ([FakeWin(2, 5)] if dialog else [])
+        self.dialog = dialog
+    def confirm_context(self, text, cls=None, bounds=None, uid=None, window_id=None):
+        if self.dialog and text.lower() in ("delete", "cancel"):
+            return dict(status="ok", window_id=2, texts=[dict(text="Delete note Budget?")])
+        return dict(status="ok", window_id=1, texts=[dict(text="Notes")])
+
+class Hook(unittest.TestCase):
+    def test_dialog_adapter_sees_dialog_window_only(self):
+        rows = syn(["Notes", "Cancel", "Delete"])
+        self.assertEqual(h.dialog_texts_from_forest(FakeForest(True), rows), ["Delete note Budget?"])
+        self.assertEqual(h.dialog_texts_from_forest(FakeForest(False), syn(["Notes", "Battery"])), [])
+        self.assertEqual(h.dialog_texts_from_forest(FakeForest(True), syn(["Notes", "Delete"])), [])  # no cancel+confirm pair
+
+    def test_hook_dialog_delete_end_to_end(self):
+        rows = syn(["Notes", "Cancel", "Delete"]); c = syn_cands(3, with_scroll=False)
+        sc = [-9.0, -4.0, -5.0, -6.0, s.NEG]
+        out, rec = h.v1_hook("Delete the note named Budget", dict(candidates=c), list(sc), rows, FakeForest(True),
+                             s.Tracker(), "S", 0, env={"HOPA_SKILLS_V1": "1"})
+        self.assertEqual(out[1], s.NEG)           # Cancel vetoed
+        self.assertGreater(out[2], s.NEG / 2)     # Delete still available
+
+if __name__ == "__main__":
+    unittest.main(verbosity=1)

@@ -1,0 +1,58 @@
+"""[P6: P5 agent + skill_v1 (flagged). NEW FILE; originals unchanged. DRAFT: imports android_world, cannot run offline here.]
+Order inside _rank: P5 (ranker + p3 tiers + p4 guard + skill_v0) then skill_v1 if HOPA_SKILLS_V1=1.
+HOPA_SKILLS_ALL_OFF=1 skips skill_v0 as well (scorer-alone column)."""
+import os, sys
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import aw_agent_p5 as p5
+import p4_set_toggle as st
+import skill_v1_hook as hook
+import skill_v1 as v1
+from p4_context import ForestCtx
+
+
+class HopaAWAgentP6(p5.HopaAWAgentP5):
+    def step(self, goal):
+        self.tracker = v1.Tracker()
+        if not hook.enabled():
+            return super().step(goal)
+        import goal_rules
+        orig = goal_rules.app_for_goal
+        goal_rules.app_for_goal = v1.with_hint(orig, getattr(goal_rules, '_vocab', None))   # controller column only
+        try:
+            return super().step(goal)
+        finally:
+            goal_rules.app_for_goal = orig
+
+    def _rank(self, req):
+        if os.environ.get('HOPA_SKILLS_ALL_OFF') == '1':
+            import aw_agent_p4 as p4
+            scores = p4.HopaAWAgentP4._rank(self, req)          # ranker + p3 + p4 guard only
+            if self.rank_log:
+                self.rank_log[-1]['skills'] = 'all_off'
+            return scores
+        scores = super()._rank(req)                              # + skill_v0
+        forest = getattr(self.dev, 'last_forest', None)
+        forest_ctx = ForestCtx(forest) if forest is not None else None
+        nodes = self._nodes(req)
+        for c in req['candidates']:
+            if c['kind'] != 'node':
+                continue
+            e = self.dev.els[int(c['ref'][1:])]
+            b = e.bbox_pixels
+            rec = (e.metadata or {}).get('rec') or []
+            nodes[c['ref']].update(bounds=[b.x_min, b.y_min, b.x_max, b.y_max] if b else None,
+                                   cls=(e.class_name or '').split('.')[-1], uid=rec[6] if len(rec) > 6 else None)
+        rows = p5.rows_from_nodes(nodes)
+        sigs = list(self.dev.sigs)
+        sig = sigs[-1] if sigs else None
+        if len(sigs) >= 2 and self.state.last_action_kind:
+            self.tracker.note(sigs[-2], self.state.last_action_kind, self.state.last_tap_label)
+        scrolls_used = sum(1 for a in self.dev.prior if a.get('action_type') == 'scroll')
+        scores, rec = hook.v1_hook(req['goal'], req, scores, rows, forest_ctx, self.tracker, sig, scrolls_used,
+                                   toggle_status=st.parse_goal(req['goal'])['status'],
+                                   foreground=self.dev.foreground())
+        if self.state.coverage:
+            self.state.coverage[-1]['skill_v1'] = rec
+        if self.rank_log:
+            self.rank_log[-1]['skill_v1'] = rec
+        return scores
