@@ -34,20 +34,20 @@ Flags switch layers off, so you can measure the ranker alone and the ranker with
   apps/awbridge is the only app added to that tree.
 - The agent loop, device bridge design and on-device scoring path are HOPA's. This branch adds the AndroidWorld harness, wrapper and rule layers.
 
-## What is in this folder, and what is not
+## What is in this folder
 
-In this branch: the agent classes (`aw_agent_p3_fix1.py` base, `aw_agent_p4.py`, `aw_agent_p5.py`, `aw_agent_p6.py` on top), the rule layers, the
-scorer client, goal rules, the RPC bridge (`hopa_rpc.py`), the Kotlin bridge (apps/awbridge) and the offline tests.
+- Agent classes: `aw_agent_p3_fix1.py` (base), `aw_agent_p4.py`, `aw_agent_p5.py`, `aw_agent_p6.py` on top. Each layer subclasses the one below.
+- Rule layers, scorer client, goal rules, candidate builder, settle guard, the RPC bridge (`hopa_rpc.py`).
+- `train_prep/shared_policy.py`: builds the model's input strings the same way as in training. The agent imports it from the `train_prep/` folder next to it.
+- `scorer_server/`: C++ source and build notes for the scorer process (GGUF, CPU).
+- `convert/export_onnx.py`: first step of turning the checkpoint into a GGUF.
+- `run_task.py`: runs one AndroidWorld task.
+- apps/awbridge: the Kotlin loop (built inside an upstream HOPA checkout).
+- Offline tests.
 
-Not in this branch (you need these to run live; we have not published them, and there is no download link yet):
-
-- `train_prep/shared_policy.py`, the function that builds the model's input strings exactly as in training. `aw_agent_p3_fix1.py` imports it from a
-  `train_prep/` folder next to it. Without it the agent classes do not run.
-- `scorer_server`, the small program that `scorer_client.py` starts. It reads one line per step on stdin and answers `OK <ms> <trimmed> <prefix_tokens> <scores...>`.
-  It serves a GGUF conversion of the checkpoint. Our live runs used a float32 GGUF.
-- A run script that creates the AndroidWorld environment and the agent. The calls are shown below.
-
-Treat the live path as "read and adapt", not "clone and run", until those pieces are published. The offline tests below do run from this branch.
+Still missing, stated plainly
+- The ONNX-to-GGUF converter (a non-public colleague project). Use the published GGUF instead; see "Get the GGUF".
+- `run_task.py` was written from our live driver but was not run in this exact form. The import chain of `aw_agent_p6` was checked with stubbed AndroidWorld modules (it imports with `train_prep/` in place); a real emulator run from this branch was not.
 
 ## Prerequisites
 
@@ -55,8 +55,8 @@ Treat the live path as "read and adapt", not "clone and run", until those pieces
    describes (an AVD, with the AndroidWorld apps installed). Version used: not recorded in this branch. Unverified for other versions.
 2. Java and Gradle for the Kotlin bridge. The build uses the upstream HOPA build files (`build-logic`, `core/*`, `apps/android/gradle/libs.versions.toml`), so you need an upstream HOPA checkout at the base commit.
    The Gradle wrapper script `apps/awbridge/gradlew` is included but the wrapper jar is not. Use a Gradle install, or copy the wrapper jar from upstream. JDK version: not recorded here, use what upstream HOPA requires.
-3. The scorer: the checkpoint on Hugging Face, `sef1/android-ui-action-scorer-mmbert-small-v2-repaired` (safetensors; read its "Limits" first), a GGUF conversion of it,
-   and a `scorer_server` that loads that GGUF. See "not in this branch" above.
+3. The scorer: the checkpoint on Hugging Face, `sef1/android-ui-action-scorer-mmbert-small-v2-repaired` (safetensors; read its "Limits" first), a GGUF made from it
+   (below), and `scorer_server` built from `scorer_server/` against llama.cpp (we used release b12534).
 4. Python 3 with the standard library for the tests. The live path also needs Pillow and AndroidWorld's dependencies.
 
 ## Build apps/awbridge
@@ -72,28 +72,44 @@ gradle :awbridge:installDist          # or ./gradlew once the wrapper jar is in 
 The binary lands in `app/build/install/awbridge/bin/awbridge`. The Gradle target and path follow from `app/build.gradle.kts` (application plugin, main class `com.hopa.awbridge.MainKt`);
 the exact command was not re-run for this README and the Kotlin build is not verified offline. If it fails, the first things to check are the Gradle and JDK versions.
 
+## Get the GGUF
+
+Easiest: download `c1_last_f32.gguf` (float32, 577,439,712 bytes) from the Hugging Face repo next to the checkpoint,
+https://huggingface.co/sef1/android-ui-action-scorer-mmbert-small-v2-repaired , and check its sha256:
+`c87096534709889f4a6a1a1bd206694dbd4160b7e4bffd3a1afd17bcfc53db6d`. (It is the GGUF of the checkpoint whose `model.safetensors` starts with `3a137e339460`.)
+
+We recommend the published GGUF. The conversion we used needs a converter from a colleague's mmbert project, which is not public, so we cannot ship it or point you to it.
+What we can share is the first half: `python convert/export_onnx.py <checkpoint folder> model_fp32.onnx` (CPU, needs torch and transformers) writes the float32 ONNX file the converter took as input.
+Turning that into a GGUF with the right tokenizer and rank-pooling settings is the step you would have to do yourself.
+
+Do not use llama.cpp's `convert_hf_to_gguf.py` on the checkpoint folder. We tried it: the GGUF it wrote lacks the tokenizer's metaspace prepend setting and the pooling type, and our scorer rejected it.
+
+Parity of the ONNX route (measured, one run): on 200 validation steps the GGUF scorer's scores differed from the PyTorch model by at most 3.75e-05, and the pick through the Kotlin loop matched the PyTorch pick on 197 of 200 steps.
+That check script is internal and is not shipped.
+
 ## Start the scorer
 
-`scorer_client.Scorer(server, gguf, threads=4)` starts the server itself as a child process and waits for a `READY` line:
-
-```
-<path to scorer_server> <path to model.gguf> <threads>
-```
-
-You do not start it by hand for a run. To check it alone, start it that way and confirm it prints `READY`.
+`scorer_client.Scorer(server, gguf, threads=4)` starts `scorer_server` itself as a child process and waits for a `READY` line. You do not start it by hand for a run.
+To check it alone, call `Scorer("<scorer_server>", "<model.gguf>")` from Python in this folder and `score(...)` with a short goal, history, screen text and at least two candidates.
 
 ## Run one AndroidWorld task
 
-The agent is built like this (taken from our live driver; paths are yours):
+Quick way, with the emulator already booted (the AndroidWorld emulator, console port 5554):
+
+```
+HOPA_SKILLS_V1=1 python run_task.py --task SystemWifiTurnOff --binary <awbridge binary> --server <scorer_server> \
+    --gguf <model.gguf> --adb <adb path> --max-steps 15
+```
+
+Inside `run_task.py` the agent is built like this:
 
 ```python
-from aw_agent_p6 import HopaAWAgentP6
 agent = HopaAWAgentP6(env, "<awbridge binary>", "<scorer_server>", "<model.gguf>", max_steps=15)
 agent.setting_reader = make_setting_transport(env.controller)   # from aw_agent_p5; needed for the Settings toggle check
-# then drive it with AndroidWorld's usual task loop: task.initialize_task(env); agent.step(goal) until done; task.is_successful(env)
 ```
 
 `env` comes from AndroidWorld (`env_launcher.load_and_setup_env`, console port of the emulator). `setting_reader` is required by default: without it the Settings-toggle probe fails closed (no toggle, no finish).
+Task names are AndroidWorld's (https://google-research.github.io/android_world/task_list.html). The run script has a wall-clock cap (default 600 s) and prints the result.
 
 Layer flags (environment variables, read at run time):
 
