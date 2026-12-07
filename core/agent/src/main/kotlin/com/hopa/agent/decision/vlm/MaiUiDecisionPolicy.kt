@@ -41,12 +41,13 @@ class MaiUiDecisionPolicy(
 ) : DecisionPolicy {
     override val name: String = "mai-ui-2b"
 
-    private val stateLock = Mutex()
-    private val trajectories = mutableMapOf<String, MutableList<MaiUiTrajectoryStep>>()
-    private val seenActionScreenPairs = mutableMapOf<String, MutableMap<String, Int>>()
+    private val inferenceLock = Mutex()
+    private val stateLock = Any()
+    private val trajectories = LinkedHashMap<String, MutableList<MaiUiTrajectoryStep>>()
+    private val seenActionScreenPairs = LinkedHashMap<String, MutableMap<String, Int>>()
 
     suspend fun decideWithReason(input: DecisionInput, fallbackReason: FallbackReason): DecisionOutcome =
-        stateLock.withLock {
+        inferenceLock.withLock {
             val cfg = configProvider()
             if (input.atStepLimit || input.step >= cfg.maxSteps) {
                 return@withLock DecisionOutcome(
@@ -62,15 +63,18 @@ class MaiUiDecisionPolicy(
                 ?: return@withLock DecisionOutcome(Decision.NoPath, policy = name)
 
             val pre = preprocessor.preprocess(rawBytes, cfg)
-            val runKey = input.context.goal + "|" + (input.notes.size / 10)
-            val history = trajectories.getOrPut(runKey) { mutableListOf() }
+            val runKey = resolveRunKey(input)
+            val historySnapshot = synchronized(stateLock) {
+                ensureCapacityLocked()
+                trajectories.getOrPut(runKey) { mutableListOf() }.toList()
+            }
             val appLabels = input.context.installedApps
                 .map { it.label.ifBlank { it.packageName } }
                 .filter { it.isNotBlank() }
 
             val (messages, images) = MaiUiPrompt.buildWindow(
                 goal = input.context.goal,
-                history = history,
+                history = historySnapshot,
                 currentScreenshotBase64 = pre.base64,
                 availableApps = appLabels,
                 maxImagesInContext = cfg.clampedHistoryImages,
@@ -78,6 +82,7 @@ class MaiUiDecisionPolicy(
             )
 
             val telemetryCtx = (ModelTelemetryScope.current() ?: ModelTelemetryContext()).copy(
+                requestId = runKey,
                 stepIndex = input.step,
                 fallbackTriggered = true,
                 fallbackReason = fallbackReason.wire,
@@ -90,6 +95,7 @@ class MaiUiDecisionPolicy(
                             messages = messages,
                             maxTokens = cfg.maxTokens,
                             images = images,
+                            preprocessMs = pre.preprocessMs,
                         ),
                     )
                 }
@@ -130,9 +136,12 @@ class MaiUiDecisionPolicy(
 
             if (adapted.decision is Decision.Act) {
                 val sig = actionSignature(adapted.decision.action, input.screenHash)
-                val counts = seenActionScreenPairs.getOrPut(runKey) { mutableMapOf() }
-                val nextCount = (counts[sig] ?: 0) + 1
-                counts[sig] = nextCount
+                val nextCount = synchronized(stateLock) {
+                    val counts = seenActionScreenPairs.getOrPut(runKey) { mutableMapOf() }
+                    val updated = (counts[sig] ?: 0) + 1
+                    counts[sig] = updated
+                    updated
+                }
                 if (nextCount >= cfg.loopRepeatThreshold) {
                     return@withLock DecisionOutcome(
                         decision = Decision.Say(
@@ -146,17 +155,21 @@ class MaiUiDecisionPolicy(
                 }
             }
 
-            history += MaiUiTrajectoryStep(
-                stepIndex = input.step,
-                thinking = parsed.thinking,
-                rawToolCallJson = serializeCompactToolCall(parsed.action),
-                screenshotBase64 = pre.base64,
-            )
-            // Bound in-memory trajectory screenshots so memory stays tight.
-            val keepImages = cfg.clampedHistoryImages
-            if (history.size > keepImages) {
-                for (idx in 0 until (history.size - keepImages)) {
-                    history[idx] = history[idx].copy(screenshotBase64 = null)
+            synchronized(stateLock) {
+                ensureCapacityLocked()
+                val history = trajectories.getOrPut(runKey) { mutableListOf() }
+                history += MaiUiTrajectoryStep(
+                    stepIndex = input.step,
+                    thinking = parsed.thinking,
+                    rawToolCallJson = serializeCompactToolCall(parsed.action),
+                    screenshotBase64 = pre.base64,
+                )
+                // Bound in-memory trajectory screenshots so memory stays tight.
+                val keepImages = cfg.clampedHistoryImages
+                if (history.size > keepImages) {
+                    for (idx in 0 until (history.size - keepImages)) {
+                        history[idx] = history[idx].copy(screenshotBase64 = null)
+                    }
                 }
             }
 
@@ -171,9 +184,31 @@ class MaiUiDecisionPolicy(
     override suspend fun decide(input: DecisionInput): DecisionOutcome =
         decideWithReason(input, FallbackReason.UNRESOLVED_ACTION)
 
+    override fun endRun(runId: String) {
+        if (runId.isBlank()) return
+        synchronized(stateLock) {
+            trajectories.remove(runId)
+            seenActionScreenPairs.remove(runId)
+        }
+    }
+
     fun reset() {
-        trajectories.clear()
-        seenActionScreenPairs.clear()
+        synchronized(stateLock) {
+            trajectories.clear()
+            seenActionScreenPairs.clear()
+        }
+    }
+
+    private fun resolveRunKey(input: DecisionInput): String = input.runId.takeIf { it.isNotBlank() }
+        ?: ModelTelemetryScope.current()?.requestId?.takeIf { it.isNotBlank() && it != "untracked" }
+        ?: input.context.goal
+
+    private fun ensureCapacityLocked() {
+        while (trajectories.size >= MAX_TRACKED_RUNS) {
+            val oldestKey = trajectories.keys.firstOrNull() ?: break
+            trajectories.remove(oldestKey)
+            seenActionScreenPairs.remove(oldestKey)
+        }
     }
 
     private fun actionSignature(action: com.hopa.contracts.wire.Action, screenHash: String?): String =
@@ -190,4 +225,8 @@ class MaiUiDecisionPolicy(
             )
         },
     )
+
+    private companion object {
+        const val MAX_TRACKED_RUNS = 32
+    }
 }

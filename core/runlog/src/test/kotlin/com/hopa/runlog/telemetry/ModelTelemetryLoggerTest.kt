@@ -6,6 +6,7 @@ import com.hopa.contracts.model.ModelPort
 import com.hopa.contracts.model.ModelReply
 import com.hopa.contracts.model.ModelRequest
 import com.hopa.contracts.model.ModelUsage
+import com.hopa.contracts.telemetry.ModelCallRecord
 import com.hopa.contracts.telemetry.ModelRole
 import com.hopa.contracts.telemetry.ModelRuntimeMetrics
 import com.hopa.contracts.telemetry.ModelTelemetryContext
@@ -125,4 +126,66 @@ class ModelTelemetryLoggerTest {
             assertFalse(resp.contains("abcdef123456"))
             assertTrue(resp.contains("[redacted]"))
         }
+
+    @Test
+    fun timed_model_port_sets_preprocess_ms_and_format_redacts(@TempDir tempDir: File) = runBlocking {
+        var fakeNanos = 1_000_000_000L
+        val clock = MonotonicClock {
+            fakeNanos += 20_000_000L
+            fakeNanos
+        }
+        val logger = JsonlModelTelemetryLogger(
+            file = File(tempDir, "telemetry.jsonl"),
+            redactSensitiveText = true,
+            redactTypedPayloads = true,
+        )
+        val timer = ModelCallTimer(
+            sink = logger,
+            clock = clock,
+            wallClockIso = { "2026-12-07T09:05:00Z" },
+        )
+        val port = TimedModelPort(
+            delegate = object : ModelPort {
+                override suspend fun complete(request: ModelRequest): ModelReply = ModelReply(
+                    text = """{"action":"type","text":"secret-otp-4321"}""",
+                    telemetry = ModelRuntimeMetrics(
+                        imagePreprocessMs = null,
+                        prefillMs = 120.0,
+                        decodeMs = 80.0,
+                        promptTokens = 256,
+                        generatedTokens = 16,
+                        tokensPerSec = 200.0,
+                    ),
+                )
+            },
+            timer = timer,
+            modelNameProvider = { "MAI-UI-2B" },
+            modelRole = ModelRole.FALLBACK_VLM,
+            quantizationProvider = { "Q4_K_M" },
+        )
+
+        port.complete(
+            ModelRequest(
+                messages = listOf(ModelMessage("user", "Enter OTP")),
+                preprocessMs = 18.75,
+            ),
+        )
+        val recorded = logger.records().single()
+        assertEquals(18.75, recorded.imagePreprocessMs)
+
+        val formatted = logger.formatJsonLine(
+            ModelCallRecord(
+                timestamp = "2026-12-07T09:05:00Z",
+                requestId = "req-99",
+                stepIndex = 0,
+                modelName = "MAI-UI-2B",
+                modelRole = "fallback_vlm",
+                quantization = "Q4_K_M",
+                totalRuntimeMs = 20.0,
+                modelResponse = """<tool_call>{"action":"type","text":"my-pin-9876"}</tool_call>""",
+            ),
+        )
+        assertFalse(formatted.contains("my-pin-9876"))
+        assertTrue(formatted.contains("[redacted]"))
+    }
 }

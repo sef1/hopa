@@ -259,6 +259,7 @@ class AppContainer @Inject constructor(@ApplicationContext context: Context) : C
                     delegate = raw,
                     timer = modelCallTimer,
                     modelName = "mmbert-small-ui-scorer",
+                    // Published ONNX ranker asset is FP32; the wrapper labels the deployed artifact without graph introspection.
                     quantization = "fp32",
                     modelRole = com.hopa.contracts.telemetry.ModelRole.PRIMARY_SCORER,
                 )

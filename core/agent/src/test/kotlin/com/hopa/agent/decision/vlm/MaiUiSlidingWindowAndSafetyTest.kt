@@ -114,4 +114,97 @@ class MaiUiSlidingWindowAndSafetyTest {
         assertTrue(third.decision is Decision.Say)
         assertTrue((third.decision as Decision.Say).answer.contains("repeated"))
     }
+
+    @Test
+    fun long_trajectory_past_10_steps_keeps_single_run_and_isolates_runs() = runBlocking {
+        val seenRequests = mutableListOf<ModelRequest>()
+        val vlm = object : ModelPort {
+            override suspend fun complete(request: ModelRequest): ModelReply {
+                seenRequests += request
+                val coord = 100 + seenRequests.size
+                return ModelReply(
+                    text = "<thinking>step ${seenRequests.size} tap</thinking>" +
+                        """<tool_call>{"name":"mobile_use","arguments":""" +
+                        """{"action":"click","coordinate":[$coord,300]}}</tool_call>""",
+                )
+            }
+        }
+        val customPreprocessor = object : MaiUiImagePreprocessor {
+            override fun preprocess(imageBytes: ByteArray, config: MaiUiConfig): PreprocessedImage = PreprocessedImage(
+                base64 = Base64.getEncoder().encodeToString(imageBytes),
+                mimeType = "image/png",
+                originalWidth = 1080,
+                originalHeight = 2400,
+                scaledWidth = 512,
+                scaledHeight = 896,
+                preprocessMs = 14.5,
+            )
+        }
+        val policy = MaiUiDecisionPolicy(
+            model = vlm,
+            configProvider = { MaiUiConfig(maxSteps = 25, loopRepeatThreshold = 3, maxHistoryImages = 2) },
+            preprocessor = customPreprocessor,
+            deferConfirmationToExecutor = false,
+        )
+        val shot = Base64.getEncoder().encodeToString(byteArrayOf(7, 8, 9))
+        val obs = Observation(
+            id = "obs-long",
+            timestamp = 0L,
+            screenSize = ScreenSize(1080, 2400),
+            tree = ObservationNode(type = "root"),
+            text = "Settings",
+        )
+
+        // Steps 0..11 under run-long-1 must stay in the same bucket across step 10 boundary.
+        for (stepIdx in 0..11) {
+            val out = policy.decideWithReason(
+                DecisionInput(
+                    context = TurnContext(goal = "Open Settings"),
+                    observation = obs,
+                    step = stepIdx,
+                    runId = "run-long-1",
+                    screenshot = shot,
+                    screenHash = "h-$stepIdx",
+                ),
+                FallbackReason.LOW_CONFIDENCE,
+            )
+            assertTrue(out.decision is Decision.Act)
+        }
+        val step11Req = seenRequests[11]
+        assertEquals(14.5, step11Req.preprocessMs)
+        assertEquals(11, step11Req.messages.count { it.role == "assistant" })
+        assertTrue(step11Req.messages.any { it.role == "assistant" && it.content.contains("step 1 tap") })
+
+        // Distinct runId with identical goal starts cleanly with zero leaked history.
+        val concurrentOut = policy.decideWithReason(
+            DecisionInput(
+                context = TurnContext(goal = "Open Settings"),
+                observation = obs,
+                step = 0,
+                runId = "run-other",
+                screenshot = shot,
+                screenHash = "h-0",
+            ),
+            FallbackReason.LOW_CONFIDENCE,
+        )
+        assertTrue(concurrentOut.decision is Decision.Act)
+        assertEquals(0, seenRequests[12].messages.count { it.role == "assistant" })
+
+        // endRun clears trajectory and loop-detection counters so same runId starts fresh.
+        policy.endRun("run-long-1")
+        policy.endRun("run-other")
+        val afterEndOut = policy.decideWithReason(
+            DecisionInput(
+                context = TurnContext(goal = "Open Settings"),
+                observation = obs,
+                step = 0,
+                runId = "run-long-1",
+                screenshot = shot,
+                screenHash = "h-0",
+            ),
+            FallbackReason.LOW_CONFIDENCE,
+        )
+        assertTrue(afterEndOut.decision is Decision.Act)
+        assertEquals(0, seenRequests[13].messages.count { it.role == "assistant" })
+    }
 }

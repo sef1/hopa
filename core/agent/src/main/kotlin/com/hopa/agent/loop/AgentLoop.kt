@@ -77,6 +77,21 @@ class AgentLoop(
         beforeStep: suspend () -> StepGate = { StepGate.Proceed },
         isCancelled: () -> Boolean = { false },
     ): TurnResult {
+        try {
+            return executeLoop(runId, traceId, context, onProgress, beforeStep, isCancelled)
+        } finally {
+            policy.endRun(runId)
+        }
+    }
+
+    private suspend fun executeLoop(
+        runId: String,
+        traceId: String,
+        context: TurnContext,
+        onProgress: ((String) -> Unit)?,
+        beforeStep: suspend () -> StepGate,
+        isCancelled: () -> Boolean,
+    ): TurnResult {
         var observation = runCatching { device.observe() }.getOrNull()
         val targets = CatalogRoutes.targets(context.installedApps, context.platform, knowledge)
         val names = targets
@@ -137,15 +152,17 @@ class AgentLoop(
                 emptyList()
             }
             val currentScreenHash = observation?.let { ObservationHasher.hashOf(it) }
-            val currentGeometry = observation?.screenSize
-                ?.takeIf { it.width > 0 && it.height > 0 }
-                ?.let { size ->
-                    DisplayGeometry(
-                        width = size.width,
-                        height = size.height,
-                        rotationDegrees = observation!!.rotation * 90,
-                    )
-                }
+            val currentGeometry = observation?.let { obs ->
+                obs.screenSize
+                    .takeIf { it.width > 0 && it.height > 0 }
+                    ?.let { size ->
+                        DisplayGeometry(
+                            width = size.width,
+                            height = size.height,
+                            rotationDegrees = obs.rotation * 90,
+                        )
+                    }
+            }
 
             val outcome = ModelTelemetryScope.withTelemetry(
                 ModelTelemetryContext(requestId = runId, stepIndex = step),
@@ -164,6 +181,7 @@ class AgentLoop(
                         previousFailureReason = previousFailureReason,
                         screenHash = currentScreenHash,
                         displayGeometry = currentGeometry,
+                        runId = runId,
                     ),
                 )
             }

@@ -28,4 +28,8 @@ class ChainDecisionPolicy(
         }
         return last ?: DecisionOutcome(Decision.NoPath)
     }
+
+    override fun endRun(runId: String) {
+        policies.forEach { it.endRun(runId) }
+    }
 }

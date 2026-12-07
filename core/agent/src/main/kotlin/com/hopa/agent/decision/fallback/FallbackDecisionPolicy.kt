@@ -41,4 +41,8 @@ class FallbackDecisionPolicy(
             outcome
         }
     }
+
+    override fun endRun(runId: String) {
+        primary.endRun(runId)
+    }
 }

@@ -123,7 +123,7 @@ class ModelCallTimer(
             decodeMs = metrics?.decodeMs?.let(::roundMs),
             promptTokens = metrics?.promptTokens,
             generatedTokens = metrics?.generatedTokens,
-            tokensPerSec = metrics?.tokensPerSec?.let(::roundMs),
+            tokensPerSec = metrics?.tokensPerSec?.let(::roundThreeDecimals),
             fallbackTriggered = context.fallbackTriggered,
             fallbackReason = context.fallbackReason,
             modelResponse = response,
@@ -132,5 +132,7 @@ class ModelCallTimer(
         return record
     }
 
-    fun roundMs(value: Double): Double = (value * 1000.0).roundToLong() / 1000.0
+    fun roundMs(value: Double): Double = roundThreeDecimals(value)
+
+    private fun roundThreeDecimals(value: Double): Double = (value * 1000.0).roundToLong() / 1000.0
 }

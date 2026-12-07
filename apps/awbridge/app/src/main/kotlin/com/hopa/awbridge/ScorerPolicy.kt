@@ -4,18 +4,19 @@ import com.hopa.agent.decision.Decision
 import com.hopa.agent.decision.DecisionInput
 import com.hopa.agent.decision.DecisionOutcome
 import com.hopa.agent.decision.DecisionPolicy
+import com.hopa.agent.decision.tree.ScorerConfidence
 import com.hopa.agent.decision.vlm.DisplayGeometry
 import com.hopa.agent.decision.vlm.FallbackReason
 import com.hopa.agent.decision.vlm.MaiUiActionAdapter
 import com.hopa.agent.decision.vlm.MaiUiConfig
 import com.hopa.agent.decision.vlm.MaiUiOutputParser
+import com.hopa.contracts.ports.InstalledApp
 import com.hopa.contracts.telemetry.ModelRole
 import com.hopa.contracts.telemetry.ModelTelemetryContext
 import com.hopa.contracts.wire.Action
 import com.hopa.contracts.wire.Observation
 import com.hopa.contracts.wire.ObservationNode
 import com.hopa.runlog.telemetry.ModelCallTimer
-import kotlin.math.exp
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -25,6 +26,7 @@ import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.doubleOrNull
 import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 
@@ -83,6 +85,7 @@ class ScorerPolicy(
     override val name: String = if (fallbackEnabled) "external-ranker+mai-ui-2b" else "external-ranker"
     private val builder = CandidateBuilder()
     private var unresolvedTotal = 0
+    private var cachedInstalledApps: List<InstalledApp>? = null
 
     private fun describe(c: Cand): JsonObject = buildJsonObject {
         put("id", c.id)
@@ -144,8 +147,14 @@ class ScorerPolicy(
             } else {
                 DecisionOutcome(Decision.NoPath, policy = name)
             }
-        require(scores.size == cands.size) { "scorer returned ${scores.size} scores for ${cands.size} candidates" }
+        if (scores.size != cands.size) {
+            if (fallbackEnabled) {
+                return invokeVlmFallback(input, obs, FallbackReason.SCORER_UNAVAILABLE)
+            }
+            require(scores.size == cands.size) { "scorer returned ${scores.size} scores for ${cands.size} candidates" }
+        }
 
+        // Quantization label reflects the published scorer GGUF (c1_last_f32.gguf).
         timer?.emit(
             context = ModelTelemetryContext(requestId = runId, stepIndex = input.step),
             modelName = "mmbert-small-ui-scorer",
@@ -163,18 +172,15 @@ class ScorerPolicy(
                     ?: FallbackReason.MULTI_STEP_NAVIGATION
                 return invokeVlmFallback(input, obs, reason)
             }
-            val finiteIndices = scores.indices.filter { !scores[it].isNaN() && scores[it] > -1e29 }
-            if (finiteIndices.isNotEmpty()) {
-                val probs = softmax(finiteIndices.map { scores[it] })
-                val sortedProbs = probs.sortedDescending()
-                val topProb = sortedProbs.firstOrNull() ?: 0.0
-                val margin = topProb - (sortedProbs.getOrElse(1) { 0.0 })
-                if (topProb < config.primaryConfidenceThreshold) {
-                    return invokeVlmFallback(input, obs, FallbackReason.LOW_CONFIDENCE)
-                }
-                if (finiteIndices.size >= 2 && margin < config.primaryMinMargin) {
-                    return invokeVlmFallback(input, obs, FallbackReason.LOW_MARGIN)
-                }
+            val assessment = ScorerConfidence.assess(
+                scores = scores,
+                minConfidence = config.primaryConfidenceThreshold,
+                minMargin = config.primaryMinMargin,
+            )
+            when (assessment.missReason) {
+                "low_confidence" -> return invokeVlmFallback(input, obs, FallbackReason.LOW_CONFIDENCE)
+                "low_margin" -> return invokeVlmFallback(input, obs, FallbackReason.LOW_MARGIN)
+                "no_finite_scores" -> return invokeVlmFallback(input, obs, FallbackReason.UNRESOLVED_ACTION)
             }
         }
 
@@ -269,10 +275,18 @@ class ScorerPolicy(
             height = obs.screenSize.height.takeIf { it > 0 } ?: 2400,
             rotationDegrees = obs.rotation * 90,
         )
+        val installedApps = input.context.installedApps.ifEmpty {
+            cachedInstalledApps ?: runCatching {
+                (rpc.call("device.apps")["apps"] as? JsonArray ?: JsonArray(emptyList())).map { el ->
+                    val o = el.jsonObject
+                    InstalledApp(o["package"]!!.jsonPrimitive.content, o["label"]!!.jsonPrimitive.content)
+                }
+            }.getOrDefault(emptyList()).also { cachedInstalledApps = it }
+        }
         val adapted = MaiUiActionAdapter.toDecision(
             parsed = parsed,
             geometry = geometry,
-            installedApps = input.context.installedApps,
+            installedApps = installedApps,
             screenText = obs.text,
             deferConfirmationToExecutor = true,
         )
@@ -283,13 +297,5 @@ class ScorerPolicy(
             put("fallback_reason", reason.wire)
         })
         return DecisionOutcome(adapted.decision, raw = rawText, policy = "mai-ui-2b")
-    }
-
-    private fun softmax(logits: List<Double>): List<Double> {
-        if (logits.isEmpty()) return emptyList()
-        val maxVal = logits.max()
-        val exps = logits.map { exp(it - maxVal) }
-        val sum = exps.sum()
-        return if (sum > 0.0) exps.map { it / sum } else exps
     }
 }

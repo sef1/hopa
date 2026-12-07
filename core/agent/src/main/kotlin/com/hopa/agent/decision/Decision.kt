@@ -66,6 +66,8 @@ data class DecisionInput(
     val screenHash: String? = null,
     /** Display geometry for mapping normalized VLM coordinates to pixels. */
     val displayGeometry: com.hopa.agent.decision.vlm.DisplayGeometry? = null,
+    /** Stable identifier for the current turn/run; isolates per-run policy state. */
+    val runId: String = "",
 )
 
 data class DecisionOutcome(
@@ -92,4 +94,7 @@ interface DecisionPolicy {
     val name: String
 
     suspend fun decide(input: DecisionInput): DecisionOutcome
+
+    /** Optional hook invoked when a run finishes so per-run state can be released. */
+    fun endRun(runId: String) {}
 }

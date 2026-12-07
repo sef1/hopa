@@ -26,16 +26,7 @@ class JsonlModelTelemetryLogger(
     }
 
     override fun record(entry: ModelCallRecord) {
-        val sanitized = if (redactSensitiveText) {
-            entry.copy(
-                modelResponse = TelemetryTextRedactor.redact(
-                    text = entry.modelResponse,
-                    redactTypedPayloads = redactTypedPayloads,
-                ),
-            )
-        } else {
-            entry
-        }
+        val sanitized = sanitize(entry)
         val line = json.encodeToString(sanitized)
         synchronized(lock) {
             if (maxInMemoryRecords > 0) {
@@ -54,7 +45,18 @@ class JsonlModelTelemetryLogger(
 
     fun records(): List<ModelCallRecord> = synchronized(lock) { history.toList() }
 
-    fun formatJsonLine(entry: ModelCallRecord): String = json.encodeToString(entry)
+    fun formatJsonLine(entry: ModelCallRecord): String = json.encodeToString(sanitize(entry))
+
+    private fun sanitize(entry: ModelCallRecord): ModelCallRecord = if (redactSensitiveText) {
+        entry.copy(
+            modelResponse = TelemetryTextRedactor.redact(
+                text = entry.modelResponse,
+                redactTypedPayloads = redactTypedPayloads,
+            ),
+        )
+    } else {
+        entry
+    }
 
     fun clear() {
         synchronized(lock) {

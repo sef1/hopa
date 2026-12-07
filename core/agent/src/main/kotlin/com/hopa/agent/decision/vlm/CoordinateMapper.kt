@@ -6,7 +6,6 @@ package com.hopa.agent.decision.vlm
  */
 object CoordinateMapper {
     const val SCALE_MAX = 999
-    const val SCALE_SPAN = 1000.0
 
     fun toPixels(point: NormalizedPoint, geometry: DisplayGeometry): PixelPoint {
         require(geometry.width > 0 && geometry.height > 0) {

@@ -152,6 +152,24 @@ class MaiUiFallbackTests(unittest.TestCase):
             self.assertNotIn("secret-token-123456", rows[3]["model_response"])
             self.assertIn("[redacted]", rows[3]["model_response"])
 
+    def test_scorer_confidence_parity_vectors(self):
+        ctrl = MaiUiFallbackController(
+            vlm_client=_StubVlm([]),
+            config=MaiUiConfig(confidence_threshold=0.30, min_margin=0.10),
+        )
+        self.assertIsNone(ctrl.should_fallback_from_scores([5.0, 0.0, 0.0], step=0))
+        self.assertEqual(ctrl.should_fallback_from_scores([1.0, 0.99, -5.0], step=0), "low_margin")
+        self.assertEqual(
+            ctrl.should_fallback_from_scores([-1e30, float("nan"), float("inf")], step=0),
+            "unresolved_action",
+        )
+        self.assertIsNone(ctrl.should_fallback_from_scores([2.0, -1e30], step=0))
+        ctrl_strict = MaiUiFallbackController(
+            vlm_client=_StubVlm([]),
+            config=MaiUiConfig(confidence_threshold=0.35, min_margin=0.10),
+        )
+        self.assertEqual(ctrl_strict.should_fallback_from_scores([0.1, 0.05, 0.0, 0.0], step=0), "low_confidence")
+
 
 if __name__ == "__main__":
     unittest.main()

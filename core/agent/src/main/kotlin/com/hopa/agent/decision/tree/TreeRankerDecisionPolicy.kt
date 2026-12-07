@@ -10,7 +10,6 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.util.Locale
-import kotlin.math.exp
 
 /**
  * The tree rung: read the screen, score the candidate actions, act only on a
@@ -100,19 +99,19 @@ class TreeRankerDecisionPolicy(
             return Evaluation(DecisionOutcome(Decision.NoPath), missReason = "incomplete_scores")
         }
 
-        val probabilities = softmax(scores.copyOf(candidates.size))
-        var best = 0
-        for (index in probabilities.indices) {
-            if (probabilities[index] > probabilities[best]) best = index
+        val assessment = ScorerConfidence.assess(
+            scores = scores.copyOf(candidates.size),
+            minConfidence = minProbability,
+            minMargin = minMargin,
+        )
+        if (assessment.topIndex < 0) {
+            return Evaluation(DecisionOutcome(Decision.NoPath), missReason = assessment.missReason)
         }
-        var runnerUp = 0.0
-        for (index in probabilities.indices) {
-            if (index != best) runnerUp = maxOf(runnerUp, probabilities[index].toDouble())
-        }
-        val winner = probabilities[best].toDouble()
-        val margin = winner - runnerUp.coerceAtLeast(0.0)
-        if (winner < minProbability || margin < minMargin) {
-            val reason = if (winner < minProbability) "low_confidence" else "low_margin"
+        val best = assessment.topIndex
+        val winner = assessment.topProbability
+        val runnerUp = assessment.runnerUpProbability
+        val margin = assessment.margin
+        if (assessment.missReason != null) {
             onOutcome("skip: best=${labels[best]} p=${format(winner)} margin=${format(margin)}")
             return Evaluation(
                 outcome = DecisionOutcome(Decision.NoPath),
@@ -120,7 +119,7 @@ class TreeRankerDecisionPolicy(
                 topProbability = winner,
                 runnerUpProbability = runnerUp,
                 margin = margin,
-                missReason = reason,
+                missReason = assessment.missReason,
             )
         }
 
@@ -212,23 +211,6 @@ class TreeRankerDecisionPolicy(
     private fun wantsTyping(goal: String): Boolean {
         val lower = goal.lowercase(Locale.US)
         return TYPING.any { lower.contains(it) }
-    }
-
-    private fun softmax(logits: FloatArray): FloatArray {
-        if (logits.isEmpty()) return floatArrayOf()
-        var max = logits[0]
-        for (value in logits) if (value > max) max = value
-        val out = FloatArray(logits.size)
-        var sum = 0.0
-        for (index in logits.indices) {
-            val e = exp((logits[index] - max).toDouble())
-            out[index] = e.toFloat()
-            sum += e
-        }
-        if (sum > 0.0) {
-            for (index in out.indices) out[index] = (out[index] / sum).toFloat()
-        }
-        return out
     }
 
     private fun format(value: Double): String = String.format(Locale.US, "%.2f", value)

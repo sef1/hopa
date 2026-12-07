@@ -12,7 +12,8 @@ import com.hopa.contracts.model.ModelMessage
  * Prompt format credited to Tongyi-MAI/MAI-UI (Apache-2.0); see NOTICE.
  */
 object MaiUiPrompt {
-    val DEFAULT_AVAILABLE_APPS = listOf(
+    /** Canonical emulator app list for AndroidWorld benchmark runs when callers pass it explicitly. */
+    val ANDROIDWORLD_DEFAULT_APPS = listOf(
         "Camera", "Chrome", "Clock", "Contacts", "Dialer", "Files", "Settings",
         "Markor", "Tasks", "Simple Draw Pro", "Simple Gallery Pro",
         "Simple SMS Messenger", "Audio Recorder", "Pro Expense",
@@ -20,8 +21,9 @@ object MaiUiPrompt {
         "OpenTracks", "Simple Calendar Pro",
     )
 
-    fun systemPrompt(availableApps: List<String> = DEFAULT_AVAILABLE_APPS): String {
-        val appsJson = (availableApps.ifEmpty { DEFAULT_AVAILABLE_APPS })
+    fun systemPrompt(availableApps: List<String> = emptyList()): String {
+        val appsJson = availableApps
+            .filter { it.isNotBlank() }
             .distinct()
             .joinToString(",") { "\"${it.replace("\"", "\\\"")}\"" }
         return """
@@ -70,7 +72,7 @@ You should use the `open` action to open the app as possible as you can, because
         goal: String,
         history: List<MaiUiTrajectoryStep>,
         currentScreenshotBase64: String,
-        availableApps: List<String> = DEFAULT_AVAILABLE_APPS,
+        availableApps: List<String> = emptyList(),
         maxImagesInContext: Int = 2,
         mediaMarker: String = "<__media__>",
     ): Pair<List<ModelMessage>, List<String>> {

@@ -35,6 +35,8 @@ Optionally place a `mai_ui.properties` file in the same directory (or `/data/dat
 
 `apps/android/engine/llama/src/main/cpp/CMakeLists.txt` fetches `ggml-org/llama.cpp` (`v1.0.0`) with `libmtmd` enabled:
 
+> **CI / dependency note:** Verify the resolved `llama.cpp` tag (`git -C <llama.cpp-dir> describe --tags`) stays pinned to `v1.0.0` (or re-verify `mtmd_context_params`, `mtmd_init_from_file`, and `mtmd_helper_bitmap_init_from_buf` signatures if bumping `llama.cpp`).
+
 - `LLAMA_BUILD_MTMD=ON` (forced ON in `CMakeLists.txt`; links `llama` + `mtmd` into `libhopa_llama.so`)
 - `HOPA_ENABLE_VULKAN=OFF` (default CPU; pass `-DHOPA_ENABLE_VULKAN=ON` via Gradle `externalNativeBuild.cmake.arguments` when building with Vulkan SDK/NDK support for GPU layer offloading)
 

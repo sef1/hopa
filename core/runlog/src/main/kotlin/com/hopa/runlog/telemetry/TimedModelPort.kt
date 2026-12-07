@@ -35,7 +35,7 @@ class TimedModelPort(
             modelRole = modelRole,
             quantization = quantizationProvider(),
             context = context,
-            extractMetrics = { reply -> metricsOf(reply) },
+            extractMetrics = { reply -> metricsOf(request, reply) },
             extractResponse = { reply -> reply.text },
         ) {
             if (grammar != null && delegate is ModelWithGrammar) {
@@ -46,13 +46,24 @@ class TimedModelPort(
         }.value
     }
 
-    private fun metricsOf(reply: ModelReply): ModelRuntimeMetrics? {
+    private fun metricsOf(request: ModelRequest, reply: ModelReply): ModelRuntimeMetrics? {
         val existing = reply.telemetry
-        if (existing != null) return existing
-        if (reply.usage.totalTokens <= 0 && reply.usage.promptTokens <= 0 && reply.usage.completionTokens <= 0) {
+        val preprocessMs = existing?.imagePreprocessMs ?: request.preprocessMs
+        if (existing != null) {
+            return if (preprocessMs != null && existing.imagePreprocessMs == null) {
+                existing.copy(imagePreprocessMs = preprocessMs)
+            } else {
+                existing
+            }
+        }
+        val hasTokens = reply.usage.totalTokens > 0 ||
+            reply.usage.promptTokens > 0 ||
+            reply.usage.completionTokens > 0
+        if (!hasTokens && preprocessMs == null) {
             return null
         }
         return ModelRuntimeMetrics(
+            imagePreprocessMs = preprocessMs,
             promptTokens = reply.usage.promptTokens.takeIf { it > 0 },
             generatedTokens = reply.usage.completionTokens.takeIf { it > 0 },
         )

@@ -111,11 +111,11 @@ class MaiUiMtmdEngine(
                 repeatPenalty = 1.0f,
             )
             val wallMs = (SystemClock.elapsedRealtimeNanos() - t0) / 1_000_000.0
-            parseNativeReply(rawJson, wallMs)
+            parseNativeReply(rawJson, wallMs, request.preprocessMs)
         }
     }
 
-    private fun parseNativeReply(rawJson: String, wallMs: Double): ModelReply {
+    private fun parseNativeReply(rawJson: String, wallMs: Double, preprocessMs: Double?): ModelReply {
         val obj = runCatching { HopaJson.element.parseToJsonElement(rawJson).jsonObject }.getOrNull()
             ?: return ModelReply(text = rawJson)
         val err = obj["error"]?.jsonPrimitive?.contentOrNull
@@ -138,6 +138,7 @@ class MaiUiMtmdEngine(
                 totalTokens = promptTok + genTok,
             ),
             telemetry = ModelRuntimeMetrics(
+                imagePreprocessMs = preprocessMs,
                 prefillMs = prefillMs,
                 decodeMs = decodeMs,
                 promptTokens = promptTok,

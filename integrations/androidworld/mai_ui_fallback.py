@@ -370,23 +370,25 @@ class MaiUiFallbackController:
         previous_execution_failed: bool = False,
         unresolved: bool = False,
     ) -> Optional[str]:
+        """Mirrors Kotlin `ScorerConfidence.assess` + `ScorerWithVlmFallbackPolicy`."""
         if previous_execution_failed:
             return "primary_execution_failed"
         if step > self.config.primary_max_step:
             return "multi_step_navigation"
         if unresolved:
             return "unresolved_action"
-        finite = [s for s in scores if not math.isnan(s) and s > -1e29]
+        finite = [float(s) for s in scores if math.isfinite(float(s)) and float(s) > -1e29]
         if not finite:
             return "unresolved_action"
         m = max(finite)
         exps = [math.exp(s - m) for s in finite]
         total = sum(exps)
-        probs = sorted((e / total for e in exps), reverse=True)
+        probs = sorted(((e / total) if total > 0.0 else (1.0 / len(exps)) for e in exps), reverse=True)
         top_p = probs[0]
+        runner_up = probs[1] if len(probs) >= 2 else 0.0
         if top_p < self.config.confidence_threshold:
             return "low_confidence"
-        if len(probs) >= 2 and (top_p - probs[1]) < self.config.min_margin:
+        if len(probs) >= 2 and (top_p - runner_up) < self.config.min_margin:
             return "low_margin"
         return None
 

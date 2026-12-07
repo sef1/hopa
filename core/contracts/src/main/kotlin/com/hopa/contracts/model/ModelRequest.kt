@@ -6,4 +6,6 @@ data class ModelRequest(
     val reasoningEffort: String = "",
     /** Base64 frames of the screen; the client detects PNG or JPEG from the signature. */
     val images: List<String> = emptyList(),
+    /** Measured image preprocessing time in ms, carried into telemetry. */
+    val preprocessMs: Double? = null,
 )

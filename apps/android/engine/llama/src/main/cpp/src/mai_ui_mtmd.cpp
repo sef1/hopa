@@ -223,6 +223,7 @@ Java_com_hopa_engine_llama_MaiUiMtmdEngine_nativeCompleteMultimodal(
         return env->NewStringUTF(json_error("MAI-UI-2B mtmd session not loaded").c_str());
     }
 
+    // Reset cancellation per inference call; nativeCancel() is intended to abort an in-flight call.
     g_mai_cancel.store(false);
     llama_memory_clear(llama_get_memory(session->context), true);
 

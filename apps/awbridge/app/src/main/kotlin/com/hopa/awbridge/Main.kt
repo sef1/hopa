@@ -100,7 +100,12 @@ fun main() {
             knowledge = knowledge,
             captureScreenshotForFallback = fallbackEnabled,
         )
-        val result = loop.run(runId, "trace-$runId", TurnContext(goal = goal))
+        val installedApps = if (fallbackEnabled) {
+            runCatching { device.apps() }.getOrDefault(emptyList())
+        } else {
+            emptyList()
+        }
+        val result = loop.run(runId, "trace-$runId", TurnContext(goal = goal, installedApps = installedApps))
         rpc.notify("done", buildJsonObject {
             put("answer", result.answer)
             put("error", result.error?.message)
