@@ -40,6 +40,8 @@ Flags switch layers off, so you can measure the ranker alone and the ranker with
 - Rule layers, scorer client, goal rules, candidate builder, settle guard, the RPC bridge (`hopa_rpc.py`).
 - `train_prep/shared_policy.py`: builds the model's input strings the same way as in training. The agent imports it from the `train_prep/` folder next to it.
 - `scorer_server/`: C++ source and build notes for the scorer process (GGUF, CPU).
+- `mai_ui_server/`: C++17 `llama.cpp` (`libmtmd`) multimodal inference server for 4-bit quantized **MAI-UI-2B** fallback (`mai_ui_client.py`, `mai_ui_fallback.py`, `aw_agent_mai_fallback.py`). See [MAI_UI_2B_SETUP.md](../../MAI_UI_2B_SETUP.md) for weights, build flags, and tuning knobs.
+- `runtime_logger.py`: unified monotonic JSONL runtime and response logger across all models.
 - `convert/export_onnx.py`: first step of turning the checkpoint into a GGUF.
 - `run_task.py`: runs one AndroidWorld task.
 - apps/awbridge: the Kotlin loop (built inside an upstream HOPA checkout).

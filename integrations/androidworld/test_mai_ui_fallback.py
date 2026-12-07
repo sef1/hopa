@@ -1,0 +1,157 @@
+"""Unit tests for MAI-UI-2B fallback, parsing, coordinate mapping, and runtime telemetry."""
+import json
+import os
+import sys
+import tempfile
+import unittest
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+from mai_ui_client import MaiUiCompletion, validate_mmproj_path
+from mai_ui_fallback import (
+    MaiUiConfig,
+    MaiUiFallbackController,
+    compute_tile_target,
+    map_coordinates,
+    parse_mai_ui_output,
+)
+from runtime_logger import ModelRuntimeLogger, TimedScorer
+
+
+class _StubVlm:
+    def __init__(self, responses):
+        self.responses = list(responses)
+        self.calls = []
+
+    def complete(self, messages, images_b64, max_tokens=384, temperature=0.0, top_p=0.8, top_k=20):
+        self.calls.append((messages, images_b64))
+        text = self.responses.pop(0)
+        return MaiUiCompletion(
+            text=text,
+            prefill_ms=145.2,
+            decode_ms=260.4,
+            prompt_tokens=480,
+            generated_tokens=22,
+            tokens_per_sec=84.48,
+        )
+
+
+class MaiUiFallbackTests(unittest.TestCase):
+    def test_rejects_4bit_mmproj(self):
+        with self.assertRaises(ValueError):
+            validate_mmproj_path("/models/MAI-UI-2B.mmproj-Q4_K_M.gguf")
+        validate_mmproj_path("/models/MAI-UI-2B.mmproj-Q8_0.gguf")
+        validate_mmproj_path("/models/MAI-UI-2B.mmproj-f16.gguf")
+
+    def test_parse_all_actions_and_malformed_4bit_drift(self):
+        good = '<thinking>Click Wi-Fi</thinking><tool_call>{"name":"mobile_use","arguments":{"action":"click","coordinate":[250,500]}}</tool_call>'
+        r = parse_mai_ui_output(good)
+        self.assertEqual(r["action"]["action"], "click")
+        self.assertEqual(r["action"]["coordinate"], [250, 500])
+        self.assertFalse(r["repaired"])
+
+        drift = "Tap search</think><tool_call>{'name':'mobile_use','arguments':{'action':'click','coordinate':[100,200,300,400],}"
+        r2 = parse_mai_ui_output(drift)
+        self.assertTrue(r2["repaired"])
+        self.assertEqual(r2["action"]["coordinate"], [200, 300])
+
+        regex_drift = '<thinking>Type</thinking><tool_call>{action="type", "text":"hello"}'
+        r3 = parse_mai_ui_output(regex_drift)
+        self.assertTrue(r3["repaired"])
+        self.assertEqual(r3["action"]["action"], "type")
+        self.assertEqual(r3["action"]["text"], "hello")
+
+    def test_coordinate_mapping_resolution_orientation_insets(self):
+        self.assertEqual(map_coordinates(0, 0, 1080, 2400), (0, 0))
+        self.assertEqual(map_coordinates(999, 999, 1080, 2400), (1079, 2399))
+        self.assertEqual(map_coordinates(999, 999, 1080, 2400, rotation_degrees=90), (2399, 1079))
+        self.assertEqual(
+            map_coordinates(0, 0, 1080, 2400, insets=(0, 100, 0, 120), map_within_insets=True),
+            (0, 100),
+        )
+        self.assertEqual(
+            map_coordinates(999, 999, 1080, 2400, insets=(0, 100, 0, 120), map_within_insets=True),
+            (1079, 2279),
+        )
+
+    def test_tile_target_aligned(self):
+        w, h = compute_tile_target(1440, 3120)
+        self.assertEqual(w % 32, 0)
+        self.assertEqual(h % 32, 0)
+        self.assertLessEqual(w * h, 768 * 32 * 32)
+
+    def test_routing_sliding_window_safety_and_telemetry_schema(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            log_path = os.path.join(tmp, "telemetry.jsonl")
+            logger = ModelRuntimeLogger(log_path=log_path, redact_sensitive=True, redact_typed_payloads=True)
+            vlm = _StubVlm([
+                '<thinking>Step 0</thinking><tool_call>{"name":"mobile_use","arguments":{"action":"click","coordinate":[100,200]}}</tool_call>',
+                '<thinking>Step 1</thinking><tool_call>{"name":"mobile_use","arguments":{"action":"click","coordinate":[200,300]}}</tool_call>',
+                '<thinking>Step 2</thinking><tool_call>{"name":"mobile_use","arguments":{"action":"type","text":"secret-token-123456"}}</tool_call>',
+                '<thinking>Ask</thinking><tool_call>{"name":"mobile_use","arguments":{"action":"ask_user","text":"Confirm?"}}</tool_call>',
+            ])
+            cfg = MaiUiConfig(max_history_images=2, confidence_threshold=0.35, min_margin=0.10, redact_logs=True)
+            ctrl = MaiUiFallbackController(vlm, config=cfg, telemetry=logger)
+
+            # Primary hit vs fallback triggers
+            self.assertIsNone(ctrl.should_fallback_from_scores([5.0, 0.0, 0.0], step=1))
+            self.assertEqual(ctrl.should_fallback_from_scores([0.1, 0.05, 0.0, 0.0], step=1), "low_confidence")
+            self.assertEqual(ctrl.should_fallback_from_scores([1.0, 0.99, -5.0], step=1), "low_margin")
+            self.assertEqual(ctrl.should_fallback_from_scores([5.0, 0.0], step=1, previous_execution_failed=True), "primary_execution_failed")
+
+            # Scorer logged cleanly
+            class _FakeScorer:
+                last = {"prefix_tokens": 110}
+                def score(self, g, h, s, c):
+                    return [0.2, 0.1]
+
+            ts = TimedScorer(_FakeScorer(), logger)
+            ts.set_context("req-py-1", 0)
+            ts.score("task: search", " | prior_actions: ", " | screen: Home", ["cand1", "cand2"])
+
+            # 3 VLM steps check sliding window keeps at most 2 images
+            for step_idx in range(3):
+                ctrl.decide(
+                    request_id="req-py-1",
+                    goal="Search flight",
+                    step=step_idx,
+                    screenshot_bytes=b"\x89PNG\r\n\x1a\n",
+                    screen_width=1080,
+                    screen_height=2400,
+                    screen_hash=f"h{step_idx}",
+                    fallback_reason="low_confidence",
+                )
+            self.assertEqual(len(vlm.calls[2][1]), 2)  # sliding window capped at 2 images
+
+            # ask_user intercepted
+            ask_res = ctrl.decide(
+                request_id="req-py-1",
+                goal="Search flight",
+                step=3,
+                screenshot_bytes=b"\x89PNG\r\n\x1a\n",
+                screen_width=1080,
+                screen_height=2400,
+                screen_hash="h3",
+            )
+            self.assertTrue(ask_res["confirmation_required"])
+            self.assertEqual(ask_res["reason"], "ask_user")
+
+            with open(log_path, "r", encoding="utf-8") as fh:
+                rows = [json.loads(line) for line in fh if line.strip()]
+            self.assertEqual(len(rows), 5)
+            required = {
+                "timestamp", "request_id", "step_index", "model_name", "model_role",
+                "quantization", "total_runtime_ms", "image_preprocess_ms", "prefill_ms",
+                "decode_ms", "prompt_tokens", "generated_tokens", "tokens_per_sec",
+                "fallback_triggered", "fallback_reason", "model_response",
+            }
+            for row in rows:
+                self.assertTrue(required.issubset(row.keys()))
+            self.assertEqual(rows[0]["model_role"], "primary_scorer")
+            self.assertEqual(rows[1]["model_role"], "fallback_vlm")
+            self.assertNotIn("secret-token-123456", rows[3]["model_response"])
+            self.assertIn("[redacted]", rows[3]["model_response"])
+
+
+if __name__ == "__main__":
+    unittest.main()
