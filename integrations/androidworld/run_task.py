@@ -31,14 +31,17 @@ _set = agent.set_max_steps
 agent.set_max_steps = lambda n: _set(min(int(n), a.max_steps))
 
 def _timeout(*_): raise TimeoutError("wall cap %d s" % a.wall_s)
-signal.signal(signal.SIGALRM, _timeout); signal.alarm(a.wall_s)
+# SIGALRM is Unix-only; on Windows the wall cap is skipped and --max-steps is the
+# only bound (the awbridge child dies with this process when it exits).
+if hasattr(signal, "SIGALRM"):
+    signal.signal(signal.SIGALRM, _timeout); signal.alarm(a.wall_s)
 t0 = time.time()
 try:
     res = suite_utils.run(suite, agent, demo_mode=False, return_full_episode_data=True)
     print("RESULT", a.task, res)
 except TimeoutError as e:
-    os.system("pkill -KILL -P %d -f awbridge" % os.getpid())
     print("WALL_CAP", e)
 finally:
-    signal.alarm(0)
+    if hasattr(signal, "SIGALRM"):
+        signal.alarm(0)
     print("seconds %.0f" % (time.time() - t0))
