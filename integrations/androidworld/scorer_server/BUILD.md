@@ -49,3 +49,20 @@ cmake --build integrations/androidworld/scorer_server/build -j
 
 - `printf` is not enough here (hex input). Use `scorer_client.Scorer(<server>, <gguf>)` from the parent folder: it waits for READY and returns scores.
 - The scorer uses the history-format input (`task: / | prior_actions: / | screen: / candidate: ` prefixes, see `train_prep/shared_policy.py`). It is paired with the `mmbert_history6` / `mmbert_no_history` GGUFs (or the published `c1_last_f32.gguf`).
+
+## Model weights (checkpoint epoch)
+
+The `history_comparison/` GGUFs and ONNX files are **Epoch 2** (`a4d709c2`). When
+verifying the scorer against the PyTorch reference (`score.py`), compare against the
+Epoch-2 HF checkpoint, not the older Epoch-1 copy (`9ca1c352`, cached as
+`history_comparison_hf/`). Epoch 1 vs Epoch 2 differ by ~5e-2 in `head.norm.weight`
+from training updates, which shifts logits by ~3 units — that is a checkpoint mismatch,
+not a scorer or export bug.
+
+Expected Epoch-2 logits on `example_input.json`:
+- `no_history`: `[-3.4346, -9.1609]`
+- `history6`: `[14.265, 7.368]`
+
+The packed kernel's sliding-window radius is `n_swa / 2 = 64`, which matches HF's
+`config.sliding_window = local_attention // 2 = 64` (not `local_attention = 128`), so the
+SWA handling is correct.
