@@ -100,6 +100,9 @@ tools/rehearsal/
 # Firebase config is fetched per machine and never committed
 apps/android/app/google-services.json
 
+# Vendored llama.cpp for the scorer_server build (fetched via FetchContent, never committed)
+integrations/androidworld/scorer_server/third_party/
+
 # Windows packaging output
 out/
 
