@@ -18,6 +18,7 @@ ap.add_argument("--task", required=True, help="AndroidWorld task class name, e.g
 ap.add_argument("--binary", required=True); ap.add_argument("--server", required=True); ap.add_argument("--gguf", required=True)
 ap.add_argument("--adb", required=True); ap.add_argument("--console-port", type=int, default=5554)
 ap.add_argument("--seed", type=int, default=30); ap.add_argument("--max-steps", type=int, default=15); ap.add_argument("--wall-s", type=int, default=600)
+ap.add_argument("--vlm-only", action="store_true", help="skip the mmbert scorer and route every step to MAI-UI-2B (mock if no weights configured)")
 a = ap.parse_args()
 
 env = env_launcher.load_and_setup_env(console_port=a.console_port, emulator_setup=False, adb_path=a.adb)
@@ -25,7 +26,13 @@ env.hide_automation_ui()
 suite = suite_utils.create_suite(registry.TaskRegistry().get_registry("android_world"), n_task_combinations=1, seed=a.seed, tasks=[a.task], use_identical_params=False)
 suite.suite_family = "android_world"
 
-agent = HopaAWAgentP6(env, a.binary, a.server, a.gguf, max_steps=a.max_steps)
+agent = (
+    __import__("aw_agent_mai_fallback", fromlist=["HopaAWAgentWithMaiFallback"]).HopaAWAgentWithMaiFallback(
+        env, a.binary, a.server, a.gguf, max_steps=a.max_steps, vlm_only=True,
+    )
+    if a.vlm_only
+    else HopaAWAgentP6(env, a.binary, a.server, a.gguf, max_steps=a.max_steps)
+)
 agent.setting_reader = make_setting_transport(env.controller)   # independent Settings reader; without it the toggle probe fails closed
 _set = agent.set_max_steps
 agent.set_max_steps = lambda n: _set(min(int(n), a.max_steps))

@@ -11,7 +11,7 @@ from typing import Any, Optional
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import aw_agent_p6 as p6
 import hopa_rpc
-from mai_ui_client import MaiUiOpenAiClient, MaiUiServerClient
+from mai_ui_client import MaiUiCompletion, MaiUiOpenAiClient, MaiUiServerClient
 from mai_ui_fallback import MaiUiConfig, MaiUiFallbackController
 from runtime_logger import ModelRuntimeLogger, TimedScorer
 
@@ -37,6 +37,19 @@ class AWDeviceWithScreenshot(p6.p5.p4.base.AWDevice):
         return getattr(self, "_last_png_bytes", None)
 
 
+class _MockMaiUiVlm:
+    """Placeholder VLM used when `vlm_only` is set but no real MAI-UI-2B weights
+    or `mai_ui_server` are configured. It only proves the fallback routing fires;
+    it does not look at the screenshot or act on the task."""
+
+    def complete(self, messages, images_b64, max_tokens=384, temperature=0.0, top_p=0.8, top_k=20):
+        return MaiUiCompletion(
+            text='<thinking>Mock MAI-UI-2B: no weights configured.</thinking>'
+                 '<tool_call>{"name":"mobile_use","arguments":'
+                 '{"action":"answer","text":"Mock VLM response (no MAI-UI-2B weights loaded)."}}</tool_call>',
+        )
+
+
 class HopaAWAgentWithMaiFallback(p6.HopaAWAgentP6):
     """Runs `mmbert` / `sef1` scorer as primary, falling back to MAI-UI-2B VLM."""
 
@@ -51,6 +64,7 @@ class HopaAWAgentWithMaiFallback(p6.HopaAWAgentP6):
         telemetry_logger: Optional[ModelRuntimeLogger] = None,
         vlm_client: Optional[Any] = None,
         confirmation_hook: Optional[Any] = None,
+        vlm_only: bool = False,
     ) -> None:
         super().__init__(env, bin_path, server, gguf, max_steps=max_steps)
         self.mai_config = mai_ui_config or MaiUiConfig.from_env()
@@ -59,6 +73,7 @@ class HopaAWAgentWithMaiFallback(p6.HopaAWAgentP6):
             redact_sensitive=self.mai_config.redact_logs,
         )
         self.scorer = TimedScorer(self.scorer, self.telemetry_logger)
+        self.vlm_only = vlm_only
         if vlm_client is None:
             if self.mai_config.openai_base_url:
                 vlm_client = MaiUiOpenAiClient(
@@ -75,6 +90,8 @@ class HopaAWAgentWithMaiFallback(p6.HopaAWAgentP6):
                     gpu_layers=self.mai_config.gpu_layers,
                     preload=self.mai_config.preload,
                 )
+        if vlm_client is None and vlm_only:
+            vlm_client = _MockMaiUiVlm()
         self.vlm_client = vlm_client
         self.vlm_controller = (
             MaiUiFallbackController(
@@ -119,6 +136,8 @@ class HopaAWAgentWithMaiFallback(p6.HopaAWAgentP6):
             self.vlm_controller.reset()
 
         def _timed_rank(req):
+            if self.vlm_only:
+                return {"fallback": True, "fallback_reason": "scorer_unavailable"}
             self.scorer.set_context(self._current_run_id, int(req.get("step", 0)))
             return self._rank(req)
 
