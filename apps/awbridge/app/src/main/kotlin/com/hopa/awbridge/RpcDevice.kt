@@ -87,7 +87,16 @@ class RpcDevice(private val rpc: RpcChannel) : DevicePort {
     }
     override suspend fun foreground(): String =
         rpc.call("device.foreground")["app"]?.jsonPrimitive?.contentOrNull.orEmpty()
-    override suspend fun screenshot(): ByteArray? = null
+    override suspend fun screenshot(): ByteArray? {
+        val r = runCatching { rpc.call("device.screenshot") }.getOrNull() ?: return null
+        val b64 = r["b64"]?.jsonPrimitive?.contentOrNull
+            ?: r["png_b64"]?.jsonPrimitive?.contentOrNull
+            ?: r["jpeg_b64"]?.jsonPrimitive?.contentOrNull
+            ?: return null
+        if (b64.isBlank()) return null
+        return runCatching { java.util.Base64.getDecoder().decode(b64) }.getOrNull()
+    }
+    override suspend fun screenshotForVision(): ByteArray? = screenshot()
     override suspend fun apps(): List<InstalledApp> =
         (rpc.call("device.apps")["apps"] as? JsonArray ?: JsonArray(emptyList())).map {
             val o = it.jsonObject

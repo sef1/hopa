@@ -66,6 +66,8 @@ class TurnRunner(
     private val graphs: GraphStepSource? = null,
     /** The tree ranker rung, between commands and the model; null disables it. */
     private val tree: DecisionPolicy? = null,
+    /** Capture redacted frames for on-device VLM fallback even when cloud vision is off. */
+    private val captureScreenshotForFallback: Boolean = false,
 ) {
     suspend fun run(
         request: TurnRequest,
@@ -202,6 +204,7 @@ class TurnRunner(
             knowledge = tables,
             decisions = decisions,
             maxTokensPerTurn = request.maxTokensPerTurn,
+            captureScreenshotForFallback = captureScreenshotForFallback,
         )
         val result = withTimeoutOrNull(request.timeoutMillis) {
             loop.run(

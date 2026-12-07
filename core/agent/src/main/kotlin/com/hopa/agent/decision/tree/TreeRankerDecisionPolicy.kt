@@ -46,31 +46,59 @@ class TreeRankerDecisionPolicy(
 
     override val name: String = "tree"
 
-    override suspend fun decide(input: DecisionInput): DecisionOutcome {
+    data class Evaluation(
+        val outcome: DecisionOutcome,
+        val topCandidate: String? = null,
+        val topProbability: Double = 0.0,
+        val runnerUpProbability: Double = 0.0,
+        val margin: Double = 0.0,
+        val missReason: String? = null,
+    )
+
+    override suspend fun decide(input: DecisionInput): DecisionOutcome = evaluate(input).outcome
+
+    suspend fun evaluate(input: DecisionInput): Evaluation {
         if (input.atStepLimit || input.step < firstStep || input.step > lastStep) {
-            return DecisionOutcome(Decision.NoPath)
+            return Evaluation(
+                outcome = DecisionOutcome(Decision.NoPath),
+                missReason = if (input.step > lastStep) "step_beyond_primary_window" else "outside_step_window",
+            )
         }
-        if (!runCatching { enabled() }.getOrDefault(false)) return DecisionOutcome(Decision.NoPath)
-        val observation = input.observation ?: return DecisionOutcome(Decision.NoPath)
+        if (!runCatching { enabled() }.getOrDefault(false)) {
+            return Evaluation(DecisionOutcome(Decision.NoPath), missReason = "disabled")
+        }
+        val observation = input.observation ?: return Evaluation(
+            DecisionOutcome(Decision.NoPath),
+            missReason = "no_observation",
+        )
 
         val candidates = TreeCandidates.build(input.context.goal, observation)
-        if (candidates.size < 2) return DecisionOutcome(Decision.NoPath)
+        if (candidates.size < 2) {
+            return Evaluation(DecisionOutcome(Decision.NoPath), missReason = "insufficient_candidates")
+        }
         val summary = TreeCandidates.summary(observation)
         val labels = candidates.map { it.label }
 
         // Loading a 140M-parameter session can take a second on a phone; keep
         // both the load and the score off the caller's thread and under a cap.
+        var engineMissing = false
         val scores = withTimeoutOrNull(budgetMillis) {
             withContext(Dispatchers.Default) {
                 val engine = runCatching { scorer() }.getOrNull()
                 if (engine == null) {
+                    engineMissing = true
                     null
                 } else {
                     runCatching { engine.score(input.context.goal, summary, labels) }.getOrNull()
                 }
             }
-        } ?: return DecisionOutcome(Decision.NoPath)
-        if (scores.size < candidates.size) return DecisionOutcome(Decision.NoPath)
+        } ?: return Evaluation(
+            DecisionOutcome(Decision.NoPath),
+            missReason = if (engineMissing) "scorer_unavailable" else "scorer_timeout_or_error",
+        )
+        if (scores.size < candidates.size) {
+            return Evaluation(DecisionOutcome(Decision.NoPath), missReason = "incomplete_scores")
+        }
 
         val probabilities = softmax(scores.copyOf(candidates.size))
         var best = 0
@@ -82,27 +110,72 @@ class TreeRankerDecisionPolicy(
             if (index != best) runnerUp = maxOf(runnerUp, probabilities[index].toDouble())
         }
         val winner = probabilities[best].toDouble()
-        if (winner < minProbability || winner - runnerUp.coerceAtLeast(0.0) < minMargin) {
-            onOutcome("skip: best=${labels[best]} p=${format(winner)} margin=${format(winner - runnerUp)}")
-            return DecisionOutcome(Decision.NoPath)
+        val margin = winner - runnerUp.coerceAtLeast(0.0)
+        if (winner < minProbability || margin < minMargin) {
+            val reason = if (winner < minProbability) "low_confidence" else "low_margin"
+            onOutcome("skip: best=${labels[best]} p=${format(winner)} margin=${format(margin)}")
+            return Evaluation(
+                outcome = DecisionOutcome(Decision.NoPath),
+                topCandidate = labels[best],
+                topProbability = winner,
+                runnerUpProbability = runnerUp,
+                margin = margin,
+                missReason = reason,
+            )
         }
 
         val chosen = candidates[best]
         if (isRisky(chosen)) {
             onOutcome("skip risky: ${chosen.label}")
-            return DecisionOutcome(Decision.NoPath)
+            return Evaluation(
+                outcome = DecisionOutcome(Decision.NoPath),
+                topCandidate = chosen.label,
+                topProbability = winner,
+                runnerUpProbability = runnerUp,
+                margin = margin,
+                missReason = "risky_action",
+            )
         }
         if (chosen.kind == TreeCandidate.Kind.TYPE && !wantsTyping(input.context.goal)) {
             onOutcome("skip: no typing in this goal (${chosen.label})")
-            return DecisionOutcome(Decision.NoPath)
+            return Evaluation(
+                outcome = DecisionOutcome(Decision.NoPath),
+                topCandidate = chosen.label,
+                topProbability = winner,
+                runnerUpProbability = runnerUp,
+                margin = margin,
+                missReason = "typing_not_requested",
+            )
         }
         val action = actionFor(chosen) ?: run {
             onOutcome("skip: ${chosen.label} is not an action")
-            return DecisionOutcome(Decision.NoPath)
+            return Evaluation(
+                outcome = DecisionOutcome(Decision.NoPath),
+                topCandidate = chosen.label,
+                topProbability = winner,
+                runnerUpProbability = runnerUp,
+                margin = margin,
+                missReason = "unresolved_action",
+            )
         }
-        if (action.kind == "ui.type" && action.text.isNullOrBlank()) return DecisionOutcome(Decision.NoPath)
-        onOutcome("act: ${chosen.label} p=${format(winner)} margin=${format(winner - runnerUp)}")
-        return DecisionOutcome(decision = Decision.Act(action), policy = name)
+        if (action.kind == "ui.type" && action.text.isNullOrBlank()) {
+            return Evaluation(
+                outcome = DecisionOutcome(Decision.NoPath),
+                topCandidate = chosen.label,
+                topProbability = winner,
+                runnerUpProbability = runnerUp,
+                margin = margin,
+                missReason = "empty_type_payload",
+            )
+        }
+        onOutcome("act: ${chosen.label} p=${format(winner)} margin=${format(margin)}")
+        return Evaluation(
+            outcome = DecisionOutcome(decision = Decision.Act(action), policy = name),
+            topCandidate = chosen.label,
+            topProbability = winner,
+            runnerUpProbability = runnerUp,
+            margin = margin,
+        )
     }
 
     private fun actionFor(candidate: TreeCandidate): Action? = when (candidate.kind) {

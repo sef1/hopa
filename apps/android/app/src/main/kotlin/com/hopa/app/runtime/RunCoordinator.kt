@@ -44,11 +44,33 @@ class RunCoordinator(
             decisions = container.decisions,
             commands = container.commands,
             graphs = container.graphs,
-            tree = com.hopa.agent.decision.tree.TreeRankerDecisionPolicy(
-                scorer = { container.treeScorer() },
-                enabled = { container.settings.settings.first().treeRanker },
-                onOutcome = { line -> android.util.Log.i("HopaTree", line) },
-            ),
+            tree = run {
+                val cfg = container.maiUiConfig()
+                val primaryTree = com.hopa.agent.decision.tree.TreeRankerDecisionPolicy(
+                    scorer = { container.treeScorer() },
+                    enabled = { container.settings.settings.first().treeRanker },
+                    minProbability = cfg.primaryConfidenceThreshold,
+                    minMargin = cfg.primaryMinMargin,
+                    lastStep = cfg.primaryMaxStepForSingleShot,
+                    onOutcome = { line -> android.util.Log.i("HopaTree", line) },
+                )
+                val maiUiFallback = com.hopa.agent.decision.vlm.MaiUiDecisionPolicy(
+                    model = container.maiUiFallbackModel,
+                    configProvider = { container.maiUiConfig() },
+                    preprocessor = container.maiUiPreprocessor,
+                )
+                com.hopa.agent.decision.tree.ScorerWithVlmFallbackPolicy(
+                    primary = primaryTree,
+                    fallback = maiUiFallback,
+                    configProvider = { container.maiUiConfig() },
+                    fallbackEnabled = {
+                        container.settings.settings.first().treeRanker &&
+                            container.maiUiConfig().isConfigured()
+                    },
+                    onRoute = { line -> android.util.Log.i("HopaMaiUi", line) },
+                )
+            },
+            captureScreenshotForFallback = container.maiUiConfig().isConfigured(),
         )
     }
 

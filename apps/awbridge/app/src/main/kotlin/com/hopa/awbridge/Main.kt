@@ -2,6 +2,7 @@ package com.hopa.awbridge
 
 import com.hopa.agent.action.ActionExecutor
 import com.hopa.agent.action.ApprovalPolicy
+import com.hopa.agent.decision.vlm.MaiUiConfig
 import com.hopa.agent.loop.AgentLoop
 import com.hopa.agent.loop.LoopConfig
 import com.hopa.catalog.data.ApprovalPolicyData
@@ -12,13 +13,18 @@ import com.hopa.contracts.ports.Clock
 import com.hopa.contracts.turn.TurnContext
 import com.hopa.runlog.record.RunRecordFactory
 import com.hopa.runlog.store.InMemoryRunRecorder
+import com.hopa.runlog.telemetry.JsonlModelTelemetryLogger
+import com.hopa.runlog.telemetry.ModelCallTimer
+import java.io.File
 import java.io.PrintStream
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.JsonArray
-import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.doubleOrNull
 import kotlinx.serialization.json.int
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
@@ -49,6 +55,26 @@ fun main() {
     val maxSteps = cmd["max_steps"]?.jsonPrimitive?.int ?: 14
     val settle = cmd["settle_ms"]?.jsonPrimitive?.long ?: 0L
     val runId = cmd["run_id"]?.jsonPrimitive?.content ?: "aw-run"
+    val fallbackEnabled = cmd["vlm_fallback"]?.jsonPrimitive?.booleanOrNull
+        ?: (System.getenv("HOPA_MAI_UI_FALLBACK") == "1")
+    val baseConfig = MaiUiConfig.fromEnvAndProperties()
+    val config = baseConfig.copy(
+        primaryConfidenceThreshold = cmd["confidence_threshold"]?.jsonPrimitive?.doubleOrNull
+            ?: baseConfig.primaryConfidenceThreshold,
+        primaryMinMargin = cmd["min_margin"]?.jsonPrimitive?.doubleOrNull
+            ?: baseConfig.primaryMinMargin,
+        maxSteps = maxSteps,
+    )
+    val telemetryPath = cmd["telemetry_log"]?.jsonPrimitive?.contentOrNull
+        ?: System.getenv("HOPA_TELEMETRY_LOG")
+    val telemetryLogger = telemetryPath?.takeIf { it.isNotBlank() }?.let { path ->
+        JsonlModelTelemetryLogger(
+            file = File(path),
+            redactSensitiveText = config.redactTelemetryText,
+            redactTypedPayloads = config.redactTypedPayloads,
+        )
+    }
+    val telemetryTimer = telemetryLogger?.let { ModelCallTimer(it) }
     runBlocking {
         val clock = SystemClock()
         val device = RpcDevice(rpc)
@@ -61,10 +87,18 @@ fun main() {
         )
         val knowledge = CatalogSnapshot("aw", emptyList(), emptyList(), ApprovalPolicyData, emptyList())
         val loop = AgentLoop(
-            policy = ScorerPolicy(rpc), device = device, executor = executor,
+            policy = ScorerPolicy(
+                rpc = rpc,
+                fallbackEnabled = fallbackEnabled,
+                config = config,
+                timer = telemetryTimer,
+                runId = runId,
+            ),
+            device = device, executor = executor,
             recorder = recorder, clock = clock,
             config = LoopConfig(maxSteps = maxSteps, settleMillis = settle),
             knowledge = knowledge,
+            captureScreenshotForFallback = fallbackEnabled,
         )
         val result = loop.run(runId, "trace-$runId", TurnContext(goal = goal))
         rpc.notify("done", buildJsonObject {

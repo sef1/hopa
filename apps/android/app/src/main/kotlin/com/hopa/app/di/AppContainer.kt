@@ -216,6 +216,29 @@ class AppContainer @Inject constructor(@ApplicationContext context: Context) : C
     @Volatile
     private var treeScorerCache: com.hopa.contracts.model.ActionScorer? = null
 
+    /** Structured JSONL runtime & response telemetry across all models. */
+    val modelTelemetry: com.hopa.runlog.telemetry.JsonlModelTelemetryLogger by lazy {
+        val cfg = maiUiConfig()
+        com.hopa.runlog.telemetry.JsonlModelTelemetryLogger(
+            file = java.io.File(context.filesDir, "telemetry/model_calls.jsonl"),
+            redactSensitiveText = cfg.redactTelemetryText,
+            redactTypedPayloads = cfg.redactTypedPayloads,
+            onLine = { line -> android.util.Log.i("HopaTelemetry", line) },
+        )
+    }
+
+    val modelCallTimer: com.hopa.runlog.telemetry.ModelCallTimer by lazy {
+        com.hopa.runlog.telemetry.ModelCallTimer(
+            sink = modelTelemetry,
+            clock = com.hopa.contracts.telemetry.MonotonicClock {
+                android.os.SystemClock.elapsedRealtimeNanos()
+            },
+        )
+    }
+
+    fun maiUiConfig(): com.hopa.agent.decision.vlm.MaiUiConfig =
+        com.hopa.engine.llama.MaiUiConfigLoader.load(context)
+
     /**
      * The tree ranker, opened on first use and kept for the process.
      *
@@ -228,13 +251,17 @@ class AppContainer @Inject constructor(@ApplicationContext context: Context) : C
         if (!file.isFile) return null
         return synchronized(this) {
             treeScorerCache ?: runCatching {
-                val started = System.currentTimeMillis()
-                com.hopa.mmbert.MmBertScorer.open(context, file).also {
-                    android.util.Log.i(
-                        "HopaTree",
-                        "ranker opened in ${System.currentTimeMillis() - started} ms",
-                    )
-                }
+                val started = android.os.SystemClock.elapsedRealtimeNanos()
+                val raw = com.hopa.mmbert.MmBertScorer.open(context, file)
+                val openedMs = (android.os.SystemClock.elapsedRealtimeNanos() - started) / 1_000_000.0
+                android.util.Log.i("HopaTree", "ranker opened in ${"%.2f".format(openedMs)} ms")
+                com.hopa.runlog.telemetry.TimedActionScorer(
+                    delegate = raw,
+                    timer = modelCallTimer,
+                    modelName = "mmbert-small-ui-scorer",
+                    quantization = "fp32",
+                    modelRole = com.hopa.contracts.telemetry.ModelRole.PRIMARY_SCORER,
+                )
             }.onFailure {
                 android.util.Log.w("HopaTree", "ranker failed to open", it)
             }.getOrNull()?.also { treeScorerCache = it }
@@ -769,18 +796,67 @@ class AppContainer @Inject constructor(@ApplicationContext context: Context) : C
         },
     )
 
+    private val maiUiEngine: com.hopa.engine.llama.MaiUiMtmdEngine =
+        com.hopa.engine.llama.MaiUiMtmdEngine(
+            configProvider = { maiUiConfig() },
+            thermalStatus = {
+                (context.getSystemService(Context.POWER_SERVICE) as android.os.PowerManager)
+                    .currentThermalStatus
+            },
+        )
+
+    val maiUiPreprocessor: com.hopa.agent.decision.vlm.MaiUiImagePreprocessor =
+        com.hopa.engine.llama.AndroidImagePreprocessor()
+
     /** Free the model's memory when Android is short or the app is in the background. */
     fun releaseLocalModel() {
         localEngine.release()
+        maiUiEngine.release()
+    }
+
+    suspend fun preloadMaiUiIfConfigured() {
+        maiUiEngine.preloadIfConfigured()
     }
 
     override val modelFactory: ModelFactory = ModelFactory(localEngine = localEngine)
 
     override val localTokens: kotlinx.coroutines.flow.Flow<String> = localEngine.tokens
 
-    val model = SettingsModelPort(settings, modelFactory, ProviderChoiceRules())
+    private val rawModel = SettingsModelPort(settings, modelFactory, ProviderChoiceRules())
+    private val rawCloudModel: ModelPort = CloudModelPort(settings, modelFactory)
+
+    val model: ModelPort by lazy {
+        com.hopa.runlog.telemetry.TimedModelPort(
+            delegate = rawModel,
+            timer = modelCallTimer,
+            modelNameProvider = {
+                if (selectedModel.isNotBlank()) selectedModel else "hopa-primary-llm"
+            },
+            modelRole = com.hopa.contracts.telemetry.ModelRole.LOCAL_LLM,
+            quantizationProvider = { "Q4_K_M" },
+        )
+    }
+
     /** The last rung: the API model, used only when the turn allows it. */
-    val cloudModel: ModelPort = CloudModelPort(settings, modelFactory)
+    val cloudModel: ModelPort by lazy {
+        com.hopa.runlog.telemetry.TimedModelPort(
+            delegate = rawCloudModel,
+            timer = modelCallTimer,
+            modelNameProvider = { "cloud-api" },
+            modelRole = com.hopa.contracts.telemetry.ModelRole.CLOUD_LLM,
+            quantizationProvider = { "fp16/cloud" },
+        )
+    }
+
+    val maiUiFallbackModel: ModelPort by lazy {
+        com.hopa.runlog.telemetry.TimedModelPort(
+            delegate = maiUiEngine,
+            timer = modelCallTimer,
+            modelNameProvider = { maiUiConfig().modelName },
+            modelRole = com.hopa.contracts.telemetry.ModelRole.FALLBACK_VLM,
+            quantizationProvider = { maiUiConfig().quantization },
+        )
+    }
     /** Shared by the settings screen's "Test the model" button. */
 
     /** A bridge-backed device when Settings has an address and a token. */

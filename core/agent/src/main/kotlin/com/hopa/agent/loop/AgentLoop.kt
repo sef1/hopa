@@ -9,16 +9,19 @@ import com.hopa.agent.decision.Decision
 import com.hopa.agent.decision.DecisionInput
 import com.hopa.agent.decision.DecisionPolicy
 import com.hopa.agent.decision.DecisionRuntime
+import com.hopa.agent.decision.vlm.DisplayGeometry
 import com.hopa.agent.prompt.ScreenRenderer
 import com.hopa.agent.turn.Handoff
 import com.hopa.catalog.routing.CatalogRoutes
 import com.hopa.catalog.store.CatalogSnapshot
 import com.hopa.contracts.error.ErrorCodes
 import com.hopa.contracts.error.HopaError
+import com.hopa.contracts.json.ObservationHasher
 import com.hopa.contracts.model.ModelMessage
 import com.hopa.contracts.model.ModelUsage
 import com.hopa.contracts.ports.Clock
 import com.hopa.contracts.ports.DevicePort
+import com.hopa.contracts.telemetry.ModelTelemetryContext
 import com.hopa.contracts.turn.TurnContext
 import com.hopa.contracts.turn.TurnResult
 import com.hopa.contracts.wire.ActionKind
@@ -30,6 +33,7 @@ import com.hopa.decision.ActionCandidate
 import com.hopa.decision.ActionClass
 import com.hopa.decision.Verb
 import com.hopa.runlog.store.RunRecorder
+import com.hopa.runlog.telemetry.ModelTelemetryScope
 
 /**
  * The step loop. One question per pass: what is the next move?
@@ -60,6 +64,8 @@ class AgentLoop(
     private val decisions: DecisionRuntime? = null,
     /** Stop once the turn has spent more than this; 0 disables the cap. */
     private val maxTokensPerTurn: Int = 0,
+    /** Capture redacted frames for on-device VLM fallback even when cloud vision is off. */
+    private val captureScreenshotForFallback: Boolean = false,
 ) {
     suspend fun run(
         runId: String,
@@ -88,6 +94,9 @@ class AgentLoop(
         // Which policies answered a step: the receipt names the path from this.
         val used = mutableSetOf<String>()
         var usage = ModelUsage()
+        var previousExecutionFailed = false
+        var previousFailureReason: String? = null
+        val actionScreenHashes = mutableListOf<String>()
 
         fun finish(answer: String, options: List<String> = emptyList(), error: HopaError? = null): TurnResult {
             return TurnResult(
@@ -120,26 +129,44 @@ class AgentLoop(
 
                 StepGate.Proceed -> Unit
             }
-            val frames = if (context.vision) {
+            val frames = if (context.vision || captureScreenshotForFallback) {
                 runCatching { device.screenshotForVision() }.getOrNull()?.let { bytes ->
                     listOf(java.util.Base64.getEncoder().encodeToString(bytes))
                 }.orEmpty()
             } else {
                 emptyList()
             }
+            val currentScreenHash = observation?.let { ObservationHasher.hashOf(it) }
+            val currentGeometry = observation?.screenSize
+                ?.takeIf { it.width > 0 && it.height > 0 }
+                ?.let { size ->
+                    DisplayGeometry(
+                        width = size.width,
+                        height = size.height,
+                        rotationDegrees = observation!!.rotation * 90,
+                    )
+                }
 
-            val outcome = policy.decide(
-                DecisionInput(
-                    context = context,
-                    observation = observation,
-                    step = step,
-                    notes = notes.toList(),
-                    webAvailable = webAvailable,
-                    visibleWeb = visibleWeb,
-                    screenshot = frames.firstOrNull(),
-                    launchedApps = launched.toSet(),
-                ),
-            )
+            val outcome = ModelTelemetryScope.withTelemetry(
+                ModelTelemetryContext(requestId = runId, stepIndex = step),
+            ) {
+                policy.decide(
+                    DecisionInput(
+                        context = context,
+                        observation = observation,
+                        step = step,
+                        notes = notes.toList(),
+                        webAvailable = webAvailable,
+                        visibleWeb = visibleWeb,
+                        screenshot = frames.firstOrNull(),
+                        launchedApps = launched.toSet(),
+                        previousExecutionFailed = previousExecutionFailed,
+                        previousFailureReason = previousFailureReason,
+                        screenHash = currentScreenHash,
+                        displayGeometry = currentGeometry,
+                    ),
+                )
+            }
             usage = usage.plus(outcome.usage)
             if (maxTokensPerTurn > 0 && usage.totalTokens > maxTokensPerTurn) {
                 return finish(
@@ -242,10 +269,16 @@ class AgentLoop(
             }
 
             val signature = "${action.kind}|${action.ref}|${action.text}|${action.app}|${action.x},${action.y}"
+            val screenPair = "$signature|${currentScreenHash.orEmpty()}"
             if (action.kindOrNull() !in ActionKindRules.READ_ONLY) {
                 steps += signature
+                if (!currentScreenHash.isNullOrBlank()) {
+                    actionScreenHashes += screenPair
+                }
             }
-            if (steps.count { it == signature } >= 3) {
+            if (steps.count { it == signature } >= 3 ||
+                (!currentScreenHash.isNullOrBlank() && actionScreenHashes.count { it == screenPair } >= 3)
+            ) {
                 // Tapping the same field forever is a failure, not progress.
                 return finish(
                     answer = "I kept repeating the same step, so I stopped. " +
@@ -348,6 +381,13 @@ class AgentLoop(
                 )
             }
             narration += RunNarrator.line(action, result.record.executed, result.record.error, names)
+            previousExecutionFailed = !result.record.executed ||
+                (action.kind == "ui.launch" && !result.record.verified)
+            previousFailureReason = if (previousExecutionFailed) {
+                result.record.error ?: if (action.kind == "ui.launch") "launch_unverified" else "step_failed"
+            } else {
+                null
+            }
             observation = result.observation
             clock.sleep(config.settleMillis)
             notes += ModelMessage("user", screenRenderer.render(result.observation))

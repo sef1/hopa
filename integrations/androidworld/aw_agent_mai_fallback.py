@@ -1,0 +1,148 @@
+"""AndroidWorld agent extending HopaAWAgentP6 with 4-bit MAI-UI-2B fallback
+and unified JSONL runtime telemetry across all models (`mmbert` + `MAI-UI-2B`).
+"""
+from __future__ import annotations
+
+import io
+import os
+import sys
+from typing import Any, Optional
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import aw_agent_p6 as p6
+import hopa_rpc
+from mai_ui_client import MaiUiOpenAiClient, MaiUiServerClient
+from mai_ui_fallback import MaiUiConfig, MaiUiFallbackController
+from runtime_logger import ModelRuntimeLogger, TimedScorer
+
+
+class AWDeviceWithScreenshot(p6.p5.p4.base.AWDevice):
+    """AWDevice that also retains the latest screenshot bytes for VLM fallback."""
+
+    def observe(self):
+        self._last_png_bytes: Optional[bytes] = None
+        obs = super().observe()
+        try:
+            from PIL import Image  # type: ignore
+
+            st = self.env.get_state(wait_to_stabilize=False)
+            buf = io.BytesIO()
+            Image.fromarray(st.pixels).save(buf, format="PNG")
+            self._last_png_bytes = buf.getvalue()
+        except Exception:
+            self._last_png_bytes = None
+        return obs
+
+    def screenshot(self) -> Optional[bytes]:
+        return getattr(self, "_last_png_bytes", None)
+
+
+class HopaAWAgentWithMaiFallback(p6.HopaAWAgentP6):
+    """Runs `mmbert` / `sef1` scorer as primary, falling back to MAI-UI-2B VLM."""
+
+    def __init__(
+        self,
+        env: Any,
+        bin_path: str,
+        server: str,
+        gguf: str,
+        max_steps: int = 15,
+        mai_ui_config: Optional[MaiUiConfig] = None,
+        telemetry_logger: Optional[ModelRuntimeLogger] = None,
+        vlm_client: Optional[Any] = None,
+        confirmation_hook: Optional[Any] = None,
+    ) -> None:
+        super().__init__(env, bin_path, server, gguf, max_steps=max_steps)
+        self.mai_config = mai_ui_config or MaiUiConfig.from_env()
+        self.telemetry_logger = telemetry_logger or ModelRuntimeLogger(
+            log_path=os.environ.get("HOPA_TELEMETRY_LOG") or None,
+            redact_sensitive=self.mai_config.redact_logs,
+        )
+        self.scorer = TimedScorer(self.scorer, self.telemetry_logger)
+        if vlm_client is None:
+            if self.mai_config.openai_base_url:
+                vlm_client = MaiUiOpenAiClient(
+                    self.mai_config.openai_base_url,
+                    model_name=self.mai_config.model_name,
+                )
+            elif self.mai_config.server_bin and self.mai_config.llm_gguf_path and self.mai_config.mmproj_gguf_path:
+                vlm_client = MaiUiServerClient(
+                    server_bin=self.mai_config.server_bin,
+                    llm_gguf_path=self.mai_config.llm_gguf_path,
+                    mmproj_gguf_path=self.mai_config.mmproj_gguf_path,
+                    threads=self.mai_config.threads,
+                    context_size=self.mai_config.context_size,
+                    gpu_layers=self.mai_config.gpu_layers,
+                    preload=self.mai_config.preload,
+                )
+        self.vlm_client = vlm_client
+        self.vlm_controller = (
+            MaiUiFallbackController(
+                vlm_client=vlm_client,
+                config=self.mai_config,
+                telemetry=self.telemetry_logger,
+                confirmation_hook=confirmation_hook,
+            )
+            if vlm_client is not None
+            else None
+        )
+
+    def _vlm_decide(self, req: dict) -> dict:
+        if self.vlm_controller is None:
+            return {"raw_response": ""}
+        shot = self.dev.screenshot() or b""
+        w = int(req.get("width") or self.dev.screen[0])
+        h = int(req.get("height") or self.dev.screen[1])
+        return self.vlm_controller.decide(
+            request_id=self._current_run_id,
+            goal=req["goal"],
+            step=int(req.get("step", 0)),
+            screenshot_bytes=shot,
+            screen_width=w,
+            screen_height=h,
+            rotation_degrees=int(req.get("rotation", 0)) * 90,
+            screen_hash=req.get("screen_hash", ""),
+            fallback_reason=req.get("reason", "low_confidence"),
+        )
+
+    def step(self, goal: str):
+        self.ep = getattr(self, "ep", -1) + 1
+        self._current_run_id = f"aw-ep-{self.ep}"
+        self.env.hide_automation_ui()
+        self.dev = AWDeviceWithScreenshot(self.env)
+        self.state = p6.p5.PolicyState() if hasattr(p6.p5, "PolicyState") else __import__("aw_policy_p3").PolicyState()
+        self.rank_log = []
+        self.used = set()
+        self.unsupported = []
+        self.app = __import__("goal_rules").app_for_goal(goal)
+        if self.vlm_controller is not None:
+            self.vlm_controller.reset()
+
+        def _timed_rank(req):
+            self.scorer.set_context(self._current_run_id, int(req.get("step", 0)))
+            return self._rank(req)
+
+        r = hopa_rpc.run(
+            self.bin,
+            goal,
+            self.dev,
+            _timed_rank,
+            self._text,
+            lambda g: None,
+            self._app,
+            max_steps=self.max_steps,
+            run_id=self._current_run_id,
+            vlm_source=self._vlm_decide,
+            vlm_fallback=self.vlm_controller is not None,
+            confidence_threshold=self.mai_config.confidence_threshold,
+            min_margin=self.mai_config.min_margin,
+        )
+        return __import__("android_world.agents.base_agent", fromlist=["AgentInteractionResult"]).AgentInteractionResult(
+            True,
+            {
+                "hopa": r["done"],
+                "events": r["events"],
+                "rc": r["rc"],
+                "telemetry": self.telemetry_logger.records,
+            },
+        )

@@ -58,6 +58,14 @@ data class DecisionInput(
     val screenshot: String? = null,
     /** Packages this turn already opened; the plan rung uses the next unopened one. */
     val launchedApps: Set<String> = emptySet(),
+    /** True when the previous step failed to execute or verify (e.g. app launch failure). */
+    val previousExecutionFailed: Boolean = false,
+    /** Reason recorded for [previousExecutionFailed], if any. */
+    val previousFailureReason: String? = null,
+    /** Stable hash of the current observation screen/tree for loop detection. */
+    val screenHash: String? = null,
+    /** Display geometry for mapping normalized VLM coordinates to pixels. */
+    val displayGeometry: com.hopa.agent.decision.vlm.DisplayGeometry? = null,
 )
 
 data class DecisionOutcome(

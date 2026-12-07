@@ -71,6 +71,7 @@ class HopaApplication : Application() {
         // rather than resurrect a question whose turn is gone.
         scope.launch {
             runCatching { container.pendingApprovals.clearAll() }
+            runCatching { container.preloadMaiUiIfConfigured() }
         }
         // A fresh install has no FCM token until something asks for one, and the
         // gateway needs it in device.hello before it can wake this phone.
