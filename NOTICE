@@ -49,3 +49,12 @@ Third-party components
    their respective package manifests (pyproject.toml, oh-package.json5) and are
    distributed under their own licenses. Keep an SBOM current for the project's
    configuration-management deliverables.
+
+8. MAI-UI (Tongyi-MAI / Alibaba Cloud)
+   Project: https://github.com/Tongyi-MAI/MAI-UI
+   Weights: https://huggingface.co/mradermacher/MAI-UI-2B-GGUF
+   License: Apache-2.0.
+   The MAI-UI-2B mobile system prompt, `<thinking>` / `<tool_call>` action schema,
+   0-999 normalized coordinate convention, and sliding multimodal trajectory
+   window follow the published MAI-UI specification. The Kotlin, C++ (`libmtmd`),
+   and Python adapters are HOPA's own code.

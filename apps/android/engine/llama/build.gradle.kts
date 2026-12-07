@@ -40,7 +40,9 @@ android {
 
 dependencies {
     api(project(":inference"))
+    api(project(":agent"))
     implementation(libs.kotlinx.coroutines.android)
+    implementation(libs.kotlinx.serialization.json)
     implementation(libs.okhttp)
 
     testImplementation(libs.junit)

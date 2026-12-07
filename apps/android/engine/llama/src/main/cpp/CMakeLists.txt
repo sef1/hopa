@@ -8,11 +8,18 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 # large, and a tag is a smaller promise to keep than a copy of the sources.
 include(FetchContent)
 
+option(HOPA_ENABLE_VULKAN "Enable Vulkan GPU offload in ggml" OFF)
+
 set(LLAMA_BUILD_TESTS OFF CACHE BOOL "" FORCE)
 set(LLAMA_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
 set(LLAMA_BUILD_SERVER OFF CACHE BOOL "" FORCE)
+set(LLAMA_BUILD_TOOLS OFF CACHE BOOL "" FORCE)
+set(LLAMA_BUILD_MTMD ON CACHE BOOL "" FORCE)
 set(LLAMA_CURL OFF CACHE BOOL "" FORCE)
 set(GGML_OPENMP OFF CACHE BOOL "" FORCE)
+if(HOPA_ENABLE_VULKAN)
+    set(GGML_VULKAN ON CACHE BOOL "" FORCE)
+endif()
 
 FetchContent_Declare(
     llama
@@ -22,6 +29,12 @@ FetchContent_Declare(
 )
 FetchContent_MakeAvailable(llama)
 
-add_library(hopa_llama SHARED src/hopa_llama.cpp)
-target_link_libraries(hopa_llama PRIVATE llama)
+add_library(hopa_llama SHARED
+    src/hopa_llama.cpp
+    src/mai_ui_mtmd.cpp
+)
+target_include_directories(hopa_llama PRIVATE
+    ${llama_SOURCE_DIR}/tools/mtmd
+)
+target_link_libraries(hopa_llama PRIVATE llama mtmd)
 target_compile_options(hopa_llama PRIVATE -O2 -fvisibility=hidden)

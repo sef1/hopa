@@ -253,4 +253,56 @@ Java_com_hopa_localmodel_LlamaEngine_nativeCompleteStream(
     return env->NewStringUTF(out.c_str());
 }
 
+JNIEXPORT jlong JNICALL
+Java_com_hopa_engine_llama_LlamaEngine_nativeLoad(
+        JNIEnv * env,
+        jobject thiz,
+        jstring path,
+        jint contextTokens,
+        jint threads) {
+    return Java_com_hopa_localmodel_LlamaEngine_nativeLoad(env, thiz, path, contextTokens, threads);
+}
+
+JNIEXPORT void JNICALL
+Java_com_hopa_engine_llama_LlamaEngine_nativeFree(
+        JNIEnv * env,
+        jobject thiz,
+        jlong handle) {
+    Java_com_hopa_localmodel_LlamaEngine_nativeFree(env, thiz, handle);
+}
+
+JNIEXPORT void JNICALL
+Java_com_hopa_engine_llama_LlamaEngine_nativeCancel(
+        JNIEnv * env,
+        jobject thiz) {
+    Java_com_hopa_localmodel_LlamaEngine_nativeCancel(env, thiz);
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_hopa_engine_llama_LlamaEngine_nativeApplyTemplate(
+        JNIEnv * env,
+        jobject thiz,
+        jlong handle,
+        jobjectArray roles,
+        jobjectArray contents) {
+    return Java_com_hopa_localmodel_LlamaEngine_nativeApplyTemplate(env, thiz, handle, roles, contents);
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_hopa_engine_llama_LlamaEngine_nativeCompleteStream(
+        JNIEnv * env,
+        jobject thiz,
+        jlong handle,
+        jstring prompt,
+        jint maxTokens,
+        jstring grammar,
+        jfloat temperature,
+        jfloat topP,
+        jint topK,
+        jfloat repeatPenalty,
+        jobject sink) {
+    return Java_com_hopa_localmodel_LlamaEngine_nativeCompleteStream(
+            env, thiz, handle, prompt, maxTokens, grammar, temperature, topP, topK, repeatPenalty, sink);
+}
+
 }  // extern "C"
