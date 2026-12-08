@@ -263,6 +263,10 @@ int main(int argc, char ** argv) {
         const int32_t promptTokens = static_cast<int32_t>(nPast);
 
         llama_sampler * chain = llama_sampler_chain_init(llama_sampler_chain_default_params());
+        // Repetition penalty first, so greedy decoding does not loop on the same
+        // `<tool_call>` block (observed with Qwen3-VL on GUI tasks at temperature 0).
+        llama_sampler_chain_add(chain, llama_sampler_init_penalties(
+            llama_vocab_n_tokens(vocab), 64, 1.05f, 0.0f, 0.0f));
         if (topK > 0) llama_sampler_chain_add(chain, llama_sampler_init_top_k(topK));
         llama_sampler_chain_add(chain, llama_sampler_init_top_p(topP, 1));
         llama_sampler_chain_add(chain, llama_sampler_init_min_p(0.05f, 1));
