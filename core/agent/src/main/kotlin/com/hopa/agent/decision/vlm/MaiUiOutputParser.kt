@@ -41,6 +41,12 @@ object MaiUiOutputParser {
 
     fun parse(raw: String): MaiUiParsedResponse {
         val text = raw.trim()
+            .replace('\u201c', '"')  // "
+            .replace('\u201d', '"')  // "
+            .replace('\u201e', '"')  // "
+            .replace('\u2018', '\'') // '
+            .replace('\u2019', '\'') // '
+            .replace('\u201a', '\'') // '
         require(text.isNotEmpty()) { "MAI-UI-2B returned an empty response" }
 
         val warnings = mutableListOf<String>()
@@ -184,9 +190,17 @@ object MaiUiOutputParser {
         val startCoord = parsePoint(obj["start_coordinate"], warnings, markRepaired)
         val endCoord = parsePoint(obj["end_coordinate"], warnings, markRepaired)
         val textVal = obj["text"]?.jsonPrimitive?.contentOrNull
-        val directionVal = obj["direction"]?.jsonPrimitive?.contentOrNull?.lowercase()
+        var directionVal = obj["direction"]?.jsonPrimitive?.contentOrNull?.lowercase()
         val buttonVal = obj["button"]?.jsonPrimitive?.contentOrNull?.lowercase()
         val statusVal = obj["status"]?.jsonPrimitive?.contentOrNull?.lowercase()
+
+        if (kind == MaiUiActionType.SWIPE && directionVal !in setOf("up", "down", "left", "right")) {
+            directionVal = inferSwipeDirection(coord ?: startCoord, endCoord)
+            if (directionVal != null) {
+                warnings += "inferred swipe direction from coordinate pair"
+                markRepaired()
+            }
+        }
 
         validateFields(kind, coord, startCoord, endCoord, textVal, directionVal, buttonVal)
 
@@ -271,9 +285,13 @@ object MaiUiOutputParser {
             ?.replace("\\n", "\n")
             ?.replace("\\\"", "\"")
             ?.replace("\\'", "'")
-        val directionVal = DIR_REGEX.find(text)?.groupValues?.get(1)?.lowercase()
+        var directionVal = DIR_REGEX.find(text)?.groupValues?.get(1)?.lowercase()
         val buttonVal = BUTTON_REGEX.find(text)?.groupValues?.get(1)?.lowercase()
         val statusVal = STATUS_REGEX.find(text)?.groupValues?.get(1)?.lowercase()
+
+        if (kind == MaiUiActionType.SWIPE && directionVal !in setOf("up", "down", "left", "right")) {
+            directionVal = inferSwipeDirection(coord ?: startCoord, endCoord)
+        }
 
         validateFields(kind, coord, startCoord, endCoord, textVal, directionVal, buttonVal)
 
@@ -287,6 +305,17 @@ object MaiUiOutputParser {
             button = buttonVal,
             status = statusVal,
         )
+    }
+
+    private fun inferSwipeDirection(from: NormalizedPoint?, to: NormalizedPoint?): String? {
+        if (from == null || to == null) return null
+        val dx = to.x - from.x
+        val dy = to.y - from.y
+        return if (kotlin.math.abs(dy) >= kotlin.math.abs(dx)) {
+            if (dy >= 0) "down" else "up"
+        } else {
+            if (dx >= 0) "right" else "left"
+        }
     }
 
     private fun validateFields(

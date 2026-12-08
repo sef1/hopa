@@ -216,6 +216,14 @@ _UNQUOTED_KEY_RE = re.compile(r"([{,]\s*)([A-Za-z_][A-Za-z0-9_]*)\s*:")
 _SINGLE_KEY_RE = re.compile(r"([{,]\s*)'([^'\\]+)'\s*:")
 _SINGLE_VAL_RE = re.compile(r":\s*'([^'\\]*)'")
 _SINGLE_LIST_RE = re.compile(r"([\[,]\s*)'([^'\\]*)'(?=\s*[,\]])")
+_CURLY_QUOTES = str.maketrans({
+    "\u201c": '"',  # "
+    "\u201d": '"',  # "
+    "\u201e": '"',  # "
+    "\u2018": "'",  # '
+    "\u2019": "'",  # '
+    "\u201a": "'",  # '
+})
 
 
 def _collapse_point(raw_vals: Any, warnings: List[str]) -> Tuple[int, int]:
@@ -239,7 +247,7 @@ def _collapse_point(raw_vals: Any, warnings: List[str]) -> Tuple[int, int]:
 
 def parse_mai_ui_output(raw_text: str) -> Dict[str, Any]:
     """Parse `<thinking>` and `<tool_call>` with JSON repair and regex fallback."""
-    text = raw_text.strip()
+    text = raw_text.strip().translate(_CURLY_QUOTES)
     if not text:
         raise ValueError("empty MAI-UI-2B output")
     warnings: List[str] = []
@@ -325,6 +333,23 @@ def parse_mai_ui_output(raw_text: str) -> Dict[str, Any]:
             action[key] = [px, py]
             if len(warnings) > 0:
                 repaired = True
+
+    # The model sometimes emits `swipe` with a coordinate pair instead of a
+    # `direction` (e.g. coordinate + end_coordinate). Infer the direction from
+    # the dominant axis of the vector so the action stays executable.
+    if action.get("action") == "swipe" and action.get("direction") not in ("up", "down", "left", "right"):
+        start = action.get("coordinate") or action.get("start_coordinate")
+        end = action.get("end_coordinate")
+        if start and end:
+            dx = end[0] - start[0]
+            dy = end[1] - start[1]
+            action["direction"] = (
+                ("down" if dy >= 0 else "up")
+                if abs(dy) >= abs(dx)
+                else ("right" if dx >= 0 else "left")
+            )
+            warnings.append("inferred swipe direction from coordinate pair")
+            repaired = True
 
     return {
         "thinking": thinking,

@@ -66,6 +66,28 @@ class MaiUiParserAndMapperTest {
     }
 
     @Test
+    fun repairs_smart_quotes_and_infers_swipe_direction() {
+        // Curly/smart quotes + direction-less swipe with a coordinate pair.
+        val curly = "<thinking>open quick settings</thinking>" +
+            "<tool_call>{\"name\":\"mobile_use\",\"arguments\":{\"action\":\"swipe\"," +
+            "\"coordinate\":[706,28],\u201cend_coordinate\":[721,328]}}</tool_call>"
+        val parsed = MaiUiOutputParser.parse(curly)
+        assertTrue(parsed.repaired)
+        assertEquals(MaiUiActionType.SWIPE, parsed.action.action)
+        assertEquals(NormalizedPoint(706, 28), parsed.action.coordinate)
+        assertEquals(NormalizedPoint(721, 328), parsed.action.endCoordinate)
+        assertEquals("down", parsed.action.direction) // dy=300 dominates dx=15
+
+        // A valid direction is left untouched.
+        val valid = "<tool_call>{\"action\":\"swipe\",\"direction\":\"down\",\"coordinate\":[500,10]}</tool_call>"
+        assertEquals("down", MaiUiOutputParser.parse(valid).action.direction)
+
+        // Horizontal swipe is inferred from the coordinate pair.
+        val horiz = "<tool_call>{\"action\":\"swipe\",\"coordinate\":[100,100],\"end_coordinate\":[500,110]}</tool_call>"
+        assertEquals("right", MaiUiOutputParser.parse(horiz).action.direction)
+    }
+
+    @Test
     fun maps_0_999_coordinates_with_resolution_orientation_and_insets() {
         // Portrait 1080x2400 full screen
         val portrait = DisplayGeometry(width = 1080, height = 2400, rotationDegrees = 0)

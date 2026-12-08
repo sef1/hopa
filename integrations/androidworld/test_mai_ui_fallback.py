@@ -61,6 +61,28 @@ class MaiUiFallbackTests(unittest.TestCase):
         self.assertEqual(r3["action"]["action"], "type")
         self.assertEqual(r3["action"]["text"], "hello")
 
+    def test_parse_smart_quotes_and_infer_swipe_direction(self):
+        # Curly/smart quotes + direction-less swipe with a coordinate pair.
+        curly = ('<thinking>open quick settings</thinking>'
+                 '<tool_call>{"name":"mobile_use","arguments":{"action":"swipe",'
+                 '"coordinate":[706,28],\u201cend_coordinate":[721,328]}}</tool_call>')
+        r = parse_mai_ui_output(curly)
+        self.assertEqual(r["action"]["action"], "swipe")
+        self.assertEqual(r["action"]["coordinate"], [706, 28])
+        self.assertEqual(r["action"]["end_coordinate"], [721, 328])
+        self.assertEqual(r["action"]["direction"], "down")  # dy=300 dominates dx=15
+        self.assertTrue(r["repaired"])
+
+        # A valid direction is left untouched.
+        valid = '<tool_call>{"action":"swipe","direction":"down","coordinate":[500,10]}</tool_call>'
+        r2 = parse_mai_ui_output(valid)
+        self.assertEqual(r2["action"]["direction"], "down")
+
+        # Horizontal swipe is inferred from the coordinate pair.
+        horiz = '<tool_call>{"action":"swipe","coordinate":[100,100],"end_coordinate":[500,110]}</tool_call>'
+        r3 = parse_mai_ui_output(horiz)
+        self.assertEqual(r3["action"]["direction"], "right")
+
     def test_coordinate_mapping_resolution_orientation_insets(self):
         self.assertEqual(map_coordinates(0, 0, 1080, 2400), (0, 0))
         self.assertEqual(map_coordinates(999, 999, 1080, 2400), (1079, 2399))
