@@ -110,7 +110,10 @@ int main(int argc, char ** argv) {
     const int threads = argc >= 4 ? std::atoi(argv[3]) : 4;
     const int nCtx = argc >= 5 ? std::atoi(argv[4]) : 4096;
     const int gpuLayers = argc >= 6 ? std::atoi(argv[5]) : 0;
-    const int batchThreads = argc >= 7 ? std::atoi(argv[6]) : std::max(threads, 8);
+    // Default to the same thread count as decode (no split). Bumping this to 8+
+    // speeds prefill on some hosts but can starve a co-resident emulator of CPU,
+    // so the split is opt-in via the 7th argument.
+    const int batchThreads = argc >= 7 ? std::atoi(argv[6]) : threads;
 
     llama_backend_init();
 
