@@ -83,6 +83,15 @@ class MaiUiFallbackTests(unittest.TestCase):
         r3 = parse_mai_ui_output(horiz)
         self.assertEqual(r3["action"]["direction"], "right")
 
+        # Duplicate `coordinate` key (swipe expressed as two coordinate keys),
+        # possibly with a missing closing brace.
+        dup = '<tool_call>{"name":"mobile_use","arguments":{"action":"swipe","coordinate":[508,70],"coordinate":[86,899]}</tool_call>'
+        r4 = parse_mai_ui_output(dup)
+        self.assertEqual(r4["action"]["action"], "swipe")
+        self.assertEqual(r4["action"]["coordinate"], [508, 70])
+        self.assertEqual(r4["action"]["end_coordinate"], [86, 899])
+        self.assertEqual(r4["action"]["direction"], "down")  # dy=829 dominates dx=-422
+
     def test_coordinate_mapping_resolution_orientation_insets(self):
         self.assertEqual(map_coordinates(0, 0, 1080, 2400), (0, 0))
         self.assertEqual(map_coordinates(999, 999, 1080, 2400), (1079, 2399))

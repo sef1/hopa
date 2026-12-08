@@ -85,6 +85,17 @@ class MaiUiParserAndMapperTest {
         // Horizontal swipe is inferred from the coordinate pair.
         val horiz = "<tool_call>{\"action\":\"swipe\",\"coordinate\":[100,100],\"end_coordinate\":[500,110]}</tool_call>"
         assertEquals("right", MaiUiOutputParser.parse(horiz).action.direction)
+
+        // Duplicate `coordinate` key (swipe expressed as two coordinate keys),
+        // with a missing closing brace.
+        val dup = "<tool_call>{\"name\":\"mobile_use\",\"arguments\":{\"action\":\"swipe\"," +
+            "\"coordinate\":[508,70],\"coordinate\":[86,899]}</tool_call>"
+        val parsedDup = MaiUiOutputParser.parse(dup)
+        assertTrue(parsedDup.repaired)
+        assertEquals(MaiUiActionType.SWIPE, parsedDup.action.action)
+        assertEquals(NormalizedPoint(508, 70), parsedDup.action.coordinate)
+        assertEquals(NormalizedPoint(86, 899), parsedDup.action.endCoordinate)
+        assertEquals("down", parsedDup.action.direction) // dy=829 dominates dx=-422
     }
 
     @Test
