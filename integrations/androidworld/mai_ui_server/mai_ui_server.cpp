@@ -1,5 +1,7 @@
 // Multimodal llama.cpp (libmtmd) inference server for 4-bit quantized MAI-UI-2B.
-// Start: mai_ui_server <llm.gguf> <mmproj.gguf> [threads=4] [n_ctx=4096] [n_gpu_layers=0]
+// Start: mai_ui_server <llm.gguf> <mmproj.gguf> [threads=4] [n_ctx=4096] [n_gpu_layers=0] [batch_threads=8]
+//   threads       = decode threads (single-token generation)
+//   batch_threads = prefill + vision-tower threads (batch decode and mtmd encode)
 // Prints READY on stdout once loaded.
 //
 // Request line (tab-separated):
@@ -100,7 +102,7 @@ double elapsed_ms(
 
 int main(int argc, char ** argv) {
     if (argc < 3) {
-        std::fprintf(stderr, "usage: mai_ui_server <llm.gguf> <mmproj.gguf> [threads=4] [n_ctx=4096] [n_gpu_layers=0]\n");
+        std::fprintf(stderr, "usage: mai_ui_server <llm.gguf> <mmproj.gguf> [threads=4] [n_ctx=4096] [n_gpu_layers=0] [batch_threads=8]\n");
         return 2;
     }
     const char * llmPath = argv[1];
@@ -108,6 +110,7 @@ int main(int argc, char ** argv) {
     const int threads = argc >= 4 ? std::atoi(argv[3]) : 4;
     const int nCtx = argc >= 5 ? std::atoi(argv[4]) : 4096;
     const int gpuLayers = argc >= 6 ? std::atoi(argv[5]) : 0;
+    const int batchThreads = argc >= 7 ? std::atoi(argv[6]) : std::max(threads, 8);
 
     llama_backend_init();
 
@@ -123,7 +126,7 @@ int main(int argc, char ** argv) {
     cp.n_ctx = static_cast<uint32_t>(nCtx);
     cp.n_batch = 512;
     cp.n_threads = threads;
-    cp.n_threads_batch = threads;
+    cp.n_threads_batch = batchThreads;
     llama_context * ctx = llama_init_from_model(model, cp);
     if (!ctx) {
         llama_model_free(model);
@@ -133,7 +136,7 @@ int main(int argc, char ** argv) {
 
     mtmd_context_params mparams = mtmd_context_params_default();
     mparams.use_gpu = gpuLayers > 0;
-    mparams.n_threads = threads;
+    mparams.n_threads = batchThreads;
     mparams.warmup = false;
     mtmd_context * mtmd = mtmd_init_from_file(mmprojPath, model, mparams);
     if (!mtmd) {
@@ -149,6 +152,12 @@ int main(int argc, char ** argv) {
 
     std::puts("READY");
     std::fflush(stdout);
+
+    // System-prompt KV prefix cache. The controller sends the same system
+    // message every turn, so its KV (positions [0, cachedSysTokens)) is reused
+    // instead of being re-prefilled. Falls back to a full clear on mismatch.
+    int cachedSysTokens = 0;
+    std::string cachedSysStr;
 
     std::string line;
     while (std::getline(std::cin, line)) {
@@ -187,36 +196,54 @@ int main(int argc, char ** argv) {
             continue;
         }
 
-        std::string prompt;
-        const char * tmpl = llama_model_chat_template(model, nullptr);
-        if (tmpl && !chatMsgs.empty()) {
-            const int32_t needed = llama_chat_apply_template(
-                    tmpl, chatMsgs.data(), chatMsgs.size(), true, nullptr, 0);
-            if (needed > 0) {
-                std::vector<char> buf(static_cast<size_t>(needed) + 1);
-                const int32_t written = llama_chat_apply_template(
-                        tmpl, chatMsgs.data(), chatMsgs.size(), true, buf.data(),
-                        static_cast<int32_t>(buf.size()));
-                if (written > 0) {
-                    prompt.assign(buf.data(), static_cast<size_t>(written));
-                }
-            }
-        }
+        auto applyTemplate = [&](const llama_chat_message * msgs, size_t n, bool addAss) -> std::string {
+            const char * t = llama_model_chat_template(model, nullptr);
+            if (!t || n == 0) return "";
+            const int32_t needed = llama_chat_apply_template(t, msgs, n, addAss, nullptr, 0);
+            if (needed <= 0) return "";
+            std::vector<char> buf(static_cast<size_t>(needed) + 1);
+            const int32_t written = llama_chat_apply_template(
+                    t, msgs, n, addAss, buf.data(), static_cast<int32_t>(buf.size()));
+            if (written <= 0) return "";
+            return std::string(buf.data(), static_cast<size_t>(written));
+        };
+
+        std::string prompt = applyTemplate(chatMsgs.data(), chatMsgs.size(), true);
         if (prompt.empty()) {
             for (size_t i = 0; i < nMsgs; ++i) {
                 prompt += roles[i] + ": " + contents[i] + "\n\n";
             }
             prompt += "assistant:";
         }
-        if (markerStr != "<__media__>") {
-            size_t pos = 0;
-            while ((pos = prompt.find("<__media__>", pos)) != std::string::npos) {
-                prompt.replace(pos, 11, markerStr);
-                pos += markerStr.size();
-            }
+        // System prefix + suffix, so the static system prompt KV can be reused
+        // across turns. Only valid when the first message is "system" and the
+        // template renders it as a clean prefix of the full prompt.
+        std::string sysStr, suffixPrompt;
+        if (nMsgs >= 2 && roles[0] == "system") {
+            sysStr = applyTemplate(chatMsgs.data(), 1, false);
+            suffixPrompt = applyTemplate(chatMsgs.data() + 1, chatMsgs.size() - 1, true);
         }
 
-        llama_memory_clear(llama_get_memory(ctx), true);
+        auto replaceMarker = [&](std::string & s) {
+            if (markerStr == "<__media__>") return;
+            size_t pos = 0;
+            while ((pos = s.find("<__media__>", pos)) != std::string::npos) {
+                s.replace(pos, 11, markerStr);
+                pos += markerStr.size();
+            }
+        };
+        replaceMarker(prompt);
+        replaceMarker(suffixPrompt);
+
+        bool useCache = false;
+        llama_memory_t mem = llama_get_memory(ctx);
+        if (cachedSysTokens > 0 && !sysStr.empty()
+                && sysStr == cachedSysStr && prompt == sysStr + suffixPrompt
+                && llama_memory_seq_rm(mem, 0, cachedSysTokens, -1)) {
+            useCache = true;
+        } else {
+            llama_memory_clear(mem, true);
+        }
         const auto tPrefill0 = std::chrono::steady_clock::now();
 
         std::vector<mtmd_bitmap *> bitmaps;
@@ -238,8 +265,10 @@ int main(int argc, char ** argv) {
             continue;
         }
 
+        const char * tokText = useCache ? suffixPrompt.c_str() : prompt.c_str();
+        const size_t tokLen = useCache ? suffixPrompt.size() : prompt.size();
         mtmd_input_chunks * chunks = mtmd_input_chunks_init();
-        mtmd_input_text inp{prompt.c_str(), prompt.size(), true, true};
+        mtmd_input_text inp{tokText, tokLen, true, true};
         const int32_t tokRc = mtmd_tokenize(
                 mtmd, chunks, &inp, bitmaps.empty() ? nullptr : bitmaps.data(), bitmaps.size());
         for (auto * b : bitmaps) mtmd_bitmap_free(b);
@@ -251,14 +280,27 @@ int main(int argc, char ** argv) {
             continue;
         }
 
-        llama_pos nPast = 0;
-        const int32_t evalRc = mtmd_helper_eval_chunks(mtmd, ctx, chunks, 0, 0, 512, true, &nPast);
+        llama_pos nPast = useCache ? static_cast<llama_pos>(cachedSysTokens) : 0;
+        const int32_t evalRc = mtmd_helper_eval_chunks(mtmd, ctx, chunks, nPast, 0, 512, true, &nPast);
         mtmd_input_chunks_free(chunks);
         if (evalRc != 0) {
             std::puts("ERR\tmtmd_helper_eval_chunks failed");
             std::fflush(stdout);
             continue;
         }
+
+        // Remember the system-prefix token count on the first full eval so later
+        // turns can reuse its KV (positions [0, cachedSysTokens)).
+        if (!useCache && !sysStr.empty() && prompt == sysStr + suffixPrompt) {
+            mtmd_input_chunks * sysChunks = mtmd_input_chunks_init();
+            mtmd_input_text sysInp{sysStr.c_str(), sysStr.size(), true, true};
+            if (mtmd_tokenize(mtmd, sysChunks, &sysInp, nullptr, 0) == 0) {
+                cachedSysTokens = static_cast<int>(mtmd_helper_get_n_tokens(sysChunks));
+                cachedSysStr = sysStr;
+            }
+            mtmd_input_chunks_free(sysChunks);
+        }
+
         const double prefillMs = elapsed_ms(tPrefill0, std::chrono::steady_clock::now());
         const int32_t promptTokens = static_cast<int32_t>(nPast);
 
