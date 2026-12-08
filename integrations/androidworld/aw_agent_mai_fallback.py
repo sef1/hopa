@@ -57,22 +57,29 @@ class HopaAWAgentWithMaiFallback(p6.HopaAWAgentP6):
         self,
         env: Any,
         bin_path: str,
-        server: str,
-        gguf: str,
+        server: Optional[str] = None,
+        gguf: Optional[str] = None,
         max_steps: int = 15,
         mai_ui_config: Optional[MaiUiConfig] = None,
         telemetry_logger: Optional[ModelRuntimeLogger] = None,
         vlm_client: Optional[Any] = None,
         confirmation_hook: Optional[Any] = None,
         vlm_only: bool = False,
+        allow_mock_vlm: bool = False,
+        auto_approve: bool = False,
     ) -> None:
-        super().__init__(env, bin_path, server, gguf, max_steps=max_steps)
+        super().__init__(
+            env, bin_path,
+            None if vlm_only else server,
+            None if vlm_only else gguf,
+            max_steps=max_steps,
+        )
         self.mai_config = mai_ui_config or MaiUiConfig.from_env()
         self.telemetry_logger = telemetry_logger or ModelRuntimeLogger(
             log_path=os.environ.get("HOPA_TELEMETRY_LOG") or None,
             redact_sensitive=self.mai_config.redact_logs,
         )
-        self.scorer = TimedScorer(self.scorer, self.telemetry_logger)
+        self.scorer = TimedScorer(self.scorer, self.telemetry_logger) if self.scorer is not None else None
         self.vlm_only = vlm_only
         if vlm_client is None:
             if self.mai_config.openai_base_url:
@@ -91,8 +98,17 @@ class HopaAWAgentWithMaiFallback(p6.HopaAWAgentP6):
                     preload=self.mai_config.preload,
                 )
         if vlm_client is None and vlm_only:
+            if not allow_mock_vlm:
+                raise RuntimeError(
+                    "--vlm-only requires a real MAI-UI-2B (set HOPA_MAI_UI_SERVER + "
+                    "HOPA_MAI_UI_LLM_GGUF + HOPA_MAI_UI_MMPROJ_GGUF) or pass --allow-mock-vlm"
+                )
             vlm_client = _MockMaiUiVlm()
         self.vlm_client = vlm_client
+        if confirmation_hook is None and auto_approve:
+            # benchmark mode: auto-approve destructive/commit actions; ask_user still
+            # stops because no human input is available.
+            confirmation_hook = lambda action, reason: reason != "ask_user"
         self.vlm_controller = (
             MaiUiFallbackController(
                 vlm_client=vlm_client,

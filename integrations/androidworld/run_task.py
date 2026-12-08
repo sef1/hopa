@@ -15,11 +15,15 @@ from aw_agent_p6 import HopaAWAgentP6
 
 ap = argparse.ArgumentParser()
 ap.add_argument("--task", required=True, help="AndroidWorld task class name, e.g. SystemWifiTurnOff")
-ap.add_argument("--binary", required=True); ap.add_argument("--server", required=True); ap.add_argument("--gguf", required=True)
+ap.add_argument("--binary", required=True); ap.add_argument("--server", default=None); ap.add_argument("--gguf", default=None)
 ap.add_argument("--adb", required=True); ap.add_argument("--console-port", type=int, default=5554)
 ap.add_argument("--seed", type=int, default=30); ap.add_argument("--max-steps", type=int, default=15); ap.add_argument("--wall-s", type=int, default=600)
-ap.add_argument("--vlm-only", action="store_true", help="skip the mmbert scorer and route every step to MAI-UI-2B (mock if no weights configured)")
+ap.add_argument("--vlm-only", action="store_true", help="skip the mmbert scorer and route every step to MAI-UI-2B")
+ap.add_argument("--allow-mock-vlm", action="store_true", help="use the mock VLM when --vlm-only is set but no real MAI-UI-2B weights are configured")
+ap.add_argument("--auto-approve", action="store_true", help="auto-approve destructive/commit MAI-UI-2B actions (benchmark mode)")
 a = ap.parse_args()
+if not a.vlm_only and (not a.server or not a.gguf):
+    ap.error("--server and --gguf are required unless --vlm-only is set")
 
 env = env_launcher.load_and_setup_env(console_port=a.console_port, emulator_setup=False, adb_path=a.adb)
 env.hide_automation_ui()
@@ -28,7 +32,8 @@ suite.suite_family = "android_world"
 
 agent = (
     __import__("aw_agent_mai_fallback", fromlist=["HopaAWAgentWithMaiFallback"]).HopaAWAgentWithMaiFallback(
-        env, a.binary, a.server, a.gguf, max_steps=a.max_steps, vlm_only=True,
+        env, a.binary, None, None, max_steps=a.max_steps,
+        vlm_only=True, allow_mock_vlm=a.allow_mock_vlm, auto_approve=a.auto_approve,
     )
     if a.vlm_only
     else HopaAWAgentP6(env, a.binary, a.server, a.gguf, max_steps=a.max_steps)

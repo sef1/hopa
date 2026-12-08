@@ -265,6 +265,26 @@ class ScorerPolicy(
             response = rawText.ifBlank { reply.toString() },
         )
 
+        val stop = reply["stop"]?.jsonPrimitive?.booleanOrNull == true
+        val confirmationRequired = reply["confirmation_required"]?.jsonPrimitive?.booleanOrNull == true
+        if (stop) {
+            val reasonStr = reply["reason"]?.jsonPrimitive?.contentOrNull
+            if (confirmationRequired) {
+                val question = reply["question"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
+                    ?: "Confirm this action before continuing (${reasonStr ?: "needs confirmation"})."
+                return DecisionOutcome(
+                    Decision.Ask(answer = question, options = listOf("Allow", "Deny")),
+                    raw = rawText,
+                    policy = "mai-ui-2b",
+                )
+            }
+            val msg = when (reasonStr) {
+                "vlm_loop_detected" -> "MAI-UI-2B repeated the same action on an unchanged screen; stopping."
+                "max_steps_reached" -> "MAI-UI-2B reached its step cap."
+                else -> reasonStr ?: "MAI-UI-2B stopped."
+            }
+            return DecisionOutcome(Decision.Say(answer = msg), raw = rawText, policy = "mai-ui-2b")
+        }
         if (rawText.isBlank()) {
             return DecisionOutcome(Decision.NoPath, policy = name)
         }

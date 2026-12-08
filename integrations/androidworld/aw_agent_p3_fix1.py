@@ -156,10 +156,12 @@ class AWDevice(hopa_rpc.Device):
 class HopaAWAgent(base_agent.EnvironmentInteractingAgent):
     """Rules+node-ranker configuration. Sources are goal-string rules (goal_rules.py);
     unsupported cases are recorded in result data, never silently dropped."""
-    def __init__(self, env, bin_path, server, gguf, max_steps=10, name="hopa_loop_gguf_nodes"):
+    def __init__(self, env, bin_path, server=None, gguf=None, max_steps=10, name="hopa_loop_gguf_nodes"):
         super().__init__(env, name)
         self.bin, self.max_steps = bin_path, max_steps
-        self.scorer = Scorer(server, gguf, 4)
+        # server/gguf are optional so the VLM-only path does not spawn the
+        # scorer_server child process at all.
+        self.scorer = Scorer(server, gguf, 4) if server and gguf else None
         self.dev = None
     def set_max_steps(self, n):
         super().set_max_steps(n); self.max_steps = n
