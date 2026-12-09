@@ -28,9 +28,8 @@ class AWDeviceWithScreenshot(p6.p5.p4.AWDeviceP4):
         try:
             from PIL import Image  # type: ignore
 
-            st = self.env.get_state(wait_to_stabilize=False)
             buf = io.BytesIO()
-            Image.fromarray(st.pixels).save(buf, format="PNG")
+            Image.fromarray(self.last_pixels).save(buf, format="PNG")
             self._last_png_bytes = buf.getvalue()
         except Exception:
             self._last_png_bytes = None

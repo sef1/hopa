@@ -89,6 +89,7 @@ class AWDevice(hopa_rpc.Device):
         self.empty_retries.append(dict(guard=self.last_guard, polls=tries, waited=self.last_obs_waited, app_elements=len(self._app_els(st)), complete=self.last_obs_complete, foreground=getattr(self, 'last_fg', None), fg_match=self._fg_match(st)))
         self.flat_n = len(st.ui_elements)
         self.els = self._cand_elements(st) if self.CAND_MODE == "raw" else list(st.ui_elements)
+        self.last_pixels = st.pixels  # retain the same stable frame so screenshot() reuses it (no second get_state)
         self.empty_retries[-1].update(cand_mode=self.CAND_MODE, flat_elements=self.flat_n, candidates=len(self.els),
                                       excluded_textless=len(getattr(self, "last_excluded", [])) if self.CAND_MODE == "raw" else None,
                                       scroll_only=sum(1 for e in self.els if self.CAND_MODE == "raw" and e.is_scrollable and not (e.is_clickable or e.is_long_clickable or e.is_editable)))
