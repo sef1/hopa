@@ -62,6 +62,37 @@ cd apps/awbridge
 gradle :awbridge:installDist
 ```
 
+#### GPU / Vulkan offload (desktop)
+
+The same `mai_ui_server` binary offloads both the LLM (`n_gpu_layers`) and the vision
+tower (`mtmd_context_params.use_gpu`) to Vulkan when built with `HOPA_ENABLE_VULKAN=ON`
+and run with `gpu_layers > 0`.
+
+1. Install the Vulkan SDK (Windows via winget; sets `VULKAN_SDK`):
+
+   ```powershell
+   winget install KhronosGroup.VulkanSDK --accept-package-agreements --accept-source-agreements
+   ```
+
+2. Reconfigure and rebuild with Vulkan:
+
+   ```bash
+   cmake -S integrations/androidworld/mai_ui_server -B build/mai_ui_server \
+     -DHOPA_ENABLE_VULKAN=ON
+   cmake --build build/mai_ui_server --config Release -j
+   ```
+
+3. Run with full layer offload (`0` = CPU only, `99` = offload every layer):
+
+   ```powershell
+   $env:HOPA_MAI_UI_GPU_LAYERS = "99"
+   ```
+
+Measured on an Intel Core Ultra 7 255U (Arc Xe2 iGPU, shared memory): ~2x end-to-end
+(prefill 2.1x, decode 3.0x at the 768*32*32 tile budget; the gap widens at smaller tile
+budgets). A discrete GPU (CUDA / desktop Vulkan) typically sees 5-15x. A shared-memory
+iGPU shares the CPU's memory bus, so it will not match a discrete GPU.
+
 ---
 
 ## 3. Configuration & Threshold Tuning Knobs
