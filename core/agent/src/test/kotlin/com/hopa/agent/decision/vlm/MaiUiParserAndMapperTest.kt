@@ -1,5 +1,7 @@
 package com.hopa.agent.decision.vlm
 
+import com.hopa.agent.decision.Decision
+import com.hopa.contracts.wire.ActionKind
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertTrue
@@ -96,6 +98,35 @@ class MaiUiParserAndMapperTest {
         assertEquals(NormalizedPoint(508, 70), parsedDup.action.coordinate)
         assertEquals(NormalizedPoint(86, 899), parsedDup.action.endCoordinate)
         assertEquals("down", parsedDup.action.direction) // dy=829 dominates dx=-422
+
+        // Single-quoted duplicate coordinate key (4-bit drift) is also renamed.
+        val dupSingle = "<tool_call>{'action':'swipe','coordinate':[508,70],'coordinate':[86,899]}</tool_call>"
+        val parsedSingle = MaiUiOutputParser.parse(dupSingle)
+        assertEquals(NormalizedPoint(508, 70), parsedSingle.action.coordinate)
+        assertEquals(NormalizedPoint(86, 899), parsedSingle.action.endCoordinate)
+        assertEquals("down", parsedSingle.action.direction)
+    }
+
+    @Test
+    fun swipe_uses_explicit_end_coordinate() {
+        val parsed = MaiUiParsedResponse(
+            thinking = "swipe down",
+            action = MaiUiAction(
+                action = MaiUiActionType.SWIPE,
+                coordinate = NormalizedPoint(500, 100),
+                endCoordinate = NormalizedPoint(500, 400),
+                direction = "down",
+            ),
+        )
+        val geometry = DisplayGeometry(width = 1000, height = 2000)
+        val adapted = MaiUiActionAdapter.toDecision(parsed, geometry)
+        val act = (adapted.decision as Decision.Act).action
+        assertEquals(ActionKind.UI_SWIPE.wire, act.kind)
+        // start (500,100) -> (500,200); explicit end (500,400) -> (500,800), not swipeEnd's 0.35*2000=700 offset
+        assertEquals(500, act.x)
+        assertEquals(200, act.y)
+        assertEquals(500, act.toX)
+        assertEquals(800, act.toY)
     }
 
     @Test

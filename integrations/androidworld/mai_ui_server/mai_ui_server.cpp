@@ -271,7 +271,9 @@ int main(int argc, char ** argv) {
         const char * tokText = useCache ? suffixPrompt.c_str() : prompt.c_str();
         const size_t tokLen = useCache ? suffixPrompt.size() : prompt.size();
         mtmd_input_chunks * chunks = mtmd_input_chunks_init();
-        mtmd_input_text inp{tokText, tokLen, true, true};
+        // No BOS/EOS on a cached suffix continuation (add_special is a no-op for
+        // Qwen3-VL, which has no add_bos, but keeps this correct for other tokenizers).
+        mtmd_input_text inp{tokText, tokLen, !useCache, true};
         const int32_t tokRc = mtmd_tokenize(
                 mtmd, chunks, &inp, bitmaps.empty() ? nullptr : bitmaps.data(), bitmaps.size());
         for (auto * b : bitmaps) mtmd_bitmap_free(b);

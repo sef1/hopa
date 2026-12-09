@@ -59,4 +59,8 @@ except TimeoutError as e:
 finally:
     if hasattr(signal, "SIGALRM"):
         signal.alarm(0)
+    try:
+        agent.close()
+    except Exception:
+        pass
     print("seconds %.0f" % (time.time() - t0))

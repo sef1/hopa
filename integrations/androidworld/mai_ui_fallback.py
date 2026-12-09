@@ -227,7 +227,7 @@ _CURLY_QUOTES = str.maketrans({
 # The model sometimes expresses a swipe as `"coordinate":[A], "coordinate":[B]`
 # (duplicate key). Rename the second to end_coordinate so the pair survives
 # JSON parsing and the direction can be inferred.
-_DUP_COORD_RE = re.compile(r'("coordinate"\s*:\s*\[[^\]]*\])\s*,\s*"coordinate"\s*:\s*(\[[^\]]*\])')
+_DUP_COORD_RE = re.compile(r'(["\']coordinate["\']\s*:\s*\[[^\]]*\])\s*,\s*["\']coordinate["\']\s*:\s*(\[[^\]]*\])')
 
 
 def _collapse_point(raw_vals: Any, warnings: List[str]) -> Tuple[int, int]:

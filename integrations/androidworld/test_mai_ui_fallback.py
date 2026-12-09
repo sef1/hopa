@@ -92,6 +92,13 @@ class MaiUiFallbackTests(unittest.TestCase):
         self.assertEqual(r4["action"]["end_coordinate"], [86, 899])
         self.assertEqual(r4["action"]["direction"], "down")  # dy=829 dominates dx=-422
 
+        # Single-quoted duplicate coordinate key (4-bit drift) is also renamed.
+        dup_single = "<tool_call>{'action':'swipe','coordinate':[508,70],'coordinate':[86,899]}</tool_call>"
+        r5 = parse_mai_ui_output(dup_single)
+        self.assertEqual(r5["action"]["coordinate"], [508, 70])
+        self.assertEqual(r5["action"]["end_coordinate"], [86, 899])
+        self.assertEqual(r5["action"]["direction"], "down")
+
     def test_coordinate_mapping_resolution_orientation_insets(self):
         self.assertEqual(map_coordinates(0, 0, 1080, 2400), (0, 0))
         self.assertEqual(map_coordinates(999, 999, 1080, 2400), (1079, 2399))

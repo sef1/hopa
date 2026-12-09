@@ -140,6 +140,14 @@ class HopaAWAgentWithMaiFallback(p6.HopaAWAgentP6):
             fallback_reason=req.get("reason", "low_confidence"),
         )
 
+    def close(self) -> None:
+        """Close the MAI-UI-2B server child process when the run ends."""
+        if self.vlm_client is not None and hasattr(self.vlm_client, "close"):
+            try:
+                self.vlm_client.close()
+            except Exception:
+                pass
+
     def step(self, goal: str):
         self.ep = getattr(self, "ep", -1) + 1
         self._current_run_id = f"aw-ep-{self.ep}"

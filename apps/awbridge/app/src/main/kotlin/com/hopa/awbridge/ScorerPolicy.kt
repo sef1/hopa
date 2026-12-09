@@ -141,6 +141,15 @@ class ScorerPolicy(
             put("candidates", JsonArray(cands.map { describe(it) }))
         })
         val scorerMs = (System.nanoTime() - t0) / 1_000_000.0
+        // Honor an explicit fallback directive from the scorer (e.g. vlm-only sends
+        // {"fallback": true, "fallback_reason": "..."} with no scores) before reading
+        // scores, so the custom reason is not swallowed by the scores path.
+        if (fallbackEnabled && reply["fallback"]?.jsonPrimitive?.booleanOrNull == true) {
+            val reasonStr = reply["fallback_reason"]?.jsonPrimitive?.contentOrNull
+            val reason = FallbackReason.entries.firstOrNull { it.wire == reasonStr }
+                ?: FallbackReason.SCORER_UNAVAILABLE
+            return invokeVlmFallback(input, obs, reason)
+        }
         val scores = reply["scores"]?.jsonArray?.map { it.jsonPrimitive.content.toDouble() }
             ?: return if (fallbackEnabled) {
                 invokeVlmFallback(input, obs, FallbackReason.SCORER_UNAVAILABLE)
@@ -166,12 +175,6 @@ class ScorerPolicy(
         )
 
         if (fallbackEnabled) {
-            if (reply["fallback"]?.jsonPrimitive?.booleanOrNull == true) {
-                val reasonStr = reply["fallback_reason"]?.jsonPrimitive?.contentOrNull
-                val reason = FallbackReason.entries.firstOrNull { it.wire == reasonStr }
-                    ?: FallbackReason.MULTI_STEP_NAVIGATION
-                return invokeVlmFallback(input, obs, reason)
-            }
             val assessment = ScorerConfidence.assess(
                 scores = scores,
                 minConfidence = config.primaryConfidenceThreshold,
