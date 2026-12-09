@@ -36,7 +36,10 @@ agent = (
         vlm_only=True, allow_mock_vlm=a.allow_mock_vlm, auto_approve=a.auto_approve,
     )
     if a.vlm_only
-    else HopaAWAgentP6(env, a.binary, a.server, a.gguf, max_steps=a.max_steps)
+    else __import__("aw_agent_mai_fallback", fromlist=["HopaAWAgentWithMaiFallback"]).HopaAWAgentWithMaiFallback(
+        env, a.binary, a.server, a.gguf, max_steps=a.max_steps,
+        vlm_only=False, auto_approve=a.auto_approve,
+    )
 )
 agent.setting_reader = make_setting_transport(env.controller)   # independent Settings reader; without it the toggle probe fails closed
 _set = agent.set_max_steps

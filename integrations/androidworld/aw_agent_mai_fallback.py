@@ -16,8 +16,11 @@ from mai_ui_fallback import MaiUiConfig, MaiUiFallbackController
 from runtime_logger import ModelRuntimeLogger, TimedScorer
 
 
-class AWDeviceWithScreenshot(p6.p5.p4.base.AWDevice):
-    """AWDevice that also retains the latest screenshot bytes for VLM fallback."""
+class AWDeviceWithScreenshot(p6.p5.p4.AWDeviceP4):
+    """AWDevice that also retains the latest screenshot bytes for VLM fallback.
+
+    Extends AWDeviceP4 (not the base AWDevice) so `last_forest` is populated,
+    which the mmbert ranker's p4 guard requires (fail-closed otherwise)."""
 
     def observe(self):
         self._last_png_bytes: Optional[bytes] = None
@@ -147,7 +150,20 @@ class HopaAWAgentWithMaiFallback(p6.HopaAWAgentP6):
         self.rank_log = []
         self.used = set()
         self.unsupported = []
-        self.app = __import__("goal_rules").app_for_goal(goal)
+        # P6 setup that _rank's skill_v1 hook depends on (self.tracker), plus the
+        # app hint patch. HopaAWAgentP6.step() normally does this; we override
+        # step(), so replicate it here.
+        self.tracker = p6.v1.Tracker()
+        if p6.hook.enabled():
+            import goal_rules
+            orig = goal_rules.app_for_goal
+            try:
+                goal_rules.app_for_goal = p6.v1.with_hint(orig, getattr(goal_rules, '_vocab', None))
+                self.app = goal_rules.app_for_goal(goal)
+            finally:
+                goal_rules.app_for_goal = orig
+        else:
+            self.app = __import__("goal_rules").app_for_goal(goal)
         if self.vlm_controller is not None:
             self.vlm_controller.reset()
 
