@@ -29,10 +29,14 @@ object MaiUiOutputParser {
     private val SINGLE_QUOTED_KEY = Regex("""([{,]\s*)'([^'\\]+)'\s*:""")
     private val SINGLE_QUOTED_VAL = Regex(""":\s*'([^'\\]*)'""")
     private val SINGLE_QUOTED_LIST_ITEM = Regex("""([\[,]\s*)'([^'\\]*)'(?=\s*[,\]])""")
+
     // The model sometimes writes a swipe as `"coordinate":[A], "coordinate":[B]`
     // (duplicate key). Rename the second to end_coordinate so the pair survives
     // JSON parsing and the direction can be inferred.
-    private val DUP_COORD = Regex("""(["']coordinate["']\s*:\s*\[[^\]]*\])\s*,\s*["']coordinate["']\s*:\s*(\[[^\]]*\])""")
+    private val DUP_COORD = Regex(
+        """(["']coordinate["']\s*:\s*\[[^\]]*\])\s*,\s*""" +
+            """["']coordinate["']\s*:\s*(\[[^\]]*\])""",
+    )
 
     private val ACTION_REGEX = Regex("""["']?action["']?\s*[:=]\s*["']([a-zA-Z_]+)["']""")
     private val COORD_REGEX = Regex("""["']?coordinate["']?\s*[:=]\s*\[([^\]]+)\]""")
@@ -45,9 +49,9 @@ object MaiUiOutputParser {
 
     fun parse(raw: String): MaiUiParsedResponse {
         val text = raw.trim()
-            .replace('\u201c', '"')  // "
-            .replace('\u201d', '"')  // "
-            .replace('\u201e', '"')  // "
+            .replace('\u201c', '"') // "
+            .replace('\u201d', '"') // "
+            .replace('\u201e', '"') // "
             .replace('\u2018', '\'') // '
             .replace('\u2019', '\'') // '
             .replace('\u201a', '\'') // '

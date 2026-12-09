@@ -85,7 +85,8 @@ class MaiUiParserAndMapperTest {
         assertEquals("down", MaiUiOutputParser.parse(valid).action.direction)
 
         // Horizontal swipe is inferred from the coordinate pair.
-        val horiz = "<tool_call>{\"action\":\"swipe\",\"coordinate\":[100,100],\"end_coordinate\":[500,110]}</tool_call>"
+        val horiz = "<tool_call>{\"action\":\"swipe\",\"coordinate\":[100,100]," +
+            "\"end_coordinate\":[500,110]}</tool_call>"
         assertEquals("right", MaiUiOutputParser.parse(horiz).action.direction)
 
         // Duplicate `coordinate` key (swipe expressed as two coordinate keys),
@@ -100,7 +101,8 @@ class MaiUiParserAndMapperTest {
         assertEquals("down", parsedDup.action.direction) // dy=829 dominates dx=-422
 
         // Single-quoted duplicate coordinate key (4-bit drift) is also renamed.
-        val dupSingle = "<tool_call>{'action':'swipe','coordinate':[508,70],'coordinate':[86,899]}</tool_call>"
+        val dupSingle = "<tool_call>{'action':'swipe','coordinate':[508,70]," +
+            "'coordinate':[86,899]}</tool_call>"
         val parsedSingle = MaiUiOutputParser.parse(dupSingle)
         assertEquals(NormalizedPoint(508, 70), parsedSingle.action.coordinate)
         assertEquals(NormalizedPoint(86, 899), parsedSingle.action.endCoordinate)
@@ -122,7 +124,8 @@ class MaiUiParserAndMapperTest {
         val adapted = MaiUiActionAdapter.toDecision(parsed, geometry)
         val act = (adapted.decision as Decision.Act).action
         assertEquals(ActionKind.UI_SWIPE.wire, act.kind)
-        // start (500,100) -> (500,200); explicit end (500,400) -> (500,800), not swipeEnd's 0.35*2000=700 offset
+        // start (500,100) -> (500,200); explicit end (500,400) -> (500,800),
+        // not swipeEnd's 0.35*2000=700 offset
         assertEquals(500, act.x)
         assertEquals(200, act.y)
         assertEquals(500, act.toX)

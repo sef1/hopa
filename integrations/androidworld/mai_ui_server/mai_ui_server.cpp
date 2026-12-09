@@ -265,6 +265,8 @@ int main(int argc, char ** argv) {
             for (auto * b : bitmaps) mtmd_bitmap_free(b);
             std::puts("ERR\timage decode failed");
             std::fflush(stdout);
+            cachedSysTokens = 0;  // drop the cache: the KV may be in an inconsistent state
+            cachedSysStr.clear();
             continue;
         }
 
@@ -282,6 +284,8 @@ int main(int argc, char ** argv) {
             mtmd_input_chunks_free(chunks);
             std::puts("ERR\tmtmd_tokenize failed");
             std::fflush(stdout);
+            cachedSysTokens = 0;
+            cachedSysStr.clear();
             continue;
         }
 
@@ -291,6 +295,8 @@ int main(int argc, char ** argv) {
         if (evalRc != 0) {
             std::puts("ERR\tmtmd_helper_eval_chunks failed");
             std::fflush(stdout);
+            cachedSysTokens = 0;
+            cachedSysStr.clear();
             continue;
         }
 

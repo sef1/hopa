@@ -140,4 +140,99 @@ class ScorerPolicyTest {
         }
         server.join(200)
     }
+
+    @Test
+    fun scorer_fallback_directive_without_scores_routes_to_vlm() = runBlocking {
+        val methodsCalled = mutableListOf<String>()
+        val (rpc, server) = startMockRpc { method, _ ->
+            methodsCalled += method
+            when (method) {
+                "scorer.rank" -> buildJsonObject {
+                    put("fallback", JsonPrimitive(true))
+                    put("fallback_reason", JsonPrimitive("scorer_unavailable"))
+                }
+                "vlm.decide" -> buildJsonObject {
+                    put(
+                        "raw_response",
+                        "<thinking>Tap Wi-Fi</thinking>" +
+                            """<tool_call>{"name":"mobile_use","arguments":{"action":"click","coordinate":[500,500]}}</tool_call>""",
+                    )
+                }
+                else -> JsonObject(emptyMap())
+            }
+        }
+        val policy = ScorerPolicy(rpc = rpc, fallbackEnabled = true)
+        val outcome = policy.decide(
+            DecisionInput(
+                context = TurnContext(goal = "Turn wifi off", installedApps = emptyList()),
+                observation = sampleObservation(),
+                step = 0,
+            ),
+        )
+        server.join(200)
+        assertEquals("mai-ui-2b", outcome.policy)
+        assertTrue(outcome.decision is Decision.Act)
+        assertEquals(listOf("scorer.rank", "vlm.decide", "device.apps"), methodsCalled)
+    }
+
+    @Test
+    fun vlm_stop_with_confirmation_returns_ask() = runBlocking {
+        val (rpc, server) = startMockRpc { method, _ ->
+            when (method) {
+                "scorer.rank" -> buildJsonObject {
+                    put("fallback", JsonPrimitive(true))
+                    put("fallback_reason", JsonPrimitive("scorer_unavailable"))
+                }
+                "vlm.decide" -> buildJsonObject {
+                    put("stop", JsonPrimitive(true))
+                    put("confirmation_required", JsonPrimitive(true))
+                    put("reason", JsonPrimitive("ask_user"))
+                    put("question", JsonPrimitive("Which contact?"))
+                }
+                else -> JsonObject(emptyMap())
+            }
+        }
+        val policy = ScorerPolicy(rpc = rpc, fallbackEnabled = true)
+        val outcome = policy.decide(
+            DecisionInput(
+                context = TurnContext(goal = "Add contact"),
+                observation = sampleObservation(),
+                step = 0,
+            ),
+        )
+        server.join(200)
+        assertTrue(outcome.decision is Decision.Ask)
+        assertEquals("Which contact?", (outcome.decision as Decision.Ask).answer)
+    }
+
+    @Test
+    fun vlm_stop_without_confirmation_returns_say() = runBlocking {
+        val (rpc, server) = startMockRpc { method, _ ->
+            when (method) {
+                "scorer.rank" -> buildJsonObject {
+                    put("fallback", JsonPrimitive(true))
+                    put("fallback_reason", JsonPrimitive("scorer_unavailable"))
+                }
+                "vlm.decide" -> buildJsonObject {
+                    put("stop", JsonPrimitive(true))
+                    put("reason", JsonPrimitive("vlm_loop_detected"))
+                }
+                else -> JsonObject(emptyMap())
+            }
+        }
+        val policy = ScorerPolicy(rpc = rpc, fallbackEnabled = true)
+        val outcome = policy.decide(
+            DecisionInput(
+                context = TurnContext(goal = "Turn wifi off"),
+                observation = sampleObservation(),
+                step = 0,
+            ),
+        )
+        server.join(200)
+        assertTrue(outcome.decision is Decision.Say)
+        assertEquals(
+            "MAI-UI-2B repeated the same action on an unchanged screen; stopping.",
+            (outcome.decision as Decision.Say).answer,
+        )
+    }
 }
