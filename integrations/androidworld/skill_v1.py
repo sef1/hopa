@@ -104,9 +104,11 @@ def dialog_policy(goal, dialog_texts, rows, candidates):
     return ov, why, dict(status="active", verb=verb, wrong_target=wrong_target)
 
 
-def scroll_to_find(goal, rows, candidates, scrolls_used, foreground=None):
+def scroll_to_find(goal, rows, candidates, scrolls_used, foreground=None, sig_scrolled=False):
     if foreground and 'launcher' in str(foreground).lower():
         return {}, None, dict(status='inactive:launcher_foreground')   # run-2 finding: scrolling the home screen does nothing for a goal
+    if sig_scrolled:
+        return {}, None, dict(status='inactive:already_scrolled_this_screen')
     gtok = set(goal_tokens(goal))
     visible = set()
     for r in rows:
@@ -124,9 +126,11 @@ def scroll_to_find(goal, rows, candidates, scrolls_used, foreground=None):
     return {}, dict(index=down[0], score=SCROLL_PROMOTE), dict(status="promote_scroll_down", scrolls_used=scrolls_used)
 
 
-def delete_verify(target_text, rows, dialog_texts, list_screen_ok=True):
+def delete_verify(target_text, rows, dialog_texts, list_screen_ok=True, target_seen=True):
     if not target_text:
         return dict(state="unknown", note="no target text")
+    if not target_seen:
+        return dict(state="unknown", note="target never seen on screen (not yet navigated to it)")
     if dialog_texts:
         return dict(state="unknown", note="dialog open")
     if not rows:
@@ -140,12 +144,28 @@ def delete_verify(target_text, rows, dialog_texts, list_screen_ok=True):
 
 
 class Tracker:
-    """Per-episode memory of (screen signature, action kind, tapped label)."""
+    """Per-episode memory of (screen signature, action kind, tapped label) plus the
+    set of texts seen so far, so delete_verify can require the target to have appeared
+    before it claims "holds"."""
     def __init__(self):
         self.hist = []
+        self.seen = set()   # normalized full node texts that have appeared on screen
 
     def note(self, sig, action_kind, label=None):
         self.hist.append((sig, action_kind, _norm(label)))
+
+    def mark_seen(self, texts):
+        for t in texts:
+            self.seen.add(_norm(t))
+
+    def target_seen(self, target_text):
+        tt = _norm(target_text)
+        return bool(tt) and any(tt in t for t in self.seen)
+
+    def scrolled_on(self, sig):
+        """True if a scroll action already ran on this exact screen signature (i.e. the
+        scroll did not change the screen). Used to progress-gate scroll_to_find."""
+        return any(s == sig and kind == "scroll" for s, kind, _ in self.hist[-REPEAT_WINDOW:])
 
     def repeated_labels(self, sig):
         counts = {}
@@ -168,19 +188,23 @@ def loop_breaker(tracker, sig, rows, candidates):
 
 
 def decide_v1(goal, candidates, rows, dialog_texts, tracker, sig, scrolls_used=0, target_text=None, list_screen_ok=True, foreground=None):
+    # Record the visible texts so delete_verify can require the target to have been
+    # seen before it claims the deletion "holds".
+    tracker.mark_seen([r.get("text") for r in rows])
     ov, why = {}, {}
     d_ov, d_why, d_info = dialog_policy(goal, dialog_texts, rows, candidates)
     ov.update(d_ov); why.update(d_why)
     b_ov, b_why = loop_breaker(tracker, sig, rows, candidates)
     for k, v in b_ov.items():
         ov[k] = v; why.setdefault(k, b_why[k])
-    s_ov, promote, s_info = scroll_to_find(goal, rows, candidates, scrolls_used, foreground)
+    s_ov, promote, s_info = scroll_to_find(goal, rows, candidates, scrolls_used, foreground, sig_scrolled=tracker.scrolled_on(sig))
     for k, v in s_ov.items():
         ov[k] = v; why.setdefault(k, "scroll cap reached")
     probe = None
     fin = next((k for k, c in enumerate(candidates) if c["kind"] == "finish"), None)
     if goal_verb(goal) == "delete" and fin is not None:
-        probe = delete_verify(target_text if target_text is not None else named_target(goal), rows, dialog_texts, list_screen_ok)
+        tt = target_text if target_text is not None else named_target(goal)
+        probe = delete_verify(tt, rows, dialog_texts, list_screen_ok, target_seen=tracker.target_seen(tt))
         if probe["state"] == "holds":
             promote = dict(index=fin, score=FINISH_PROMOTE)
     if promote and promote["index"] in ov:

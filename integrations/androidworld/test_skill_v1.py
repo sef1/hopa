@@ -123,16 +123,35 @@ class Synthetic(unittest.TestCase):
         fin = len(c) - 1
         d = s.decide_v1("Delete the note named Budget", c, syn(["Budget", "Ideas"]), [], s.Tracker(), "S")
         self.assertIsNone(d["promote"]); self.assertNotIn(fin, d["overrides"])
-        d2 = s.decide_v1("Delete the note named Budget", c, syn(["Ideas", "Todo"]), [], s.Tracker(), "S")
+        # Target never seen on screen -> no false "holds" -> no finish promotion.
+        d0 = s.decide_v1("Delete the note named Budget", c, syn(["Ideas", "Todo"]), [], s.Tracker(), "S")
+        self.assertIsNone(d0["promote"])
+        # Target seen then absent -> holds -> finish promoted.
+        t = s.Tracker(); t.mark_seen(["Budget"])
+        d2 = s.decide_v1("Delete the note named Budget", c, syn(["Ideas", "Todo"]), [], t, "S")
         self.assertEqual(d2["promote"]["index"], fin)
         sc = [-5.0, -6.0, -7.0, s.NEG]
         self.assertEqual(s.apply_v1(sc, d2)[fin], s.NEG)   # finish was NEG (no forced tier): not resurrected
 
     def test_finish_promote_when_p3_made_finish_available(self):
         c = syn_cands(2, with_scroll=False); fin = len(c) - 1
-        d = s.decide_v1("Delete the note named Budget", c, syn(["Ideas"]), [], s.Tracker(), "S")
+        t = s.Tracker(); t.mark_seen(["Budget"])
+        d = s.decide_v1("Delete the note named Budget", c, syn(["Ideas"]), [], t, "S")
         out = s.apply_v1([-5.0, -6.0, -7.0, 2e9], d)
         self.assertEqual(out[fin], 2e9)                     # max(): never lowers a forced tier
+
+    def test_delete_verify_target_not_seen(self):
+        gone = syn(["Ideas"])
+        self.assertEqual(s.delete_verify("Budget", gone, [], target_seen=False)["state"], "unknown")
+        self.assertEqual(s.delete_verify("Budget", gone, [], target_seen=True)["state"], "holds")
+
+    def test_scroll_not_promoted_twice_on_same_sig(self):
+        c = syn_cands(1)
+        t = s.Tracker()
+        t.note("S", "scroll", None)                         # already scrolled on this screen (no change)
+        d = s.decide_v1("Set display brightness", c, syn(["Sound"]), [], t, "S")
+        self.assertIsNone(d["promote"])
+        self.assertEqual(d["scroll"]["status"], "inactive:already_scrolled_this_screen")
 
     def test_scroll_cap_vetoes_scrolls(self):
         c = syn_cands(1)
@@ -217,6 +236,29 @@ class Hook(unittest.TestCase):
                              s.Tracker(), "S", 0, env={"HOPA_SKILLS_V1": "1"})
         self.assertEqual(out[1], s.NEG)           # Cancel vetoed
         self.assertGreater(out[2], s.NEG / 2)     # Delete still available
+
+    def test_hook_skips_scroll_promote_on_low_confidence(self):
+        # 1 node + scroll:up + scroll:down + back + finish = 5 candidates.
+        c = syn_cands(1)
+        rows = syn(["Start a conversation"])
+        # flat, low-confidence scores (softmax top_p ~ 0.29 < 0.30)
+        sc = [-15.0, -15.1, -15.2, -15.3, s.NEG]
+        out, rec = h.v1_hook("Send a text message to +123 with message: Hi", dict(candidates=c), list(sc), rows, None,
+                             s.Tracker(), "S", 0, env={"HOPA_SKILLS_V1": "1"})
+        self.assertEqual(rec["scroll"]["status"], "promote_scroll_down")
+        self.assertTrue(rec["scroll"].get("low_confidence_skip"))
+        self.assertLess(out[2], s.SCROLL_PROMOTE)   # scroll:down not promoted
+
+    def test_hook_keeps_scroll_promote_on_high_confidence(self):
+        c = syn_cands(1)
+        rows = syn(["Sound"])
+        # one dominant node -> high confidence (top_p ~ 0.8 > 0.30)
+        sc = [-1.5, -5.0, -5.1, -5.2, s.NEG]
+        out, rec = h.v1_hook("Set display brightness", dict(candidates=c), list(sc), rows, None,
+                             s.Tracker(), "S", 0, env={"HOPA_SKILLS_V1": "1"})
+        self.assertEqual(rec["scroll"]["status"], "promote_scroll_down")
+        self.assertFalse(rec["scroll"].get("low_confidence_skip"))
+        self.assertEqual(out[2], s.SCROLL_PROMOTE)  # scroll:down still promoted
 
 if __name__ == "__main__":
     unittest.main(verbosity=1)

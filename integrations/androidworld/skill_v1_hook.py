@@ -4,10 +4,29 @@ Flag: env HOPA_SKILLS_V1 = '1' enables v1; anything else = v1 off (the scorer + 
 HOPA_SKILLS_ALL_OFF='1' is read by the P6 agent and bypasses skill_v0 too (the scorer-alone column; p3 tiers and the p4
 guard stay because they are part of the scorer harness, and are listed as such in the table notes).
 Inert (v1) on Settings toggle goals that skill_v0 owns: p4_set_toggle.parse_goal status != 'non_toggle'."""
+import math
 import os
 import skill_v1 as v1
 
 CONFIRM_CANCEL = v1.CONFIRM_LABELS + v1.CANCEL_LABELS
+
+# Matches MaiUiConfig.confidence_threshold default. When the pre-skill scorer
+# softmax is flatter than this, scroll_to_find's SCROLL_PROMOTE (5e7) would hide
+# the low confidence from ScorerConfidence.assess, so the VLM fallback never runs.
+CONFIDENCE_THRESHOLD = 0.30
+
+
+def _softmax_top_p(scores):
+    """Softmax top probability over the finite scores (mirrors ScorerConfidence.assess)."""
+    finite = [float(s) for s in scores if math.isfinite(float(s)) and float(s) > -1e29]
+    if not finite:
+        return 1.0
+    m = max(finite)
+    exps = [math.exp(s - m) for s in finite]
+    total = sum(exps)
+    if total <= 0.0:
+        return 1.0
+    return max(exps) / total
 
 
 def dialog_texts_from_forest(forest_ctx, rows):
@@ -46,6 +65,13 @@ def v1_hook(goal, req, scores, rows, forest_ctx, tracker, sig, scrolls_used, tog
         return scores, dict(status="inactive:toggle_goal_owned_by_skill_v0")
     dialog = dialog_texts_from_forest(forest_ctx, rows) if forest_ctx is not None else []
     dec = v1.decide_v1(goal, req["candidates"], rows, dialog, tracker, sig, scrolls_used=scrolls_used, foreground=foreground)
+    # Don't let scroll_to_find hide mmbert's low confidence: when the pre-skill scorer
+    # is unconfident, skip the scroll promotion so ScorerConfidence.assess can see the
+    # low confidence and fall back to the VLM (instead of blindly scrolling).
+    if dec.get("promote") and dec.get("scroll", {}).get("status") == "promote_scroll_down":
+        if _softmax_top_p(scores) < CONFIDENCE_THRESHOLD:
+            dec["promote"] = None
+            dec["scroll"]["low_confidence_skip"] = True
     v1.apply_v1(scores, dec)
     dec["dialog_texts"] = dialog[:6]
     return scores, dec
