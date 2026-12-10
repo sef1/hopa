@@ -208,8 +208,8 @@ class HopaAWAgentWithMaiFallback(p6.HopaAWAgentP6):
             mm = sum(x.get("total_runtime_ms", 0.0) for x in self.telemetry_logger.records if x.get("model_role") == "primary_scorer")
             vlm = sum(x.get("total_runtime_ms", 0.0) for x in self.telemetry_logger.records if x.get("model_role") == "fallback_vlm")
             d = self.dev
-            print("TIMING obs_total=%.2fs n_obs=%d exec_total=%.2fs mmbert=%.2fs vlm=%.2fs" % (
-                d.obs_total, d.n_obs, d.exec_total, mm / 1000.0, vlm / 1000.0), flush=True)
+            print(f"TIMING obs_total={d.obs_total:.2f}s n_obs={d.n_obs} exec_total={d.exec_total:.2f}s "
+                  f"mmbert={mm / 1000.0:.2f}s vlm={vlm / 1000.0:.2f}s", flush=True)
         return __import__("android_world.agents.base_agent", fromlist=["AgentInteractionResult"]).AgentInteractionResult(
             True,
             {
