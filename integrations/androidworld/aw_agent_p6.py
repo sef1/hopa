@@ -87,20 +87,30 @@ class HopaAWAgentP6(p5.HopaAWAgentP5):
         if _lvl is not None:
             slid = getattr(self.dev, "slider_slid", set())
             fin = next((k for k, c in enumerate(req["candidates"]) if c["kind"] == "finish"), None)
-            already = False
+            sk = None
             for k, c in enumerate(req["candidates"]):
                 if c["kind"] != "node":
                     continue
                 e = self.dev.els[int(c["ref"][1:])]
                 if _sl.is_slider(e.class_name):
-                    if c["ref"] in slid:
-                        already = True
-                        break
-                    self.dev.slider_target = {"ref": c["ref"], "level": _lvl}
+                    sk = k
+                    break
+            if sk is not None:
+                ref = req["candidates"][sk]["ref"]
+                if ref in slid:
+                    # Already slid: read-only verify, finish only when the system value
+                    # matches, else re-slide (a single drag can undershoot 255/1).
+                    target = 255 if _lvl >= 0.999 else (1 if _lvl <= 0.001 else int(round(_lvl * 255)))
+                    cur = self.dev._brightness_value()
+                    if cur is not None and cur == target:
+                        if fin is not None:
+                            scores[fin] = max(scores[fin], v1.FINISH_PROMOTE)
+                    else:
+                        self.dev.slider_target = {"ref": ref, "level": _lvl}
+                        scores[sk] = max(scores[sk], 1e6)
+                else:
                     # Promote even a non-clickable (NEG) SeekBar: a slider is draggable
                     # even when mmbert's tap_ok gate would have left it NEG.
-                    scores[k] = max(scores[k], 1e6)
-                    break
-            if already and fin is not None:
-                scores[fin] = max(scores[fin], v1.FINISH_PROMOTE)
+                    self.dev.slider_target = {"ref": ref, "level": _lvl}
+                    scores[sk] = max(scores[sk], 1e6)
         return scores

@@ -205,6 +205,17 @@ class AWDevice(hopa_rpc.Device):
         self.swipe(sx, sy, ex, ey)
         self.last_tap = node_text({"text": e.text, "content_description": e.content_description})
         self.slider_slid = getattr(self, "slider_slid", set()) | {"i%d" % i}
+    def _brightness_value(self):
+        """Read-only `settings get system screen_brightness` (the exact int the AndroidWorld
+        brightness checker evaluates). Returns int or None on any failure. Never writes."""
+        try:
+            from android_env.proto import adb_pb2
+            resp = adb_utils.issue_generic_request(['shell', 'settings', 'get', 'system', 'screen_brightness'], self.env.controller)
+            if resp.status != adb_pb2.AdbResponse.Status.OK:
+                return None
+            return int(resp.generic.output.decode().strip())
+        except Exception:
+            return None
     def type(self, text, ref):
         i = self._idx(ref); c = self._center(i) if i is not None and i < len(self.els) else None
         self._rec(kind="type", obs=self.nobs - 1, ref=ref, text_len=len(text), used_xy=c, sig=self.sigs[-1])

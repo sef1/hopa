@@ -187,6 +187,12 @@ class HopaAWAgentWithMaiFallback(p6.HopaAWAgentP6):
             fg = self.rank_log[-1].get("form_guard", {}) if self.rank_log else {}
             if fg.get("vetoed_commit"):
                 return {"fallback": True, "fallback_reason": "form_unfilled"}
+            # An empty / invalid a11y tree is not a reason to hard-finish: the screenshot
+            # may still show the UI (e.g. the Android brightness dialog, whose SeekBar the
+            # forwarder does not expose). Route it to the VLM, which reads pixels.
+            cov = self.state.coverage[-1] if getattr(self.state, "coverage", None) else {}
+            if cov.get("stop") in ("empty_tree", "observation_invalid"):
+                return {"fallback": True, "fallback_reason": "unresolved_action"}
             return scores
 
         r = hopa_rpc.run(
