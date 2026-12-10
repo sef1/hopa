@@ -260,5 +260,22 @@ class Hook(unittest.TestCase):
         self.assertFalse(rec["scroll"].get("low_confidence_skip"))
         self.assertEqual(out[2], s.SCROLL_PROMOTE)  # scroll:down still promoted
 
+    def test_hook_skips_scroll_promote_on_low_margin(self):
+        c = syn_cands(1)
+        rows = syn(["Start a conversation"])
+        # ambiguous 2-way tie: top_p ~0.51 (not < 0.30), but margin ~0.02 < 0.10
+        sc = [0.0, -0.05, -5.0, -5.1, s.NEG]
+        out, rec = h.v1_hook("Send a text message to +123 with message: Hi", dict(candidates=c), list(sc), rows, None,
+                             s.Tracker(), "S", 0, env={"HOPA_SKILLS_V1": "1"})
+        self.assertEqual(rec["scroll"]["status"], "promote_scroll_down")
+        self.assertTrue(rec["scroll"].get("low_confidence_skip"))
+        self.assertLess(out[2], s.SCROLL_PROMOTE)  # scroll:down not promoted (low margin)
+
+    def test_low_confidence_reads_env_threshold(self):
+        sc = [-15.0, -15.1, -15.2, -15.3]          # top_p ~0.29
+        self.assertTrue(h._low_confidence(sc, {}))  # default 0.30 -> low confidence
+        self.assertFalse(h._low_confidence(sc, {"HOPA_MAI_UI_CONFIDENCE_THRESHOLD": "0.10",
+                                                "HOPA_MAI_UI_MIN_MARGIN": "0.01"}))
+
 if __name__ == "__main__":
     unittest.main(verbosity=1)

@@ -10,23 +10,35 @@ import skill_v1 as v1
 
 CONFIRM_CANCEL = v1.CONFIRM_LABELS + v1.CANCEL_LABELS
 
-# Matches MaiUiConfig.confidence_threshold default. When the pre-skill scorer
-# softmax is flatter than this, scroll_to_find's SCROLL_PROMOTE (5e7) would hide
-# the low confidence from ScorerConfidence.assess, so the VLM fallback never runs.
-CONFIDENCE_THRESHOLD = 0.30
+def _thresholds(env=None):
+    """(confidence_threshold, min_margin) mirroring MaiUiConfig.from_env (read by the
+    Python fallback controller and, via the same env vars, the Kotlin ScorerConfidence)."""
+    e = env if env is not None else os.environ
+    return (float(e.get("HOPA_MAI_UI_CONFIDENCE_THRESHOLD", "0.30")),
+            float(e.get("HOPA_MAI_UI_MIN_MARGIN", "0.10")))
 
 
-def _softmax_top_p(scores):
-    """Softmax top probability over the finite scores (mirrors ScorerConfidence.assess)."""
+def _softmax_top_two(scores):
+    """(top_p, runner_up_p) softmax probabilities over the finite scores. Mirrors
+    ScorerConfidence.assess's softmax so the skip decision matches the VLM routing."""
     finite = [float(s) for s in scores if math.isfinite(float(s)) and float(s) > -1e29]
     if not finite:
-        return 1.0
+        return 1.0, 0.0
     m = max(finite)
     exps = [math.exp(s - m) for s in finite]
     total = sum(exps)
     if total <= 0.0:
-        return 1.0
-    return max(exps) / total
+        return 1.0, 0.0
+    probs = sorted((e / total for e in exps), reverse=True)
+    return probs[0], (probs[1] if len(probs) >= 2 else 0.0)
+
+
+def _low_confidence(scores, env=None):
+    """True when the scorer distribution would route to the VLM: top_p < confidence
+    threshold OR (top_p - runner_up) < min_margin (matches ScorerConfidence.assess)."""
+    conf, margin = _thresholds(env)
+    top_p, runner_up = _softmax_top_two(scores)
+    return top_p < conf or (top_p - runner_up) < margin
 
 
 def dialog_texts_from_forest(forest_ctx, rows):
@@ -65,13 +77,21 @@ def v1_hook(goal, req, scores, rows, forest_ctx, tracker, sig, scrolls_used, tog
         return scores, dict(status="inactive:toggle_goal_owned_by_skill_v0")
     dialog = dialog_texts_from_forest(forest_ctx, rows) if forest_ctx is not None else []
     dec = v1.decide_v1(goal, req["candidates"], rows, dialog, tracker, sig, scrolls_used=scrolls_used, foreground=foreground)
-    # Don't let scroll_to_find hide mmbert's low confidence: when the pre-skill scorer
-    # is unconfident, skip the scroll promotion so ScorerConfidence.assess can see the
-    # low confidence and fall back to the VLM (instead of blindly scrolling).
+    # Apply the NEG vetoes first so the confidence check below scores the SAME
+    # post-veto distribution that ScorerConfidence.assess will (a top node that v1 is
+    # about to veto must not inflate the confidence).
+    for k in dec["overrides"]:
+        scores[k] = v1.NEG
+    # Don't let scroll_to_find hide low confidence / low margin: skip the scroll
+    # promotion so ScorerConfidence.assess can route to the VLM instead of a blind
+    # scroll (mirrors ScorerConfidence.assess's low_confidence + low_margin reasons).
     if dec.get("promote") and dec.get("scroll", {}).get("status") == "promote_scroll_down":
-        if _softmax_top_p(scores) < CONFIDENCE_THRESHOLD:
+        if _low_confidence(scores, env):
             dec["promote"] = None
             dec["scroll"]["low_confidence_skip"] = True
-    v1.apply_v1(scores, dec)
+    # Apply the (possibly dropped) promotion.
+    p = dec.get("promote")
+    if p and p["index"] not in dec["overrides"] and scores[p["index"]] > v1.NEG / 2:
+        scores[p["index"]] = max(scores[p["index"]], p["score"])
     dec["dialog_texts"] = dialog[:6]
     return scores, dec
