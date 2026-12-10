@@ -6,6 +6,7 @@ guard stay because they are part of the scorer harness, and are listed as such i
 Inert (v1) on Settings toggle goals that skill_v0 owns: p4_set_toggle.parse_goal status != 'non_toggle'."""
 import math
 import os
+
 import skill_v1 as v1
 
 CONFIRM_CANCEL = v1.CONFIRM_LABELS + v1.CANCEL_LABELS
