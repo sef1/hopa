@@ -8,6 +8,7 @@ import p4_set_toggle as st
 import skill_v1_hook as hook
 import skill_v1 as v1
 import form_guard
+from aw_policy_p3 import NEG
 from p4_context import ForestCtx
 
 
@@ -66,9 +67,12 @@ class HopaAWAgentP6(p5.HopaAWAgentP5):
             scores[k] = v
         # Promote unfilled editable fields above the (vetoed) commit control so the
         # ranker types the pending value directly, with a coordinate. This avoids the
-        # VLM fallback's un-targeted `type` corrupting the form.
+        # VLM fallback's un-targeted `type` corrupting the form. Skip a candidate an
+        # earlier guard (p4 / skill_v0 / skill_v1) already vetoed to NEG: promotion
+        # must never un-veto.
         for k, _val in fg.get("promote", {}).items():
-            scores[k] = max(scores[k], 1e6)
+            if scores[k] > NEG:
+                scores[k] = max(scores[k], 1e6)
         if self.state.coverage:
             self.state.coverage[-1]["form_guard"] = fg
         if self.rank_log:

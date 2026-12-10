@@ -1,8 +1,11 @@
-"""Form-fill guard: veto commit controls while editable fields still need typed values.
+"""Form-fill guard: veto commit controls and promote unfilled editable fields.
 
-Pure rule layer (no android_world import), mirrors skill_v0: it only sets NEG on top
-of the ranker's scores, never un-vetoes. It prevents a premature Save/Done/Submit when
-the goal still supplies an unused value for a visible editable field.
+Pure rule layer (no android_world import), mirrors skill_v0. It vetoes a premature
+Save/Done/Submit/finish while the goal still supplies an unused value for a visible
+editable field, and promotes the first such field above the commit control so the
+ranker types the value directly. It never un-vetoes: it skips fields an earlier
+guard (p4 / skill_v0 / skill_v1) already vetoed to NEG, and it leaves a rule stop
+(cap/stuck/commit) already decided by aw_policy_p3 in place.
 
 Example: on the Contacts form the goal "Hugo Pereira / +13920741751" still resolves
 "Pereira" for the "Last name" field, so Save and finish are vetoed until that field is
@@ -10,6 +13,11 @@ filled. This is the guard that fixes the mmbert-ranks-Phone-over-Last-name failu
 """
 from aw_policy_p3 import COMMIT, NEG
 import goal_rules
+
+# aw_policy_p3 rule stops: cap/stuck/commit -> 1e9, obs_invalid -> 1e10. The form
+# guard must not override a stop the policy already decided (it would suppress the
+# stuck/cap early exit and keep looping until maxSteps).
+STOP_SCORE = 1e9
 
 
 def _field_label(e):
@@ -53,6 +61,10 @@ def decide(goal, candidates, node_elements, editable_elements, used, scores=None
     for k, c in enumerate(candidates):
         if c["kind"] != "node":
             continue
+        # Never promote a candidate an earlier guard (p4 / skill_v0 / skill_v1)
+        # already vetoed to NEG; promotion must not un-veto.
+        if scores is not None and len(scores) == len(candidates) and scores[k] <= NEG:
+            continue
         e = node_elements.get(c.get("ref"))
         if e is None or not getattr(e, "is_editable", False):
             continue
@@ -69,6 +81,11 @@ def decide(goal, candidates, node_elements, editable_elements, used, scores=None
         top_idx = max(range(len(scores)), key=lambda i: scores[i])
     for k, c in enumerate(candidates):
         if c["kind"] == "finish":
+            # Preserve a rule stop already decided by aw_policy_p3 (cap/stuck/commit
+            # at 1e9, obs_invalid at 1e10): the form guard only vetoes a finish that
+            # the policy has not already turned into a stop.
+            if scores is not None and len(scores) == len(candidates) and scores[k] >= STOP_SCORE:
+                continue
             overrides[k] = NEG
             reasons[k] = "form guard: finish vetoed while editable fields still need typed values"
         elif c["kind"] == "node":
