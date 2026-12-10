@@ -17,6 +17,7 @@ def _train_text(n):
     t = _own(n); r = getattr(n, 'view_id_resource_name', '')
     return ' | '.join([x for x in (t, r.split('/')[-1] if r else '') if x])
 def _inter(n): return n.is_clickable or n.is_long_clickable or n.is_editable or n.is_scrollable
+def _is_seekbar(n): return 'seekbar' in (getattr(n, 'class_name', '') or '').lower()
 def _clip(n, sw=None, sh=None):
     sw = sw or SW; sh = sh or SH
     r = n.bounds_in_screen; return (max(r.left, 0), max(r.top, 0), min(r.right, sw), min(r.bottom, sh))
@@ -53,7 +54,7 @@ def build(forest, size=None):
                 stack.append(iter(ch.child_ids))
             return out
         for n in nodes:
-            if not n.is_visible_to_user or not _inter(n): continue
+            if not n.is_visible_to_user or (not _inter(n) and not _is_seekbar(n)): continue
             b = _clip(n, sw, sh)
             if b[2] <= b[0] or b[3] <= b[1]: continue
             vis = _own(n); rid = (n.view_id_resource_name or '').split('/')[-1]; src = 'own'
@@ -62,7 +63,12 @@ def build(forest, size=None):
                 if d: vis = ' | '.join(d); src = 'desc'
             t = ' | '.join([x for x in (vis, rid) if x])
             if not t:
-                excluded.append(dict(reason='textless_icon', uid=f'{wi}:{n.unique_id}', cls=n.class_name.split('.')[-1], bbox=b)); continue
+                if _is_seekbar(n):
+                    # Retain a SeekBar even when textless/non-interactable: the slider rule
+                    # identifies it by class_name, not text, so it must reach self.dev.els.
+                    t = 'seekbar'
+                else:
+                    excluded.append(dict(reason='textless_icon', uid=f'{wi}:{n.unique_id}', cls=n.class_name.split('.')[-1], bbox=b)); continue
             cands.append(dict(nid=int(n.unique_id), pid=int(parent.get(n.unique_id, -1)), dp=depth_of(n.unique_id), wt=int(w.window_type), uid=f'{wi}:{n.unique_id}', text=t[:200], vis=vis, own={f: (getattr(n, f, '') or None) for f in TEXT_F}, rid_full=n.view_id_resource_name or '', pkg=n.package_name, full_cls=n.class_name,
                               long_clickable=bool(n.is_long_clickable), enabled=bool(n.is_enabled), checked=bool(n.is_checked), focused=bool(n.is_focused),
                               text_source=src, cls=n.class_name.split('.')[-1], bbox=b,

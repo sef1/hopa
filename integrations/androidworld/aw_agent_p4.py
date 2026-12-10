@@ -73,7 +73,7 @@ class HopaAWAgentP4(BaseAgent):
                                       offered_refs=[c["ref"] for c in cs], scorer=dict(self.scorer.last)))
             return dict(node=node, fixed=fixed)
         return rank_scores_p4(req, self.state, nodes, ranker, self.max_steps, self.app,
-                              n_elements=len([e for e in self.dev.els if e.package_name not in base.AWDevice.SYSTEM_PKGS]),
+                              n_elements=len([e for e in self.dev.els if e.package_name not in base.AWDevice.SYSTEM_PKGS or self.dev._is_slider_elem(e)]),
                               obs_invalid=(not self.dev.last_obs_complete) or self.dev.empty_retries[-1].get('fg_match') is False,
                               forest_ctx=forest_ctx)
 
