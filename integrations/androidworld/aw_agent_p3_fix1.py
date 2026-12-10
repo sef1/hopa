@@ -9,6 +9,7 @@ Evaluator-only: task success checkers and gold labels never reach this agent.
 import json, re, os, time
 from android_world.agents import base_agent
 from android_world.env import json_action
+from android_world.env import actuation
 import hopa_rpc, hashlib
 import cand_repair
 import sys as _s0, os as _o0; _s0.path.insert(0, _o0.path.join(_o0.path.dirname(_o0.path.abspath(__file__)), "train_prep"))
@@ -146,7 +147,16 @@ class AWDevice(hopa_rpc.Device):
     def _idx(self, ref): return int(ref[1:]) if ref and ref.startswith("i") else None
     def _do(self, **kw):
         _t = time.time()
-        self.env.execute_action(json_action.JSONAction(**kw))
+        action = json_action.JSONAction(**kw)
+        if action.index is None and hasattr(self.env, "controller"):
+            # interface.execute_action() does a full get_state() (a11y + pixels) before
+            # actuation, but state.ui_elements is only read when action.index is set.
+            # HOPA always passes explicit x/y/direction/app_name (never index), so the
+            # dump is wasted work (4-7 extra get_state() calls per episode). Actuate
+            # directly, and fall back to execute_action for stubs without .controller.
+            actuation.execute_adb_action(action, [], self.env.logical_screen_size, self.env.controller)
+        else:
+            self.env.execute_action(action)
         self.exec_total += time.time() - _t; self.last_action_t = time.time()
     def _center(self, i):
         b = self.els[i].bbox_pixels
