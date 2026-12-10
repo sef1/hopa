@@ -19,11 +19,11 @@ class SettleGuard:
         self.pre, self.t_act, self.settle_min, self.gap, self.timeout, self.t0 = pre, t_act, settle_min, stable_gap, timeout, t_start
         self.polls = []
     def _stable(self, t, B, P):
-        same = [p for p in self.polls if (p["B"], p["P"]) == (B, P)]
-        # earliest member of the current unbroken run of identical (B,P) polls
+        # Stability is keyed on the tree fingerprint only: exact pixel equality never
+        # settles on cursor-blink / animation screens, which would force a full timeout.
         run = []
         for p in reversed(self.polls):
-            if (p["B"], p["P"]) != (B, P): break
+            if p["B"] != B: break
             run.append(p)
         return bool(run) and (t - run[-1]["t"]) >= self.gap
     def feed(self, t, B, P, app_ok):
@@ -39,7 +39,6 @@ class SettleGuard:
             if changed_tree: return True, "ok"
             if changed_pix and not timed_out: return False, "wait_tree_unchanged_pixels_moved"
             if changed_pix: return True, "stale_suspected"
-            if timed_out: return True, "no_effect"
-            return False, "wait_nothing_changed_yet"
+            return True, "no_effect"  # tree + pixels unchanged and stable: action had no effect
         if timed_out: return True, ("no_effect" if not (changed_tree or changed_pix) else "timeout_unstable")
         return False, "wait"

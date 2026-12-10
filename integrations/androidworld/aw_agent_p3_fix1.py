@@ -72,6 +72,10 @@ class AWDevice(hopa_rpc.Device):
         until the tree has app (non-systemui) elements and is unchanged on two consecutive polls, up to TIMEOUT s."""
         t_act = getattr(self, "last_action_t", None); t0 = time.time(); tries = 0
         import settle_guard as _sg; self.last_extra = None
+        # Skip the wasted immediate get_state() during the settle window: the tree
+        # trails the screen, so sleep until SETTLE_MIN has elapsed since the action.
+        if t_act is not None and t0 - t_act < self.SETTLE_MIN:
+            time.sleep(self.SETTLE_MIN - (t0 - t_act)); t0 = time.time()
         pre = getattr(self, "last_acc", None); guard = _sg.SettleGuard(pre, t_act, settle_min=self.SETTLE_MIN, stable_gap=1.0, timeout=self.TIMEOUT, t_start=t0)
         st = self.env.get_state(wait_to_stabilize=False); first = None
         while True:
