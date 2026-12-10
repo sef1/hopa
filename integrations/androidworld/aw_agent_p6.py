@@ -77,4 +77,20 @@ class HopaAWAgentP6(p5.HopaAWAgentP5):
             self.state.coverage[-1]["form_guard"] = fg
         if self.rank_log:
             self.rank_log[-1]["form_guard"] = fg
+        # Slider rule: if the goal sets a slider level and a SeekBar is on screen,
+        # promote that node so mmbert picks it, and record the slide target so
+        # AWDevice.tap drags it instead of a center tap (which lands at ~50%).
+        import slider_rule as _sl
+        self.dev.slider_target = None
+        _lvl = _sl.parse_target(req["goal"])
+        if _lvl is not None:
+            for k, c in enumerate(req["candidates"]):
+                if c["kind"] != "node":
+                    continue
+                e = self.dev.els[int(c["ref"][1:])]
+                if _sl.is_slider(e.class_name):
+                    self.dev.slider_target = {"ref": c["ref"], "level": _lvl}
+                    if scores[k] > NEG:
+                        scores[k] = max(scores[k], 1e6)
+                    break
         return scores

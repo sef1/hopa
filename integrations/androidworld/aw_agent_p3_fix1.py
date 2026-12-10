@@ -10,7 +10,9 @@ import json, re, os, time
 from android_world.agents import base_agent
 from android_world.env import json_action
 from android_world.env import actuation
+from android_world.env import adb_utils
 import hopa_rpc, hashlib
+import slider_rule
 import cand_repair
 import sys as _s0, os as _o0; _s0.path.insert(0, _o0.path.join(_o0.path.dirname(_o0.path.abspath(__file__)), "train_prep"))
 from android_world.env import representation_utils as _ru
@@ -165,12 +167,26 @@ class AWDevice(hopa_rpc.Device):
         i = self._idx(ref); c = None
         if i is not None and i < len(self.els):
             e = self.els[i]; c = self._center(i)
+            st = getattr(self, "slider_target", None)
+            if st and st.get("ref") == ref and slider_rule.is_slider(e.class_name):
+                self._slide(i, st["level"]); return
             self.last_tap = node_text({"text": e.text, "content_description": e.content_description})
         cx, cy = c if c else (x, y)
         self._rec(kind="tap", obs=self.nobs - 1, ref=ref, hopa_xy=[x, y], used_xy=[cx, cy], bbox_center=c, hopa_matches_center=bool(c and x is not None and abs(c[0]-x) <= 2 and abs(c[1]-y) <= 2),
                   text=(self.els[i].text if c else None), desc=(self.els[i].content_description if c else None), rid=(self.els[i].resource_id if c else None), sig=self.sigs[-1])
         self._do(action_type="click", x=cx, y=cy)
         self.prior.append({"action_type": "click", "x": cx, "y": cy})
+    def _slide(self, i, level):
+        """Drag a SeekBar (element index i) horizontally to `level` (0..1) instead of a
+        center tap, which would land it at ~50%."""
+        e = self.els[i]
+        b = e.bbox_pixels
+        if b is None:
+            return
+        (sx, sy), (ex, ey) = slider_rule.slide_plan([b.x_min, b.y_min, b.x_max, b.y_max], level)
+        self._rec(kind="slide", obs=self.nobs - 1, ref="i%d" % i, level=level, from_xy=[sx, sy], to_xy=[ex, ey], sig=self.sigs[-1])
+        self.swipe(sx, sy, ex, ey)
+        self.last_tap = node_text({"text": e.text, "content_description": e.content_description})
     def type(self, text, ref):
         i = self._idx(ref); c = self._center(i) if i is not None and i < len(self.els) else None
         self._rec(kind="type", obs=self.nobs - 1, ref=ref, text_len=len(text), used_xy=c, sig=self.sigs[-1])
@@ -178,10 +194,21 @@ class AWDevice(hopa_rpc.Device):
         else: self._do(action_type="input_text", text=text, clear_text=True)
         self.prior.append({"action_type": "input_text", "text": text})
     def swipe(self, x1, y1, x2, y2):
-        dx, dy = x2 - x1, y2 - y1
-        d = ("down" if dy < 0 else "up") if abs(dy) >= abs(dx) else ("left" if dx < 0 else "right")  # p3: label name passes through unchanged (Kotlin ScrollGeometry left = finger moves left; AW actuation.py names that gesture right, the old mapping inverted left/right)
-        self._rec(kind="scroll", obs=self.nobs - 1, hopa_swipe=[x1, y1, x2, y2], direction=d)
-        self._do(action_type="scroll", direction=d); self.prior.append({"action_type": "scroll", "direction": d})
+        # Preserve the explicit (x1, y1) -> (x2, y2) coordinates: the old path discarded
+        # them and re-derived a direction, which turned a VLM/slider drag into an
+        # un-targeted whole-screen scroll. A coordinate swipe keeps ScrollGeometry's
+        # full-screen scroll:down/up working AND lets a slider drag land on its real y.
+        if all(v is not None for v in (x1, y1, x2, y2)):
+            cmd = adb_utils.generate_swipe_command(int(x1), int(y1), int(x2), int(y2), 500)
+            adb_utils.issue_generic_request(cmd, self.env.controller)
+            self._rec(kind="swipe", obs=self.nobs - 1, hopa_swipe=[x1, y1, x2, y2])
+            self.prior.append({"action_type": "swipe", "x1": x1, "y1": y1, "x2": x2, "y2": y2})
+            self.last_action_t = time.time()
+        else:
+            dx, dy = x2 - x1, y2 - y1
+            d = ("down" if dy < 0 else "up") if abs(dy) >= abs(dx) else ("left" if dx < 0 else "right")  # p3: label name passes through unchanged (Kotlin ScrollGeometry left = finger moves left; AW actuation.py names that gesture right, the old mapping inverted left/right)
+            self._rec(kind="scroll", obs=self.nobs - 1, hopa_swipe=[x1, y1, x2, y2], direction=d)
+            self._do(action_type="scroll", direction=d); self.prior.append({"action_type": "scroll", "direction": d})
     def back(self): self._rec(kind="back", obs=self.nobs - 1); self._do(action_type="navigate_back"); self.prior.append({"action_type": "navigate_back"})
     def home(self): self._rec(kind="home", obs=self.nobs - 1); self._do(action_type="navigate_home"); self.prior.append({"action_type": "navigate_home"})
     def launch(self, app): self._rec(kind="open_app", obs=self.nobs - 1, app=app); self._do(action_type="open_app", app_name=app); self.prior.append({"action_type": "open_app", "app_name": app})
