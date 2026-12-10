@@ -59,7 +59,14 @@ class AWDevice(hopa_rpc.Device):
             out.append(e)
         self.last_excluded = excl
         return out
-    def _app_els(self, st): return [e for e in st.ui_elements if e.package_name not in self.SYSTEM_PKGS]
+    @staticmethod
+    def _is_slider_elem(e):
+        return "seekbar" in (e.class_name or "").lower()
+    def _app_els(self, st):
+        # Non-systemui elements, plus systemui SeekBars: Android's brightness dialog is a
+        # com.android.systemui overlay, but its SeekBar is a legitimate action target, so it
+        # must not read as an empty/invalid screen.
+        return [e for e in st.ui_elements if e.package_name not in self.SYSTEM_PKGS or self._is_slider_elem(e)]
     def _fg_match(self, st):
         """Device-sync evidence only (never given to the policy): AndroidWorld's own foreground_activity_name vs the packages in
         the tree. True/False, or None if the foreground cannot be read. Used to keep waiting while a launched app's window is not yet in the tree."""
@@ -68,7 +75,13 @@ class AWDevice(hopa_rpc.Device):
         self.last_fg = fg
         if not fg: return None
         pkg = fg.split("/")[0]
-        return pkg in {e.package_name for e in st.ui_elements}
+        if pkg in {e.package_name for e in st.ui_elements}:
+            return True
+        # A system overlay (brightness slider) has a different package than the foreground
+        # activity but is still a valid screen to act on.
+        if any(self._is_slider_elem(e) for e in st.ui_elements):
+            return True
+        return False
     def foreground(self):
         """Cheap foreground-package read. The base Device.foreground() calls observe(),
         which re-runs the whole settle loop just to answer 'what app is showing'; _rank
@@ -184,9 +197,14 @@ class AWDevice(hopa_rpc.Device):
         if b is None:
             return
         (sx, sy), (ex, ey) = slider_rule.slide_plan([b.x_min, b.y_min, b.x_max, b.y_max], level)
+        # Clamp the overshoot to the display so the adb swipe coordinates stay valid.
+        w, h = self.env.logical_screen_size
+        sx = max(0, min(int(w) - 1, int(sx))); sy = max(0, min(int(h) - 1, int(sy)))
+        ex = max(0, min(int(w) - 1, int(ex))); ey = max(0, min(int(h) - 1, int(ey)))
         self._rec(kind="slide", obs=self.nobs - 1, ref="i%d" % i, level=level, from_xy=[sx, sy], to_xy=[ex, ey], sig=self.sigs[-1])
         self.swipe(sx, sy, ex, ey)
         self.last_tap = node_text({"text": e.text, "content_description": e.content_description})
+        self.slider_slid = getattr(self, "slider_slid", set()) | {"i%d" % i}
     def type(self, text, ref):
         i = self._idx(ref); c = self._center(i) if i is not None and i < len(self.els) else None
         self._rec(kind="type", obs=self.nobs - 1, ref=ref, text_len=len(text), used_xy=c, sig=self.sigs[-1])
@@ -205,10 +223,9 @@ class AWDevice(hopa_rpc.Device):
             self.prior.append({"action_type": "swipe", "x1": x1, "y1": y1, "x2": x2, "y2": y2})
             self.last_action_t = time.time()
         else:
-            dx, dy = x2 - x1, y2 - y1
-            d = ("down" if dy < 0 else "up") if abs(dy) >= abs(dx) else ("left" if dx < 0 else "right")  # p3: label name passes through unchanged (Kotlin ScrollGeometry left = finger moves left; AW actuation.py names that gesture right, the old mapping inverted left/right)
-            self._rec(kind="scroll", obs=self.nobs - 1, hopa_swipe=[x1, y1, x2, y2], direction=d)
-            self._do(action_type="scroll", direction=d); self.prior.append({"action_type": "scroll", "direction": d})
+            # Defensive: the Kotlin ui.swipe / ui.scroll always supplies coordinates, so this
+            # branch should not run. Avoid the None arithmetic of the old direction derivation.
+            self._rec(kind="swipe_skip", obs=self.nobs - 1, reason="missing coordinates")
     def back(self): self._rec(kind="back", obs=self.nobs - 1); self._do(action_type="navigate_back"); self.prior.append({"action_type": "navigate_back"})
     def home(self): self._rec(kind="home", obs=self.nobs - 1); self._do(action_type="navigate_home"); self.prior.append({"action_type": "navigate_home"})
     def launch(self, app): self._rec(kind="open_app", obs=self.nobs - 1, app=app); self._do(action_type="open_app", app_name=app); self.prior.append({"action_type": "open_app", "app_name": app})
@@ -258,7 +275,7 @@ class HopaAWAgent(base_agent.EnvironmentInteractingAgent):
             node = [by_ref[c["ref"]] for c in cs]; fixed = sc[len(v["scored"]):]
             self.rank_log.append(dict(step=req["step"], inputs=self.last_inputs, scores=sc, refs=["i%d" % idx for idx in v["scored"]], offered_refs=[c["ref"] for c in cs], scorer=dict(self.scorer.last)))
             return dict(node=node, fixed=fixed)
-        return rank_scores(req, self.state, nodes, ranker, self.max_steps, self.app, n_elements=len([e for e in self.dev.els if e.package_name not in AWDevice.SYSTEM_PKGS]),
+        return rank_scores(req, self.state, nodes, ranker, self.max_steps, self.app, n_elements=len([e for e in self.dev.els if e.package_name not in AWDevice.SYSTEM_PKGS or self._is_slider_elem(e)]),
                            obs_invalid=(not self.dev.last_obs_complete) or self.dev.empty_retries[-1].get('fg_match') is False)
     def _text(self, goal, ref):
         v = goal_rules.value_for_field(goal, self._label(int(ref[1:])), self.used)
