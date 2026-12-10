@@ -98,16 +98,20 @@ class HopaAWAgentP6(p5.HopaAWAgentP5):
             if sk is not None:
                 ref = req["candidates"][sk]["ref"]
                 if ref in slid:
-                    # Already slid: read-only verify, finish only when the system value
-                    # matches, else re-slide (a single drag can undershoot 255/1).
-                    target = 255 if _lvl >= 0.999 else (1 if _lvl <= 0.001 else int(round(_lvl * 255)))
-                    cur = self.dev._brightness_value()
-                    if cur is not None and cur == target:
-                        if fin is not None:
-                            scores[fin] = max(scores[fin], v1.FINISH_PROMOTE)
-                    else:
-                        self.dev.slider_target = {"ref": ref, "level": _lvl}
-                        scores[sk] = max(scores[sk], 1e6)
+                    # Already slid: for a brightness goal, read-only verify and finish only
+                    # when the system value matches, else re-slide (a single drag can undershoot
+                    # 255/1). Other sliders have no system value to read, so finish directly.
+                    if "brightness" in req["goal"].lower():
+                        target = 255 if _lvl >= 0.999 else (1 if _lvl <= 0.001 else int(round(_lvl * 255)))
+                        cur = self.dev._brightness_value()
+                        if cur is not None and cur == target:
+                            if fin is not None:
+                                scores[fin] = max(scores[fin], v1.FINISH_PROMOTE)
+                        else:
+                            self.dev.slider_target = {"ref": ref, "level": _lvl}
+                            scores[sk] = max(scores[sk], 1e6)
+                    elif fin is not None:
+                        scores[fin] = max(scores[fin], v1.FINISH_PROMOTE)
                 else:
                     # Promote even a non-clickable (NEG) SeekBar: a slider is draggable
                     # even when mmbert's tap_ok gate would have left it NEG.
