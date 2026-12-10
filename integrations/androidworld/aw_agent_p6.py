@@ -64,6 +64,11 @@ class HopaAWAgentP6(p5.HopaAWAgentP5):
         fg = form_guard.decide(req["goal"], req["candidates"], node_els, editable, used, scores=scores)
         for k, v in fg["overrides"].items():
             scores[k] = v
+        # Promote unfilled editable fields above the (vetoed) commit control so the
+        # ranker types the pending value directly, with a coordinate. This avoids the
+        # VLM fallback's un-targeted `type` corrupting the form.
+        for k, _val in fg.get("promote", {}).items():
+            scores[k] = max(scores[k], 1e6)
         if self.state.coverage:
             self.state.coverage[-1]["form_guard"] = fg
         if self.rank_log:

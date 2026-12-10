@@ -56,4 +56,17 @@ chk("non-commit node not vetoed", 0 not in dec5["overrides"])
 chk("finish still vetoed with non-commit node", 1 in dec5["overrides"])
 chk("vetoed_commit False without commit control", dec5["vetoed_commit"] is False)
 
+# The unfilled "Last name" field IS a candidate -> promoted (not just vetoed), and
+# the commit control no longer triggers the VLM fallback (vetoed_commit False).
+cands3 = [{"kind": "node", "ref": "i0"}, {"kind": "node", "ref": "i1"}, {"kind": "finish"}]
+node_els3 = {"i0": save, "i1": last}
+dec6 = decide(GOAL, cands3, node_els3, [first, last, phone], used, scores=[10.0, 1.0, 5.0])
+chk("Last name field promoted", dec6["promote"].get(1) == "Pereira")
+chk("Save still vetoed alongside promotion", 0 in dec6["overrides"])
+chk("vetoed_commit False when a field is promoted", dec6["vetoed_commit"] is False)
+
+# All fields filled -> no promote, inactive.
+dec7 = decide(GOAL, cands3, node_els3, [first, last, phone], {"Hugo", "Pereira", "+13920741751"})
+chk("no promote when all fields filled", dec7["promote"] == {})
+
 sys.exit(0 if all(ok) else 1)

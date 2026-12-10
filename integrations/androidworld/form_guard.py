@@ -29,18 +29,36 @@ def pending_fields(goal, editable_elements, used):
 
 
 def decide(goal, candidates, node_elements, editable_elements, used, scores=None):
-    """Veto `finish` and commit controls while editable fields still need typed values.
+    """Veto `finish`/commit controls and promote unfilled editable fields while the goal
+    still supplies an unused value for them.
 
     candidates: req['candidates'] (kind/ref/id). node_elements: {ref: UIElement}.
     editable_elements: list of UIElement. used: set of already-typed values.
     scores: optional pre-guard score list, so vetoed_commit is set only when the
     commit control was mmbert's actual top pick (not merely present on screen).
-    -> dict(status, overrides={candidate_index: NEG}, reasons={}, vetoed_commit=bool).
-    Never raises.
+    -> dict(status, overrides={candidate_index: NEG}, reasons={}, vetoed_commit=bool,
+            promote={candidate_index: value}).
+    promote maps a visible editable field that still resolves an unused goal value
+    to its candidate index. The caller promotes those scores above the commit
+    control so the ranker types the value DIRECTLY (with a coordinate) instead of
+    handing off to the VLM's un-targeted `type` (which types into whatever field
+    is currently focused and corrupts the form). Never raises.
     """
     if not pending_fields(goal, editable_elements, used):
-        return dict(status="inactive", overrides={}, reasons={}, vetoed_commit=False)
-    overrides, reasons = {}, {}
+        return dict(status="inactive", overrides={}, reasons={}, vetoed_commit=False, promote={})
+    overrides, reasons, promote = {}, {}, {}
+    for k, c in enumerate(candidates):
+        if c["kind"] != "node":
+            continue
+        e = node_elements.get(c.get("ref"))
+        if e is None or not getattr(e, "is_editable", False):
+            continue
+        label = _field_label(e)
+        if not label:
+            continue
+        val = goal_rules.value_for_field(goal, label, used)
+        if val is not None:
+            promote[k] = val
     vetoed_commit = False
     top_idx = None
     if scores is not None and len(scores) == len(candidates):
@@ -57,6 +75,7 @@ def decide(goal, candidates, node_elements, editable_elements, used, scores=None
             if label and COMMIT.match(label):
                 overrides[k] = NEG
                 reasons[k] = "form guard: commit control vetoed while editable fields unfilled"
-                if k == top_idx:
+                # Only fall back to the VLM when we could NOT promote a field to fill.
+                if k == top_idx and not promote:
                     vetoed_commit = True
-    return dict(status="active", overrides=overrides, reasons=reasons, vetoed_commit=vetoed_commit)
+    return dict(status="active", overrides=overrides, reasons=reasons, vetoed_commit=vetoed_commit, promote=promote)
