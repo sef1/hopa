@@ -204,6 +204,13 @@ class HopaAWAgentWithMaiFallback(p6.HopaAWAgentP6):
             confidence_threshold=self.mai_config.confidence_threshold,
             min_margin=self.mai_config.min_margin,
         )
+        if os.environ.get("HOPA_TIMING") == "1":
+            import time as _t
+            mm = sum(x.get("total_runtime_ms", 0.0) for x in self.telemetry_logger.records if x.get("model_role") == "primary_scorer")
+            vlm = sum(x.get("total_runtime_ms", 0.0) for x in self.telemetry_logger.records if x.get("model_role") == "fallback_vlm")
+            d = self.dev
+            print("TIMING obs_total=%.2fs n_obs=%d exec_total=%.2fs mmbert=%.2fs vlm=%.2fs" % (
+                d.obs_total, d.n_obs, d.exec_total, mm / 1000.0, vlm / 1000.0), flush=True)
         return __import__("android_world.agents.base_agent", fromlist=["AgentInteractionResult"]).AgentInteractionResult(
             True,
             {

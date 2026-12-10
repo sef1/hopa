@@ -34,6 +34,7 @@ class AWDevice(hopa_rpc.Device):
     def __init__(self, env, pause=1.0, outdir=None):
         self.env, self.pause, self.els, self.prior, self.sigs, self.last_tap = env, pause, [], [], [], ""
         self.screen = (1080, 2400); self.outdir = outdir; self.nobs = 0; self.log = []; self.empty_retries = []
+        self.obs_total = 0.0; self.exec_total = 0.0; self.n_obs = 0
         if outdir: os.makedirs(outdir, exist_ok=True)
     def _rec(self, **kw):
         kw["t"] = time.time(); self.log.append(kw)
@@ -65,12 +66,23 @@ class AWDevice(hopa_rpc.Device):
         if not fg: return None
         pkg = fg.split("/")[0]
         return pkg in {e.package_name for e in st.ui_elements}
+    def foreground(self):
+        """Cheap foreground-package read. The base Device.foreground() calls observe(),
+        which re-runs the whole settle loop just to answer 'what app is showing'; _rank
+        calls this once per scorer step (skill_v0 + skill_v1), so those redundant settle
+        loops dominated wall time. This reads the same foreground AndroidWorld already
+        exposes (used by _fg_match) with no observe()."""
+        try:
+            fg = self.env.foreground_activity_name
+            return fg.split("/")[0] if fg else ""
+        except Exception:
+            return ""
     def observe(self):
         """AndroidWorld's forest is event-pushed and lags the screen (measured: obsval2: Settings appears in the forest ~1 s
         after open_app, Contacts' permission screen ~4 s, with an intermediate app window of 0 nodes; get_state(wait_to_stabilize)
         accepts the stale forest because it is identical on 3 reads). So after an action we wait at least SETTLE_MIN s, then poll
         until the tree has app (non-systemui) elements and is unchanged on two consecutive polls, up to TIMEOUT s."""
-        t_act = getattr(self, "last_action_t", None); t0 = time.time(); tries = 0
+        t_act = getattr(self, "last_action_t", None); t0 = time.time(); tries = 0; _tobs = time.time()
         import settle_guard as _sg; self.last_extra = None
         # Action-aware settle window: open_app needs the full window (the a11y forest
         # lags 1-4 s); click / type / scroll settle faster. Also skip the wasted
@@ -128,11 +140,14 @@ class AWDevice(hopa_rpc.Device):
         # editable fields are flagged through type so the Kotlin side can see them
         for i, e in enumerate(self.els):
             if e.is_editable: kids[i]["type"] = (kids[i]["type"] or "") + "EditText"
+        self.obs_total += time.time() - _tobs; self.n_obs += 1
         return {"width": w, "height": h, "app": (self.els[0].package_name if self.els else "") or "",
                 "text": "", "tree": {"ref": "root", "type": "root", "children": kids}}
     def _idx(self, ref): return int(ref[1:]) if ref and ref.startswith("i") else None
     def _do(self, **kw):
-        self.env.execute_action(json_action.JSONAction(**kw)); self.last_action_t = time.time()
+        _t = time.time()
+        self.env.execute_action(json_action.JSONAction(**kw))
+        self.exec_total += time.time() - _t; self.last_action_t = time.time()
     def _center(self, i):
         b = self.els[i].bbox_pixels
         return (int(b.center[0]), int(b.center[1])) if b is not None else None
