@@ -32,10 +32,13 @@ print(header, flush=True)
 print("-" * len(header), flush=True)
 
 for task_name in TASKS:
-    suite = suite_utils.create_suite(reg, n_task_combinations=1, seed=a.seed, tasks=[task_name], use_identical_params=False)
-    suite.suite_family = "android_world"
+    if task_name not in reg:
+        print("%-32s %8s %10s %7s %s" % (task_name, "SKIP", "-", "-", "not in registry"), flush=True)
+        continue
     t0 = time.time()
     try:
+        suite = suite_utils.create_suite(reg, n_task_combinations=1, seed=a.seed, tasks=[task_name], use_identical_params=False)
+        suite.suite_family = "android_world"
         res = suite_utils.run(suite, agent, demo_mode=False, return_full_episode_data=True)
         wall = time.time() - t0
         # res is a list of per-task result dicts
