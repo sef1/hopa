@@ -294,7 +294,7 @@ class AgentLoop(
                     actionScreenHashes += screenPair
                 }
             }
-            if (steps.count { it == signature } >= 3 ||
+            if ((currentScreenHash.isNullOrBlank() && steps.count { it == signature } >= 3) ||
                 (!currentScreenHash.isNullOrBlank() && actionScreenHashes.count { it == screenPair } >= 3)
             ) {
                 // Tapping the same field forever is a failure, not progress.
