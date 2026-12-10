@@ -47,6 +47,9 @@ def decide(goal, candidates, node_elements, editable_elements, used, scores=None
     if not pending_fields(goal, editable_elements, used):
         return dict(status="inactive", overrides={}, reasons={}, vetoed_commit=False, promote={})
     overrides, reasons, promote = {}, {}, {}
+    # Promote ONLY the first pending editable field (in candidate order). Promoting
+    # several at once would tie their scores, which ScorerConfidence.assess reads as
+    # a low-margin / low-confidence distribution and falls back to the VLM.
     for k, c in enumerate(candidates):
         if c["kind"] != "node":
             continue
@@ -59,6 +62,7 @@ def decide(goal, candidates, node_elements, editable_elements, used, scores=None
         val = goal_rules.value_for_field(goal, label, used)
         if val is not None:
             promote[k] = val
+            break
     vetoed_commit = False
     top_idx = None
     if scores is not None and len(scores) == len(candidates):

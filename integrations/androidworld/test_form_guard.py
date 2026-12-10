@@ -69,4 +69,11 @@ chk("vetoed_commit False when a field is promoted", dec6["vetoed_commit"] is Fal
 dec7 = decide(GOAL, cands3, node_els3, [first, last, phone], {"Hugo", "Pereira", "+13920741751"})
 chk("no promote when all fields filled", dec7["promote"] == {})
 
+# Multiple pending fields -> promote ONLY the first (no score tie -> no VLM fallback).
+cands4 = [{"kind": "node", "ref": "i0"}, {"kind": "node", "ref": "i1"}, {"kind": "node", "ref": "i2"}, {"kind": "finish"}]
+node_els4 = {"i0": first, "i1": last, "i2": phone}
+dec8 = decide(GOAL, cands4, node_els4, [first, last, phone], set(), scores=[1.0, 2.0, 3.0, 4.0])
+chk("only first pending field promoted", list(dec8["promote"].keys()) == [0])
+chk("promoted value is Hugo", dec8["promote"].get(0) == "Hugo")
+
 sys.exit(0 if all(ok) else 1)
