@@ -178,7 +178,13 @@ class HopaAWAgentWithMaiFallback(p6.HopaAWAgentP6):
             if self.vlm_only:
                 return {"fallback": True, "fallback_reason": "scorer_unavailable"}
             self.scorer.set_context(self._current_run_id, int(req.get("step", 0)))
-            return self._rank(req)
+            scores = self._rank(req)
+            # If the form guard vetoed a commit control (editable fields still
+            # unfilled), fall back to the VLM so it can locate and fill the field.
+            fg = self.rank_log[-1].get("form_guard", {}) if self.rank_log else {}
+            if fg.get("vetoed_commit"):
+                return {"fallback": True, "fallback_reason": "form_unfilled"}
+            return scores
 
         r = hopa_rpc.run(
             self.bin,

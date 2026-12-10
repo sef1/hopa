@@ -91,6 +91,7 @@ enum class FallbackReason(val wire: String) {
     PRIMARY_EXECUTION_FAILED("primary_execution_failed"),
     MULTI_STEP_NAVIGATION("multi_step_navigation"),
     SCORER_UNAVAILABLE("scorer_unavailable"),
+    FORM_UNFILLED("form_unfilled"),
 }
 
 data class PreprocessedImage(

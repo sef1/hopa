@@ -7,6 +7,7 @@ import aw_agent_p5 as p5
 import p4_set_toggle as st
 import skill_v1_hook as hook
 import skill_v1 as v1
+import form_guard
 from p4_context import ForestCtx
 
 
@@ -55,4 +56,16 @@ class HopaAWAgentP6(p5.HopaAWAgentP5):
             self.state.coverage[-1]['skill_v1'] = rec
         if self.rank_log:
             self.rank_log[-1]['skill_v1'] = rec
+        # Form guard: veto commit controls (Save/Done/Submit) + finish while any
+        # editable field still has an unused typed value from the goal.
+        used = {a.get("text") for a in self.dev.prior if a.get("action_type") == "input_text"}
+        editable = [e for e in self.dev.els if getattr(e, "is_editable", False)]
+        node_els = {"i%d" % i: e for i, e in enumerate(self.dev.els)}
+        fg = form_guard.decide(req["goal"], req["candidates"], node_els, editable, used)
+        for k, v in fg["overrides"].items():
+            scores[k] = v
+        if self.state.coverage:
+            self.state.coverage[-1]["form_guard"] = fg
+        if self.rank_log:
+            self.rank_log[-1]["form_guard"] = fg
         return scores
