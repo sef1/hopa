@@ -15,8 +15,8 @@ def tree_fp(forest):
                              for w in forest.windows for n in w.tree.nodes]).encode()).hexdigest()[:12]
 
 class SettleGuard:
-    def __init__(self, pre, t_act, settle_min=2.0, stable_gap=1.0, timeout=12.0, t_start=0.0):
-        self.pre, self.t_act, self.settle_min, self.gap, self.timeout, self.t0 = pre, t_act, settle_min, stable_gap, timeout, t_start
+    def __init__(self, pre, t_act, settle_min=2.0, stable_gap=1.0, timeout=12.0, visual_timeout=4.0, t_start=0.0):
+        self.pre, self.t_act, self.settle_min, self.gap, self.timeout, self.visual_timeout, self.t0 = pre, t_act, settle_min, stable_gap, timeout, visual_timeout, t_start
         self.polls = []
     def _stable(self, t, B, P):
         # Stability is keyed on the tree fingerprint only: exact pixel equality never
@@ -37,8 +37,11 @@ class SettleGuard:
         timed_out = t - self.t0 > self.timeout
         if waited_ok and app_ok and stable:
             if changed_tree: return True, "ok"
-            if changed_pix and not timed_out: return False, "wait_tree_unchanged_pixels_moved"
-            if changed_pix: return True, "stale_suspected"
+            if changed_pix:
+                # visual-only change (ripple/cursor/toast/animation): don't stall the
+                # full timeout; give it a short window then accept via stale_suspected.
+                if t - self.t0 > self.visual_timeout: return True, "stale_suspected"
+                return False, "wait_tree_unchanged_pixels_moved"
             return True, "no_effect"  # tree + pixels unchanged and stable: action had no effect
         if timed_out: return True, ("no_effect" if not (changed_tree or changed_pix) else "timeout_unstable")
         return False, "wait"

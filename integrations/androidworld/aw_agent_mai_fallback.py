@@ -23,19 +23,22 @@ class AWDeviceWithScreenshot(p6.p5.p4.AWDeviceP4):
     which the mmbert ranker's p4 guard requires (fail-closed otherwise)."""
 
     def observe(self):
-        self._last_png_bytes: Optional[bytes] = None
+        self._last_png_bytes = None  # invalidate the lazy cache for the new frame
         obs = super().observe()
-        try:
-            from PIL import Image  # type: ignore
-
-            buf = io.BytesIO()
-            Image.fromarray(self.last_pixels).save(buf, format="PNG")
-            self._last_png_bytes = buf.getvalue()
-        except Exception:
-            self._last_png_bytes = None
         return obs
 
     def screenshot(self) -> Optional[bytes]:
+        # Encode lazily, so mmbert-only steps never pay the PNG cost (the VLM path
+        # decodes + resizes + re-encodes it anyway).
+        if getattr(self, "_last_png_bytes", None) is None and getattr(self, "last_pixels", None) is not None:
+            try:
+                from PIL import Image  # type: ignore
+
+                buf = io.BytesIO()
+                Image.fromarray(self.last_pixels).save(buf, format="PNG")
+                self._last_png_bytes = buf.getvalue()
+            except Exception:
+                self._last_png_bytes = None
         return getattr(self, "_last_png_bytes", None)
 
 

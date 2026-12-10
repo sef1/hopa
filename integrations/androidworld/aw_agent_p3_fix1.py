@@ -39,7 +39,7 @@ class AWDevice(hopa_rpc.Device):
         kw["t"] = time.time(); self.log.append(kw)
         if self.outdir:
             with open(os.path.join(self.outdir, "actions.jsonl"), "a") as f: f.write(json.dumps(kw, default=str) + "\n")
-    SETTLE_MIN, POLL, TIMEOUT, SYSTEM_PKGS = 2.0, 0.7, 12.0, ("com.android.systemui",)
+    SETTLE_MIN, FAST_SETTLE_MIN, POLL, TIMEOUT, SYSTEM_PKGS = 2.0, 0.5, 0.5, 12.0, ("com.android.systemui",)
     CAND_MODE = "raw"   # raw: candidates from the raw forest (cand_repair.py); flat: AW leaf-flattened list (v1-v3 behaviour)
     def _cand_elements(self, st):
         """Target-independent candidates from the SAME state's raw forest. text(desc case)=descendant text; flags are the node's own."""
@@ -72,11 +72,14 @@ class AWDevice(hopa_rpc.Device):
         until the tree has app (non-systemui) elements and is unchanged on two consecutive polls, up to TIMEOUT s."""
         t_act = getattr(self, "last_action_t", None); t0 = time.time(); tries = 0
         import settle_guard as _sg; self.last_extra = None
-        # Skip the wasted immediate get_state() during the settle window: the tree
-        # trails the screen, so sleep until SETTLE_MIN has elapsed since the action.
-        if t_act is not None and t0 - t_act < self.SETTLE_MIN:
-            time.sleep(self.SETTLE_MIN - (t0 - t_act)); t0 = time.time()
-        pre = getattr(self, "last_acc", None); guard = _sg.SettleGuard(pre, t_act, settle_min=self.SETTLE_MIN, stable_gap=1.0, timeout=self.TIMEOUT, t_start=t0)
+        # Action-aware settle window: open_app needs the full window (the a11y forest
+        # lags 1-4 s); click / type / scroll settle faster. Also skip the wasted
+        # immediate get_state() during the settle window.
+        last_kind = self.prior[-1]["action_type"] if self.prior else None
+        settle_min = self.SETTLE_MIN if last_kind in (None, "open_app") else self.FAST_SETTLE_MIN
+        if t_act is not None and t0 - t_act < settle_min:
+            time.sleep(settle_min - (t0 - t_act)); t0 = time.time()
+        pre = getattr(self, "last_acc", None); guard = _sg.SettleGuard(pre, t_act, settle_min=settle_min, stable_gap=self.POLL, timeout=self.TIMEOUT, t_start=t0)
         st = self.env.get_state(wait_to_stabilize=False); first = None
         while True:
             B, P = _sg.tree_fp(st.forest), _sg.pix_fp(st.pixels)
