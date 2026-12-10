@@ -205,7 +205,6 @@ class HopaAWAgentWithMaiFallback(p6.HopaAWAgentP6):
             min_margin=self.mai_config.min_margin,
         )
         if os.environ.get("HOPA_TIMING") == "1":
-            import time as _t
             mm = sum(x.get("total_runtime_ms", 0.0) for x in self.telemetry_logger.records if x.get("model_role") == "primary_scorer")
             vlm = sum(x.get("total_runtime_ms", 0.0) for x in self.telemetry_logger.records if x.get("model_role") == "fallback_vlm")
             d = self.dev
