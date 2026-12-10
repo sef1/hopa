@@ -61,7 +61,7 @@ class HopaAWAgentP6(p5.HopaAWAgentP5):
         used = {a.get("text") for a in self.dev.prior if a.get("action_type") == "input_text"}
         editable = [e for e in self.dev.els if getattr(e, "is_editable", False)]
         node_els = {"i%d" % i: e for i, e in enumerate(self.dev.els)}
-        fg = form_guard.decide(req["goal"], req["candidates"], node_els, editable, used)
+        fg = form_guard.decide(req["goal"], req["candidates"], node_els, editable, used, scores=scores)
         for k, v in fg["overrides"].items():
             scores[k] = v
         if self.state.coverage:

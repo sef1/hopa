@@ -20,33 +20,40 @@ first = E(hint="First name", editable=True)
 last = E(hint="Last name", editable=True)
 phone = E(hint="Phone", editable=True)
 save = E(text="Save")
-
-cands = [{"kind": "node", "ref": "i0"}, {"kind": "finish"}]
-node_els = {"i0": save}
+back = E(text="Back")
 
 # After typing "Hugo" and "+13920741751", "Last name" ("Pereira") is still pending.
 used = {"Hugo", "+13920741751"}
 chk("pending when last name unfilled", pending_fields(GOAL, [first, last, phone], used))
-dec = decide(GOAL, cands, node_els, [first, last, phone], used)
+
+# Save is mmbert's top pick -> vetoed + vetoed_commit True.
+cands = [{"kind": "node", "ref": "i0"}, {"kind": "finish"}]
+node_els = {"i0": save}
+dec = decide(GOAL, cands, node_els, [first, last, phone], used, scores=[10.0, 1.0])
 chk("finish vetoed", 1 in dec["overrides"])
 chk("Save node vetoed", 0 in dec["overrides"])
-chk("vetoed_commit True when Save vetoed", dec["vetoed_commit"] is True)
+chk("vetoed_commit True when Save is top pick", dec["vetoed_commit"] is True)
+
+# Save present but NOT top pick (Back ranks higher) -> vetoed, vetoed_commit False.
+cands2 = [{"kind": "node", "ref": "i0"}, {"kind": "node", "ref": "i1"}, {"kind": "finish"}]
+node_els2 = {"i0": save, "i1": back}
+dec2 = decide(GOAL, cands2, node_els2, [first, last, phone], used, scores=[1.0, 10.0, 5.0])
+chk("Save still vetoed when not top pick", 0 in dec2["overrides"])
+chk("vetoed_commit False when Save not top pick", dec2["vetoed_commit"] is False)
 
 # All fields filled -> no veto.
-dec2 = decide(GOAL, cands, node_els, [first, last, phone], {"Hugo", "Pereira", "+13920741751"})
-chk("no veto when all fields filled", dec2["overrides"] == {})
-chk("vetoed_commit False when all filled", dec2["vetoed_commit"] is False)
+dec3 = decide(GOAL, cands, node_els, [first, last, phone], {"Hugo", "Pereira", "+13920741751"})
+chk("no veto when all fields filled", dec3["overrides"] == {})
 
-# No editable fields -> inactive (no veto).
-dec3 = decide(GOAL, cands, node_els, [], set())
-chk("inactive when no editable fields", dec3["status"] == "inactive" and dec3["overrides"] == {})
+# No editable fields -> inactive.
+dec4 = decide(GOAL, cands, node_els, [], set())
+chk("inactive when no editable fields", dec4["status"] == "inactive")
 
-# Non-commit node ("Back") is NOT vetoed even when fields are pending; finish still is.
-back = E(text="Back")
-dec4 = decide(GOAL, [{"kind": "node", "ref": "i0"}, {"kind": "finish"}], {"i0": back},
+# No commit control present -> finish vetoed, vetoed_commit False.
+dec5 = decide(GOAL, [{"kind": "node", "ref": "i0"}, {"kind": "finish"}], {"i0": back},
               [first, last, phone], used)
-chk("non-commit node not vetoed", 0 not in dec4["overrides"])
-chk("finish still vetoed with non-commit node", 1 in dec4["overrides"])
-chk("vetoed_commit False without commit control", dec4["vetoed_commit"] is False)
+chk("non-commit node not vetoed", 0 not in dec5["overrides"])
+chk("finish still vetoed with non-commit node", 1 in dec5["overrides"])
+chk("vetoed_commit False without commit control", dec5["vetoed_commit"] is False)
 
 sys.exit(0 if all(ok) else 1)

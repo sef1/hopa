@@ -28,19 +28,23 @@ def pending_fields(goal, editable_elements, used):
     return False
 
 
-def decide(goal, candidates, node_elements, editable_elements, used):
+def decide(goal, candidates, node_elements, editable_elements, used, scores=None):
     """Veto `finish` and commit controls while editable fields still need typed values.
 
     candidates: req['candidates'] (kind/ref/id). node_elements: {ref: UIElement}.
     editable_elements: list of UIElement. used: set of already-typed values.
+    scores: optional pre-guard score list, so vetoed_commit is set only when the
+    commit control was mmbert's actual top pick (not merely present on screen).
     -> dict(status, overrides={candidate_index: NEG}, reasons={}, vetoed_commit=bool).
-    Never raises. vetoed_commit is True when a commit control (not just `finish`)
-    was vetoed, which the caller uses to trigger the VLM fallback.
+    Never raises.
     """
     if not pending_fields(goal, editable_elements, used):
         return dict(status="inactive", overrides={}, reasons={}, vetoed_commit=False)
     overrides, reasons = {}, {}
     vetoed_commit = False
+    top_idx = None
+    if scores is not None and len(scores) == len(candidates):
+        top_idx = max(range(len(scores)), key=lambda i: scores[i])
     for k, c in enumerate(candidates):
         if c["kind"] == "finish":
             overrides[k] = NEG
@@ -53,5 +57,6 @@ def decide(goal, candidates, node_elements, editable_elements, used):
             if label and COMMIT.match(label):
                 overrides[k] = NEG
                 reasons[k] = "form guard: commit control vetoed while editable fields unfilled"
-                vetoed_commit = True
+                if k == top_idx:
+                    vetoed_commit = True
     return dict(status="active", overrides=overrides, reasons=reasons, vetoed_commit=vetoed_commit)

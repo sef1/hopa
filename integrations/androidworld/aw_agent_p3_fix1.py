@@ -182,6 +182,8 @@ class HopaAWAgent(base_agent.EnvironmentInteractingAgent):
         nodes = self._nodes(req); goal = req["goal"]
         self.state.last_tap_label = self.dev.last_tap
         self.state.last_action_kind = {"click": "tap", "input_text": "type"}.get((self.dev.prior[-1]["action_type"] if self.dev.prior else ""), (self.dev.prior[-1]["action_type"] if self.dev.prior else ""))
+        if any(a.get("action_type") == "input_text" for a in self.dev.prior):
+            self.state.typed_any = True  # covers VLM-typed text too, not just _text()
         self.state.sigs = list(self.dev.sigs)
         def ranker(cs):
             import shared_policy as sp
