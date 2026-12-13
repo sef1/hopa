@@ -49,7 +49,9 @@ class HopaAWAgentP6(p5.HopaAWAgentP5):
         sig = sigs[-1] if sigs else None
         if len(sigs) >= 2 and self.state.last_action_kind:
             self.tracker.note(sigs[-2], self.state.last_action_kind, self.state.last_tap_label)
-        scrolls_used = sum(1 for a in self.dev.prior if a.get('action_type') == 'scroll')
+        # 25f91b6e records scrolls as "swipe" in prior; count both so MAX_SCROLLS
+        # and Tracker.scrolled_on keep working when scrolling does change screens.
+        scrolls_used = sum(1 for a in self.dev.prior if a.get('action_type') in ('scroll', 'swipe'))
         scores, rec = hook.v1_hook(req['goal'], req, scores, rows, forest_ctx, self.tracker, sig, scrolls_used,
                                    toggle_status=st.parse_goal(req['goal'])['status'],
                                    foreground=self.dev.foreground())

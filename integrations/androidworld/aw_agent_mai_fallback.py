@@ -278,7 +278,11 @@ class HopaAWAgentWithMaiFallback(p6.HopaAWAgentP6):
             # _node_low_confidence). max(scores) < 1e6 skips the fallback when a rule
             # already promoted/stopped a definite action (finish 1e9/1e10, open_app
             # 1e8, skill finish 5e8, slider/form_guard promote 1e6).
-            if scores and max(scores) < 1e6 and p6.hook._node_low_confidence(scores, req["candidates"]):
+            if scores and max(scores) < 1e6 and p6.hook._node_low_confidence(
+                scores, req["candidates"],
+                conf=self.mai_config.confidence_threshold,
+                margin=self.mai_config.min_margin,
+            ):
                 return {"fallback": True, "fallback_reason": "low_confidence"}
             # An empty / invalid a11y tree is not a reason to hard-finish: the screenshot
             # may still show the UI (e.g. the Android brightness dialog, whose SeekBar the

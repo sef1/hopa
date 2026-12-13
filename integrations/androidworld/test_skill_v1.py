@@ -280,6 +280,14 @@ class Hook(unittest.TestCase):
         self.assertFalse(h._low_confidence(sc, {}))          # full softmax: confident
         self.assertTrue(h._node_low_confidence(sc, c, {}))   # node-only: flat -> low confidence
 
+    def test_node_low_confidence_all_nodes_vetoed(self):
+        # >= 2 node candidates all vetoed to NEG -> no viable pick -> low confidence
+        # (the strongest signal), not the degenerate (1.0, 0.0) softmax.
+        c = [dict(kind="node", ref="i0"), dict(kind="node", ref="i1"),
+             dict(kind="scroll", id="scroll:down"), dict(kind="back", id="back")]
+        sc = [s.NEG, s.NEG, -2.0, -17.0]                     # fixed row dominates, no node survives
+        self.assertTrue(h._node_low_confidence(sc, c, {}))
+
     def test_low_confidence_reads_env_threshold(self):
         sc = [-15.0, -15.1, -15.2, -15.3]          # top_p ~0.29
         self.assertTrue(h._low_confidence(sc, {}))  # default 0.30 -> low confidence

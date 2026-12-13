@@ -164,8 +164,10 @@ class Tracker:
 
     def scrolled_on(self, sig):
         """True if a scroll action already ran on this exact screen signature (i.e. the
-        scroll did not change the screen). Used to progress-gate scroll_to_find."""
-        return any(s == sig and kind == "scroll" for s, kind, _ in self.hist[-REPEAT_WINDOW:])
+        scroll did not change the screen). Used to progress-gate scroll_to_find.
+        Scrolls are recorded as "swipe" since 25f91b6e; accept both so the gate
+        fires again when a scroll genuinely changes the screen."""
+        return any(s == sig and kind in ("scroll", "swipe") for s, kind, _ in self.hist[-REPEAT_WINDOW:])
 
     def repeated_labels(self, sig):
         counts = {}

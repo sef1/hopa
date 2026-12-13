@@ -36,6 +36,10 @@ for task_name in TASKS:
         print("%-32s %8s %10s %7s %s" % (task_name, "SKIP", "-", "-", "not in registry"), flush=True)
         continue
     t0 = time.time()
+    # slice the shared telemetry log to THIS task: the agent is reused across tasks,
+    # so records accumulated before this task belong to earlier tasks.
+    telemetry = getattr(agent, "telemetry_logger", None)
+    start_idx = len(telemetry.records) if telemetry else 0
     try:
         suite = suite_utils.create_suite(reg, n_task_combinations=1, seed=a.seed, tasks=[task_name], use_identical_params=False)
         suite.suite_family = "android_world"
@@ -45,10 +49,10 @@ for task_name in TASKS:
         r = res[0] if isinstance(res, list) and res else res
         ok = r.get("is_successful")
         rt = r.get("run_time")
-        # count vlm fallback + param-extractor calls from the agent's telemetry
-        telemetry = getattr(agent, "telemetry_logger", None)
-        vlm = sum(1 for x in (telemetry.records if telemetry else []) if x.get("model_role") == "fallback_vlm")
-        pe = sum(1 for x in (telemetry.records if telemetry else []) if x.get("model_role") == "param_extractor")
+        # count vlm fallback + param-extractor calls from this task's telemetry only
+        recs = telemetry.records[start_idx:] if telemetry else []
+        vlm = sum(1 for x in recs if x.get("model_role") == "fallback_vlm")
+        pe = sum(1 for x in recs if x.get("model_role") == "param_extractor")
         # steps: count executed actions in the episode data if present
         steps = None
         try:

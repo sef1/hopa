@@ -42,7 +42,7 @@ def _low_confidence(scores, env=None):
     return top_p < conf or (top_p - runner_up) < margin
 
 
-def _node_low_confidence(scores, candidates, env=None):
+def _node_low_confidence(scores, candidates, env=None, conf=None, margin=None):
     """True when the NODE-ONLY softmax is flat/thin-margin.
 
     ScorerConfidence.assess computes its softmax over the FULL array (nodes + fixed
@@ -50,11 +50,19 @@ def _node_low_confidence(scores, candidates, env=None):
     screen the fixed rows' raw scores are often less negative than the flat node scores,
     so the full softmax looks confident (a fixed row like scroll:down wins) even though
     mmbert cannot distinguish one node from another. Excluding the fixed rows gives the
-    "can mmbert pick a node?" signal that actually matters for routing to the VLM."""
-    conf, margin = _thresholds(env)
-    node_scores = [float(s) for k, s in enumerate(scores) if candidates[k]["kind"] == "node"]
+    "can mmbert pick a node?" signal that actually matters for routing to the VLM.
+
+    Vetoed nodes (NEG) are excluded from the count first: if every node was vetoed by
+    loop_breaker/p4/scroll_only there is no viable pick, which is the strongest
+    low-confidence signal, not (1.0, 0.0)."""
+    if conf is None or margin is None:
+        conf, margin = _thresholds(env)
+    node_scores = [float(s) for k, s in enumerate(scores)
+                   if candidates[k]["kind"] == "node" and float(s) > -1e29]
+    if not node_scores:
+        return True                       # every node vetoed -> no viable pick
     if len(node_scores) < 2:
-        return False
+        return False                      # a single viable node -> nothing to disambiguate
     top_p, runner_up = _softmax_top_two(node_scores)
     return top_p < conf or (top_p - runner_up) < margin
 
