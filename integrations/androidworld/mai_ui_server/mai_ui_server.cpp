@@ -246,6 +246,8 @@ int main(int argc, char ** argv) {
             useCache = true;
         } else {
             llama_memory_clear(mem, true);
+            cachedSysTokens = 0;
+            cachedSysStr.clear();
         }
         const auto tPrefill0 = std::chrono::steady_clock::now();
 
