@@ -13,6 +13,7 @@ import aw_agent_p6 as p6
 import hopa_rpc
 from mai_ui_client import MaiUiCompletion, MaiUiOpenAiClient, MaiUiServerClient
 from mai_ui_fallback import MaiUiConfig, MaiUiFallbackController
+from param_extractor import ParamExtractor
 from runtime_logger import ModelRuntimeLogger, TimedScorer
 
 
@@ -124,6 +125,18 @@ class HopaAWAgentWithMaiFallback(p6.HopaAWAgentP6):
             if vlm_client is not None
             else None
         )
+        self.param_extractor = (
+            ParamExtractor(
+                llm_client=vlm_client,
+                telemetry_logger=self.telemetry_logger,
+                model_name=self.mai_config.model_name,
+                quantization=self.mai_config.quantization,
+            )
+            if vlm_client is not None and not isinstance(vlm_client, _MockMaiUiVlm)
+            else None
+        )
+        self._extracted_params = None
+        self.allow_commit = True
 
     def _vlm_decide(self, req: dict) -> dict:
         if self.vlm_controller is None:
@@ -176,11 +189,69 @@ class HopaAWAgentWithMaiFallback(p6.HopaAWAgentP6):
             self.app = __import__("goal_rules").app_for_goal(goal)
         if self.vlm_controller is not None:
             self.vlm_controller.reset()
+        if self.param_extractor is not None:
+            self.param_extractor.reset()
+        self._extracted_params = None
+        self.allow_commit = True
+
+        def _prepare_param_slots(req):
+            self.allow_commit = True
+            if self.param_extractor is None:
+                return
+            import form_guard
+            import goal_rules
+            from aw_policy_p3 import COMMIT
+            goal = req["goal"]
+            step_idx = int(req.get("step", 0))
+            editables = [e for e in self.dev.els if getattr(e, "is_editable", False)]
+            typed_used = set(self.used) | {
+                a.get("text")
+                for a in self.dev.prior
+                if a.get("action_type") == "input_text" and a.get("text")
+            }
+            labels = [form_guard._field_label(e) for e in editables]
+            regex_missed = any(
+                lab and goal_rules.value_for_field(goal, lab, typed_used) is None
+                for lab in labels
+            )
+            typed_any = self.state.typed_any or any(
+                a.get("action_type") == "input_text" for a in self.dev.prior
+            )
+            last_act = self.dev.prior[-1]["action_type"] if self.dev.prior else ""
+            would_commit = typed_any and last_act == "click" and bool(COMMIT.match(self.dev.last_tap or ""))
+            if regex_missed:
+                self._extracted_params = self.param_extractor.map_fields(
+                    goal,
+                    labels,
+                    typed_used,
+                    request_id=self._current_run_id,
+                    step_index=step_idx,
+                )
+            elif editables or would_commit:
+                self._extracted_params = self.param_extractor.ensure_goal_values(
+                    goal,
+                    request_id=self._current_run_id,
+                    step_index=step_idx,
+                )
+            if would_commit and self._extracted_params:
+                pending = self.param_extractor.pending_values(
+                    goal,
+                    typed_used,
+                    request_id=self._current_run_id,
+                    step_index=step_idx,
+                )
+                # Suppress COMMIT only when the resulting screen still presents editable
+                # inputs (e.g. Markor OK opening the note body editor) and goal text
+                # remains untyped; if no EditText is on screen (e.g. Save -> view),
+                # non-typed slots like date/time pickers shouldn't block completion.
+                if pending and editables:
+                    self.allow_commit = False
 
         def _timed_rank(req):
             if self.vlm_only:
                 return {"fallback": True, "fallback_reason": "scorer_unavailable"}
             self.scorer.set_context(self._current_run_id, int(req.get("step", 0)))
+            _prepare_param_slots(req)
             scores = self._rank(req)
             # If the form guard vetoed a commit control (editable fields still
             # unfilled), fall back to the VLM so it can locate and fill the field.

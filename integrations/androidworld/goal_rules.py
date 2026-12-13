@@ -50,7 +50,7 @@ def field_values(goal):
     m = _NAME.search(goal);   v["name"] = m.group(1) if m else None
     return v
 
-def value_for_field(goal, label, used):
+def value_for_field(goal, label, used, extra_slots=None, n_editable=None):
     """label: the editable field's own text/description/hint/resource id (lowercased inside).
     Returns a string or None (unsupported). `used` is a set of already-typed values."""
     l = (label or "").lower(); v = field_values(goal)
@@ -60,6 +60,19 @@ def value_for_field(goal, label, used):
     if v["name"] and "first" in l: return pick(v["name"].split()[0])
     if v["name"] and "last" in l and "name" in l: return pick(v["name"].split()[-1])
     if v["name"] and "name" in l and not v["quoted"]: return pick(v["name"])
-    for q in v["quoted"]:
-        if q not in used: return q
+    # Prefer quoted strings verbatim; if extra_slots was extracted by the generative
+    # parameter-extractor, let it take precedence over the loose unquoted `_N` fallback
+    # (which can truncate filenames like `note.md` at the dot).
+    has_quotes = bool(_Q.search(goal))
+    if has_quotes:
+        for q in v["quoted"]:
+            if q not in used: return q
+    if extra_slots:
+        import param_extractor as _pe
+        matched = _pe.match_label_to_slots(label, extra_slots, used, n_editable=n_editable)
+        if matched is not None:
+            return matched
+    if not has_quotes:
+        for q in v["quoted"]:
+            if q not in used: return q
     return None

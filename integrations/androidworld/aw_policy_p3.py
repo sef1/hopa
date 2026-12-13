@@ -20,7 +20,7 @@ class PolicyState:
         self.sigs, self.scrolled_on, self.typed_any, self.last_tap_label, self.coverage = [], set(), False, "", []
         self.relaunched_empty = False; self.last_action_kind = ""  # p2: kind of the last executed action (policy-visible)
 
-def rank_scores(req, st, nodes, ranker, max_steps, app_goal, n_elements=None, obs_invalid=False):
+def rank_scores(req, st, nodes, ranker, max_steps, app_goal, n_elements=None, obs_invalid=False, allow_commit=True):
     """nodes: {ref: dict(text,node_text,scrollable,interactable)}; ranker(texts)->scores; returns scores list."""
     cands = req["candidates"]; kinds = [c["kind"] for c in cands]; step = req["step"]
     scores = [NEG] * len(cands)
@@ -34,7 +34,7 @@ def rank_scores(req, st, nodes, ranker, max_steps, app_goal, n_elements=None, ob
             if c["kind"] == kind and (ref is None or c.get("id") == ref): scores[k] = val
     sig = st.sigs[-1] if st.sigs else None
     stuck = len(st.sigs) >= 3 and len(set(st.sigs[-3:])) == 1
-    commit = st.typed_any and st.last_action_kind == "tap" and bool(COMMIT.match(st.last_tap_label or ""))  # p2: the LAST action must be the commit tap
+    commit = allow_commit and st.typed_any and st.last_action_kind == "tap" and bool(COMMIT.match(st.last_tap_label or ""))  # p2: the LAST action must be the commit tap
     if obs_invalid:  # observation not consistent with the foreground after the wait cap: never let the scorer act on it
         st.coverage[-1]["stop"] = "observation_invalid"; st.coverage[-1]["infra_failure"] = True
         setk("finish", val=1e10); return scores

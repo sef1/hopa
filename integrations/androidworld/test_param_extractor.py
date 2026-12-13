@@ -1,0 +1,164 @@
+"""Unit tests for generic generative parameter-extractor + COMMIT/form_guard wiring."""
+import os
+import sys
+import unittest
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+import aw_policy_p3 as p3
+import form_guard
+import goal_rules
+from mai_ui_client import MaiUiCompletion
+from param_extractor import (
+    ParamExtractor,
+    is_value_used,
+    match_label_to_slots,
+    parse_json_object,
+)
+from runtime_logger import ModelRuntimeLogger
+
+
+class _E:
+    def __init__(self, text=None, desc=None, hint=None, rid=None, editable=False):
+        self.text = text
+        self.content_description = desc
+        self.hint_text = hint
+        self.resource_id = rid
+        self.is_editable = editable
+
+
+class _FakeLlm:
+    def __init__(self, replies):
+        self.replies = list(replies)
+        self.calls = []
+
+    def complete(self, messages, images_b64, max_tokens=128, temperature=0.0):
+        self.calls.append(dict(messages=messages, images_b64=list(images_b64), max_tokens=max_tokens, temperature=temperature))
+        txt = self.replies.pop(0) if self.replies else "{}"
+        return MaiUiCompletion(
+            text=txt,
+            prefill_ms=12.0,
+            decode_ms=18.0,
+            prompt_tokens=64,
+            generated_tokens=20,
+            tokens_per_sec=1111.0,
+        )
+
+
+class ParamExtractorTests(unittest.TestCase):
+    def test_parse_json_object_repairs_thinking_fences_quotes_and_commas(self):
+        raw = (
+            "<thinking>Extracting note fields.</thinking>\n"
+            "```json\n"
+            "{'filename': '2023_01_26_wise_yacht.md', 'body': 'Ignorance is bliss.', 'empty': None,}\n"
+            "```"
+        )
+        out = parse_json_object(raw)
+        self.assertEqual(
+            out,
+            {"filename": "2023_01_26_wise_yacht.md", "body": "Ignorance is bliss."},
+        )
+
+    def test_parse_json_object_salvages_truncated_output(self):
+        truncated = '{\n  "title": "Team Sync",\n  "description": "Quarterly review",\n  "folder": "",\n  "start_time'
+        out = parse_json_object(truncated)
+        self.assertEqual(out, {"title": "Team Sync", "description": "Quarterly review"})
+
+    def test_filters_hallucinated_values_and_caches_per_goal(self):
+        llm = _FakeLlm([
+            '{"filename": "2023_01_26_wise_yacht.md", "body": "Ignorance is bliss.", "fake": "not in goal"}'
+        ])
+        logger = ModelRuntimeLogger()
+        ex = ParamExtractor(llm, telemetry_logger=logger)
+        goal = "Create a new note in Markor named 2023_01_26_wise_yacht.md with the following text: Ignorance is bliss."
+
+        slots1 = ex.ensure_goal_values(goal, request_id="r1", step_index=2)
+        slots2 = ex.ensure_goal_values(goal, request_id="r1", step_index=3)
+
+        self.assertEqual(slots1, {"filename": "2023_01_26_wise_yacht.md", "body": "Ignorance is bliss."})
+        self.assertEqual(slots1, slots2)
+        self.assertEqual(len(llm.calls), 1)
+        self.assertEqual(llm.calls[0]["images_b64"], [])
+        self.assertEqual(len(logger.records), 1)
+        self.assertEqual(logger.records[0]["model_role"], "param_extractor")
+        self.assertIsNone(logger.records[0]["image_preprocess_ms"])
+
+        ex.reset()
+        ex.ensure_goal_values(goal, request_id="r2", step_index=0)
+        self.assertEqual(len(llm.calls), 2)
+
+    def test_markor_dialog_and_editor_end_to_end_rules(self):
+        goal = "Create a new note in Markor named 2023_01_26_wise_yacht.md with the following text: Ignorance is bliss."
+        # Regex misses the body ("Ignorance is bliss.") completely and even truncates ".md".
+        used_regex = {"2023_01_26_wise_yacht"}
+        self.assertIsNone(goal_rules.value_for_field(goal, "highlighting_editor", used_regex))
+
+        llm = _FakeLlm(['{"filename": "2023_01_26_wise_yacht.md", "body": "Ignorance is bliss."}'])
+        ex = ParamExtractor(llm)
+        slots = ex.ensure_goal_values(goal)
+
+        # Dialog 1: Name EditText -> filename
+        name_box = _E(hint="Name", rid="net.gsantner.markor:id/new_file_dialog__name", editable=True)
+        self.assertEqual(
+            goal_rules.value_for_field(goal, form_guard._field_label(name_box), set(), extra_slots=slots, n_editable=1),
+            "2023_01_26_wise_yacht.md",
+        )
+
+        # After tapping OK on dialog 1, body is still pending -> COMMIT suppressed.
+        used = {"2023_01_26_wise_yacht.md"}
+        pending = ex.pending_values(goal, used)
+        self.assertEqual(pending, ["Ignorance is bliss."])
+
+        st = p3.PolicyState()
+        st.typed_any = True
+        st.last_action_kind = "tap"
+        st.last_tap_label = "OK"
+        cands = [{"kind": "node", "ref": "i0"}, {"kind": "finish"}]
+        nodes = {"i0": {"node_text": "editor", "scrollable": False, "tap_ok": True}}
+        ranker = lambda cs: {"node": [-1.0], "fixed": [p3.NEG] * 7}
+
+        scores_blocked = p3.rank_scores(
+            {"candidates": cands, "step": 4},
+            st,
+            nodes,
+            ranker,
+            max_steps=15,
+            app_goal="markor",
+            allow_commit=False,
+        )
+        self.assertEqual(scores_blocked[1], p3.NEG)  # finish NOT forced on OK
+
+        # Editor 2: form_guard sees extra_slots and promotes the editor EditText with body text.
+        editor = _E(rid="net.gsantner.markor:id/document__fragment__edit__content_editor__highlighting_editor", editable=True)
+        fg = form_guard.decide(goal, cands, {"i0": editor}, [editor], used, scores=scores_blocked, extra_slots=slots)
+        self.assertEqual(fg["promote"], {0: "Ignorance is bliss."})
+
+        # Once body is also typed, pending_values is empty -> COMMIT allowed.
+        self.assertEqual(ex.pending_values(goal, used | {"Ignorance is bliss."}), [])
+
+    def test_contacts_surname_and_sms_disambiguation(self):
+        # Contacts with "Surname" label and accented/hyphenated name (misses regex _NAME).
+        goal_c = "Add contact José Jean-Pierre, phone +15550102"
+        slots_c = {"first_name": "José", "last_name": "Jean-Pierre", "phone": "+15550102"}
+        self.assertEqual(match_label_to_slots("Surname", slots_c, set(), n_editable=3), "Jean-Pierre")
+        self.assertEqual(match_label_to_slots("First name", slots_c, set(), n_editable=3), "José")
+        self.assertIsNone(match_label_to_slots("First name", {"last_name": "Jean-Pierre"}, {"José"}, n_editable=3))
+
+        # Word-level coverage check for split/combined name tokens.
+        self.assertTrue(is_value_used("Hugo Pereira", {"Hugo", "Pereira"}))
+        self.assertFalse(is_value_used("Ignorance is bliss.", {"2023_01_26_wise_yacht.md"}))
+
+        # Ambiguous SMS labels resolved via map_fields.
+        goal_s = "Send an SMS to +16597910719 saying Running late"
+        llm = _FakeLlm([
+            '{"recipient": "+16597910719", "message": "Running late"}',
+            '{"edit_box_1": "+16597910719", "edit_box_2": "Running late"}',
+        ])
+        ex = ParamExtractor(llm)
+        merged = ex.map_fields(goal_s, ["edit_box_1", "edit_box_2"], set())
+        self.assertEqual(match_label_to_slots("edit_box_1", merged, set(), n_editable=2), "+16597910719")
+        self.assertEqual(match_label_to_slots("edit_box_2", merged, {"+16597910719"}, n_editable=2), "Running late")
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=1)

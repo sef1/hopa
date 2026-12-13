@@ -25,18 +25,19 @@ def _field_label(e):
     return " ".join(x for x in (e.text, e.content_description, e.hint_text, e.resource_id) if x)
 
 
-def pending_fields(goal, editable_elements, used):
+def pending_fields(goal, editable_elements, used, extra_slots=None):
     """True if any editable field still resolves a non-None unused value from the goal."""
-    for e in editable_elements:
-        if not getattr(e, "is_editable", False):
-            continue
+    editables = [e for e in editable_elements if getattr(e, "is_editable", False)]
+    for e in editables:
         label = _field_label(e)
-        if label and goal_rules.value_for_field(goal, label, used) is not None:
+        if label and goal_rules.value_for_field(
+            goal, label, used, extra_slots=extra_slots, n_editable=len(editables)
+        ) is not None:
             return True
     return False
 
 
-def decide(goal, candidates, node_elements, editable_elements, used, scores=None):
+def decide(goal, candidates, node_elements, editable_elements, used, scores=None, extra_slots=None):
     """Veto `finish`/commit controls and promote unfilled editable fields while the goal
     still supplies an unused value for them.
 
@@ -52,8 +53,9 @@ def decide(goal, candidates, node_elements, editable_elements, used, scores=None
     handing off to the VLM's un-targeted `type` (which types into whatever field
     is currently focused and corrupts the form). Never raises.
     """
-    if not pending_fields(goal, editable_elements, used):
+    if not pending_fields(goal, editable_elements, used, extra_slots=extra_slots):
         return dict(status="inactive", overrides={}, reasons={}, vetoed_commit=False, promote={})
+    editables = [e for e in editable_elements if getattr(e, "is_editable", False)]
     overrides, reasons, promote = {}, {}, {}
     # Promote ONLY the first pending editable field (in candidate order). Promoting
     # several at once would tie their scores, which ScorerConfidence.assess reads as
@@ -71,7 +73,9 @@ def decide(goal, candidates, node_elements, editable_elements, used, scores=None
         label = _field_label(e)
         if not label:
             continue
-        val = goal_rules.value_for_field(goal, label, used)
+        val = goal_rules.value_for_field(
+            goal, label, used, extra_slots=extra_slots, n_editable=len(editables)
+        )
         if val is not None:
             promote[k] = val
             break

@@ -75,7 +75,8 @@ class HopaAWAgentP4(BaseAgent):
         return rank_scores_p4(req, self.state, nodes, ranker, self.max_steps, self.app,
                               n_elements=len([e for e in self.dev.els if e.package_name not in base.AWDevice.SYSTEM_PKGS or self.dev._is_slider_elem(e)]),
                               obs_invalid=(not self.dev.last_obs_complete) or self.dev.empty_retries[-1].get('fg_match') is False,
-                              forest_ctx=forest_ctx)
+                              forest_ctx=forest_ctx,
+                              allow_commit=getattr(self, "allow_commit", True))
 
     def step(self, goal):
         self.ep = getattr(self, 'ep', -1) + 1; self.env.hide_automation_ui()

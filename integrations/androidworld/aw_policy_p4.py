@@ -14,11 +14,11 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import aw_policy_p3 as p3
 from p4_set_toggle import parse_goal, is_state_changing, is_confirm, first_seg, gate_row, parse_dialog_intent
 
-def rank_scores_p4(req, st, nodes, ranker, max_steps, app_goal, n_elements=None, obs_invalid=False, forest_ctx=None):
+def rank_scores_p4(req, st, nodes, ranker, max_steps, app_goal, n_elements=None, obs_invalid=False, forest_ctx=None, allow_commit=True):
     """nodes: ref -> dict(node_text, scrollable, tap_ok, cls, bounds). forest_ctx: per-observation
     p4_context.ForestCtx or None. Extra coverage under st.coverage[-1]['p4'] (parse status,
     blocked refs with reasons, confirm context provenance, checked associations)."""
-    scores = p3.rank_scores(req, st, nodes, ranker, max_steps, app_goal, n_elements=n_elements, obs_invalid=obs_invalid)
+    scores = p3.rank_scores(req, st, nodes, ranker, max_steps, app_goal, n_elements=n_elements, obs_invalid=obs_invalid, allow_commit=allow_commit)
     p = parse_goal(req.get('goal', ''))
     if p['status'] == 'non_toggle':
         if st.coverage: st.coverage[-1]['p4'] = 'inactive'

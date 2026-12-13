@@ -287,9 +287,17 @@ class HopaAWAgent(base_agent.EnvironmentInteractingAgent):
             self.rank_log.append(dict(step=req["step"], inputs=self.last_inputs, scores=sc, refs=["i%d" % idx for idx in v["scored"]], offered_refs=[c["ref"] for c in cs], scorer=dict(self.scorer.last)))
             return dict(node=node, fixed=fixed)
         return rank_scores(req, self.state, nodes, ranker, self.max_steps, self.app, n_elements=len([e for e in self.dev.els if e.package_name not in AWDevice.SYSTEM_PKGS or self._is_slider_elem(e)]),
-                           obs_invalid=(not self.dev.last_obs_complete) or self.dev.empty_retries[-1].get('fg_match') is False)
+                           obs_invalid=(not self.dev.last_obs_complete) or self.dev.empty_retries[-1].get('fg_match') is False,
+                           allow_commit=getattr(self, "allow_commit", True))
     def _text(self, goal, ref):
-        v = goal_rules.value_for_field(goal, self._label(int(ref[1:])), self.used)
+        n_edit = sum(1 for e in self.dev.els if getattr(e, "is_editable", False))
+        v = goal_rules.value_for_field(
+            goal,
+            self._label(int(ref[1:])),
+            self.used,
+            extra_slots=getattr(self, "_extracted_params", None),
+            n_editable=n_edit,
+        )
         if v is None: self.unsupported.append(dict(kind="text", ref=ref, label=self._label(int(ref[1:]))))
         else: self.used.add(v); self.state.typed_any = True
         return v
