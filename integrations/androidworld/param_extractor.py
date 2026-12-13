@@ -39,7 +39,7 @@ _SYNONYM_GROUPS: Tuple[Tuple[str, ...], ...] = (
     ("last", "family", "surname", "lname"),
     ("name", "filename", "file", "folder", "title", "subject", "label", "heading"),
     ("body", "content", "text", "message", "msg", "editor", "highlighting", "description", "desc", "details", "comment"),
-    ("phone", "number", "mobile", "tel", "recipient", "to", "contact"),
+    ("phone", "number", "mobile", "tel", "recipient", "contact"),
     ("email", "mail"),
     ("location", "address", "place"),
     ("search", "query", "find"),
@@ -71,8 +71,28 @@ def _expand_tokens(tokens: Iterable[str]) -> set:
     return expanded
 
 
+def _slot_score(label_low: str, ltoks_raw: List[str], ltoks: set, k: str) -> int:
+    """0..N match score between a field label and a slot key (0 = no match).
+
+    Shared by `match_label_to_slots` (unused slots) and `_matches_used_slot` (used
+    slots) so the two never drift. Encodes exact-key dominance, exact-token weighting,
+    and the first-vs-last-name disambiguation."""
+    if k.strip().lower() == label_low and label_low:
+        return 1_000
+    ktoks_raw = _clean_rid_tokens(k)
+    ktoks = _expand_tokens(ktoks_raw)
+    exact_overlap = len(set(ltoks_raw) & set(ktoks_raw))
+    syn_overlap = len(ltoks & ktoks)
+    score = exact_overlap * 4 + syn_overlap
+    if ("first" in ktoks or "given" in ktoks) and ("last" in ltoks or "family" in ltoks or "surname" in ltoks):
+        score = 0
+    if ("last" in ktoks or "family" in ktoks or "surname" in ktoks) and ("first" in ltoks or "given" in ltoks):
+        score = 0
+    return score
+
+
 def _matches_used_slot(label: str, slots: Dict[str, str], used: Iterable[str]) -> bool:
-    """True when the field label token-matches a slot whose value is already typed.
+    """True when the field label matches a slot whose value is already typed.
 
     This is the precise "the field is satisfied" signal: a filled filename field
     (`my_note … new_file_dialog__name`) matches the used `filename` slot, so it must
@@ -83,13 +103,7 @@ def _matches_used_slot(label: str, slots: Dict[str, str], used: Iterable[str]) -
     ltoks_raw = _clean_rid_tokens(label)
     ltoks = _expand_tokens(ltoks_raw)
     for k, v in slots.items():
-        if not is_value_used(v, used):
-            continue
-        if k.strip().lower() == label_low and label_low:
-            return True
-        ktoks_raw = _clean_rid_tokens(k)
-        ktoks = _expand_tokens(ktoks_raw)
-        if set(ltoks_raw) & set(ktoks_raw) or (ltoks & ktoks):
+        if is_value_used(v, used) and _slot_score(label_low, ltoks_raw, ltoks, k) > 0:
             return True
     return False
 
@@ -259,28 +273,14 @@ def match_label_to_slots(
     if not unused:
         return None
 
-    # 1. Exact label key match (when mapped directly from visible field labels).
+    # Exact label-key match (score 1000) or token/synonym overlap, over unused slots.
     label_low = (label or "").strip().lower()
-    for k, v in unused:
-        if k.strip().lower() == label_low and label_low:
-            return v
-
-    # 2. Substring/synonym overlap between field label tokens and slot name tokens.
     ltoks_raw = _clean_rid_tokens(label)
     ltoks = _expand_tokens(ltoks_raw)
     best_score = 0
     best_val: Optional[str] = None
     for k, v in unused:
-        ktoks_raw = _clean_rid_tokens(k)
-        ktoks = _expand_tokens(ktoks_raw)
-        exact_overlap = len(set(ltoks_raw) & set(ktoks_raw))
-        syn_overlap = len(ltoks & ktoks)
-        score = exact_overlap * 4 + syn_overlap
-        # Disambiguate first vs last name if both appear.
-        if ("first" in ktoks or "given" in ktoks) and ("last" in ltoks or "family" in ltoks or "surname" in ltoks):
-            score = 0
-        if ("last" in ktoks or "family" in ktoks or "surname" in ktoks) and ("first" in ltoks or "given" in ltoks):
-            score = 0
+        score = _slot_score(label_low, ltoks_raw, ltoks, k)
         if score > best_score:
             best_score = score
             best_val = v

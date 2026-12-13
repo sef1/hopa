@@ -172,6 +172,16 @@ class ParamExtractorTests(unittest.TestCase):
         # But once that value is used, a field that matches the used slot is skipped.
         self.assertIsNone(match_label_to_slots("Tap to type", slots, {"Ignorance is bliss."}, n_editable=1))
 
+    def test_used_phone_does_not_match_to_in_hint(self):
+        # "to" is no longer a phone synonym, so a hint like "Tap to enter note" must
+        # not be treated as the already-satisfied phone field.
+        slots = {"phone": "+16597910719", "message": "Ignorance is bliss."}
+        used = {"+16597910719"}
+        self.assertEqual(
+            match_label_to_slots("Tap to enter note", slots, used, n_editable=1),
+            "Ignorance is bliss.",
+        )
+
     def test_contacts_surname_and_sms_disambiguation(self):
         # Contacts with "Surname" label and accented/hyphenated name (misses regex _NAME).
         slots_c = {"first_name": "José", "last_name": "Jean-Pierre", "phone": "+15550102"}
