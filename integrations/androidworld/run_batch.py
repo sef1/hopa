@@ -27,7 +27,7 @@ agent.setting_reader = make_setting_transport(env.controller)
 
 reg = registry.TaskRegistry().get_registry("android_world")
 print("=== HOPA AndroidWorld batch (%d tasks) ===" % len(TASKS), flush=True)
-header = "%-32s %8s %10s %7s %s" % ("task", "result", "run_time", "steps", "vlm")
+header = "%-32s %8s %10s %7s %s" % ("task", "result", "run_time", "steps", "vlm/pe")
 print(header, flush=True)
 print("-" * len(header), flush=True)
 
@@ -45,9 +45,10 @@ for task_name in TASKS:
         r = res[0] if isinstance(res, list) and res else res
         ok = r.get("is_successful")
         rt = r.get("run_time")
-        # count vlm fallback calls from the agent's telemetry if available
+        # count vlm fallback + param-extractor calls from the agent's telemetry
         telemetry = getattr(agent, "telemetry_logger", None)
         vlm = sum(1 for x in (telemetry.records if telemetry else []) if x.get("model_role") == "fallback_vlm")
+        pe = sum(1 for x in (telemetry.records if telemetry else []) if x.get("model_role") == "param_extractor")
         # steps: count executed actions in the episode data if present
         steps = None
         try:
@@ -56,7 +57,7 @@ for task_name in TASKS:
                 steps = len(ep[0].get("steps", []))
         except Exception:
             steps = None
-        print("%-32s %8s %10.2fs %7s %s" % (task_name, "PASS" if ok else "FAIL", rt if rt is not None else wall, steps if steps is not None else "-", vlm), flush=True)
+        print("%-32s %8s %10.2fs %7s %s" % (task_name, "PASS" if ok else "FAIL", rt if rt is not None else wall, steps if steps is not None else "-", "%d/%d" % (vlm, pe)), flush=True)
     except Exception as e:
         print("%-32s %8s %10s %7s %s  (%s)" % (task_name, "ERROR", "%.2fs" % (time.time()-t0), "-", "-", str(e)[:60]), flush=True)
 
