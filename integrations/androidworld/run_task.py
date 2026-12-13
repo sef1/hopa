@@ -9,7 +9,7 @@ AndroidWorld's task checker is only used to print the result after the run. It i
 import argparse, os, signal, sys, time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from android_world import registry, suite_utils
-from android_world.env import env_launcher
+from android_world.env import env_launcher, adb_utils
 from aw_agent_p5 import make_setting_transport
 from aw_agent_p6 import HopaAWAgentP6
 
@@ -27,6 +27,17 @@ if not a.vlm_only and (not a.server or not a.gguf):
 
 env = env_launcher.load_and_setup_env(console_port=a.console_port, emulator_setup=False, adb_path=a.adb)
 env.hide_automation_ui()
+# -no-snapshot boots fresh and emulator_setup=False skips SimpleSMSMessengerApp.setup,
+# so the SMS role is still Google Messages and Simple SMS Messenger shows a "Set as
+# default" dialog that derails SimpleSmsSend/Reply. Restore AndroidWorld's baseline:
+# Android 13 (API 33) keys the default SMS app off the ROLE, not the legacy
+# sms_default_application setting (a no-op). Grant the role directly — the
+# programmatic equivalent of setup_device/apps.py clicking "Set as default".
+adb_utils.set_default_app("sms_default_application", "com.simplemobiletools.smsmessenger", env.controller)
+adb_utils.issue_generic_request(
+    ["shell", "cmd", "role", "add-role-holder", "android.app.role.SMS", "com.simplemobiletools.smsmessenger"],
+    env.controller,
+)
 suite = suite_utils.create_suite(registry.TaskRegistry().get_registry("android_world"), n_task_combinations=1, seed=a.seed, tasks=[a.task], use_identical_params=False)
 suite.suite_family = "android_world"
 

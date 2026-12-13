@@ -6,7 +6,7 @@ suite per task. Prints one line per task: success / run_time / steps / fallback 
 import argparse, os, sys, time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from android_world import registry, suite_utils
-from android_world.env import env_launcher
+from android_world.env import env_launcher, adb_utils
 from aw_agent_p5 import make_setting_transport
 
 ap = argparse.ArgumentParser()
@@ -19,6 +19,17 @@ TASKS = [t.strip() for t in a.tasks.split(",") if t.strip()]
 
 env = env_launcher.load_and_setup_env(console_port=a.console_port, emulator_setup=False, adb_path=a.adb)
 env.hide_automation_ui()
+# -no-snapshot boots fresh and emulator_setup=False skips SimpleSMSMessengerApp.setup,
+# so the SMS role is still Google Messages and Simple SMS Messenger shows a "Set as
+# default" dialog that derails SimpleSmsSend/Reply. Restore AndroidWorld's baseline:
+# Android 13 (API 33) keys the default SMS app off the ROLE, not the legacy
+# sms_default_application setting (a no-op). Grant the role directly — the
+# programmatic equivalent of setup_device/apps.py clicking "Set as default".
+adb_utils.set_default_app("sms_default_application", "com.simplemobiletools.smsmessenger", env.controller)
+adb_utils.issue_generic_request(
+    ["shell", "cmd", "role", "add-role-holder", "android.app.role.SMS", "com.simplemobiletools.smsmessenger"],
+    env.controller,
+)
 
 agent = __import__("aw_agent_mai_fallback", fromlist=["HopaAWAgentWithMaiFallback"]).HopaAWAgentWithMaiFallback(
     env, a.binary, a.server, a.gguf, max_steps=a.max_steps, vlm_only=False, auto_approve=True,
