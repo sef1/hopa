@@ -250,6 +250,19 @@ class HopaAWAgentWithMaiFallback(p6.HopaAWAgentP6):
         def _timed_rank(req):
             if self.vlm_only:
                 return {"fallback": True, "fallback_reason": "scorer_unavailable"}
+            # Stuck-scroll -> VLM: the previous action was a scroll (executed as a swipe)
+            # and the screen signature is unchanged since, i.e. the scroll had no effect
+            # (empty list / already at the edge). Route to the VLM before mmbert scrolls
+            # again or the p3 no-change tier hard-finishes. A scroll that reveals content
+            # changes the signature, so this never blocks a useful scroll.
+            prior = self.dev.prior
+            if prior and prior[-1].get("action_type") == "swipe":
+                sigs = self.dev.sigs
+                if len(sigs) >= 2 and sigs[-1] == sigs[-2]:
+                    # "unresolved_action" is an existing FallbackReason wire value
+                    # (ScorerPolicy.kt maps it to FallbackReason.UNRESOLVED_ACTION);
+                    # a dedicated "stuck_scroll" enum would need a Kotlin rebuild.
+                    return {"fallback": True, "fallback_reason": "unresolved_action"}
             self.scorer.set_context(self._current_run_id, int(req.get("step", 0)))
             _prepare_param_slots(req)
             scores = self._rank(req)
@@ -258,6 +271,15 @@ class HopaAWAgentWithMaiFallback(p6.HopaAWAgentP6):
             fg = self.rank_log[-1].get("form_guard", {}) if self.rank_log else {}
             if fg.get("vetoed_commit"):
                 return {"fallback": True, "fallback_reason": "form_unfilled"}
+            # When mmbert cannot confidently distinguish any node (flat/thin node-only
+            # softmax), route to the VLM instead of executing its raw fixed-row pick
+            # (e.g. a blind scroll:down on an empty list). Node-only: the fixed rows'
+            # scores can mask a flat node distribution (see skill_v1_hook.
+            # _node_low_confidence). max(scores) < 1e6 skips the fallback when a rule
+            # already promoted/stopped a definite action (finish 1e9/1e10, open_app
+            # 1e8, skill finish 5e8, slider/form_guard promote 1e6).
+            if scores and max(scores) < 1e6 and p6.hook._node_low_confidence(scores, req["candidates"]):
+                return {"fallback": True, "fallback_reason": "low_confidence"}
             # An empty / invalid a11y tree is not a reason to hard-finish: the screenshot
             # may still show the UI (e.g. the Android brightness dialog, whose SeekBar the
             # forwarder does not expose). Route it to the VLM, which reads pixels.

@@ -238,38 +238,47 @@ class Hook(unittest.TestCase):
         self.assertGreater(out[2], s.NEG / 2)     # Delete still available
 
     def test_hook_skips_scroll_promote_on_low_confidence(self):
-        # 1 node + scroll:up + scroll:down + back + finish = 5 candidates.
-        c = syn_cands(1)
-        rows = syn(["Start a conversation"])
-        # flat, low-confidence scores (softmax top_p ~ 0.29 < 0.30)
-        sc = [-15.0, -15.1, -15.2, -15.3, s.NEG]
+        # 4 nodes + scroll:up + scroll:down + back + finish = 8 candidates.
+        c = syn_cands(4)
+        rows = syn(["Start a conversation", "a", "b", "c"])
+        # flat node scores: node-only softmax top_p ~ 0.29 < 0.30
+        sc = [-15.0, -15.1, -15.2, -15.3, -15.4, -15.5, -15.6, s.NEG]
         out, rec = h.v1_hook("Send a text message to +123 with message: Hi", dict(candidates=c), list(sc), rows, None,
                              s.Tracker(), "S", 0, env={"HOPA_SKILLS_V1": "1"})
         self.assertEqual(rec["scroll"]["status"], "promote_scroll_down")
         self.assertTrue(rec["scroll"].get("low_confidence_skip"))
-        self.assertLess(out[2], s.SCROLL_PROMOTE)   # scroll:down not promoted
+        self.assertLess(out[5], s.SCROLL_PROMOTE)   # scroll:down (index 5) not promoted
 
     def test_hook_keeps_scroll_promote_on_high_confidence(self):
-        c = syn_cands(1)
-        rows = syn(["Sound"])
-        # one dominant node -> high confidence (top_p ~ 0.8 > 0.30)
-        sc = [-1.5, -5.0, -5.1, -5.2, s.NEG]
+        c = syn_cands(4)
+        rows = syn(["Sound", "x", "y", "z"])
+        # one dominant node -> node-only high confidence
+        sc = [-1.5, -5.0, -5.1, -5.2, -5.3, -5.4, -5.5, s.NEG]
         out, rec = h.v1_hook("Set display brightness", dict(candidates=c), list(sc), rows, None,
                              s.Tracker(), "S", 0, env={"HOPA_SKILLS_V1": "1"})
         self.assertEqual(rec["scroll"]["status"], "promote_scroll_down")
         self.assertFalse(rec["scroll"].get("low_confidence_skip"))
-        self.assertEqual(out[2], s.SCROLL_PROMOTE)  # scroll:down still promoted
+        self.assertEqual(out[5], s.SCROLL_PROMOTE)  # scroll:down still promoted
 
     def test_hook_skips_scroll_promote_on_low_margin(self):
-        c = syn_cands(1)
-        rows = syn(["Start a conversation"])
-        # ambiguous 2-way tie: top_p ~0.51 (not < 0.30), but margin ~0.02 < 0.10
-        sc = [0.0, -0.05, -5.0, -5.1, s.NEG]
+        c = syn_cands(2)
+        rows = syn(["Start a conversation", "b"])
+        # ambiguous 2-way node tie: margin ~0.02 < 0.10
+        sc = [0.0, -0.05, -5.0, -5.1, -5.2, s.NEG]
         out, rec = h.v1_hook("Send a text message to +123 with message: Hi", dict(candidates=c), list(sc), rows, None,
                              s.Tracker(), "S", 0, env={"HOPA_SKILLS_V1": "1"})
         self.assertEqual(rec["scroll"]["status"], "promote_scroll_down")
         self.assertTrue(rec["scroll"].get("low_confidence_skip"))
-        self.assertLess(out[2], s.SCROLL_PROMOTE)  # scroll:down not promoted (low margin)
+        self.assertLess(out[3], s.SCROLL_PROMOTE)  # scroll:down (index 3) not promoted (low margin)
+
+    def test_node_low_confidence_ignores_fixed_rows(self):
+        # flat node scores + a dominant fixed-row score: the FULL softmax looks
+        # confident (scroll:down wins), but node-only is flat -> must route to VLM.
+        c = [dict(kind="node", ref="i0"), dict(kind="node", ref="i1"),
+             dict(kind="scroll", id="scroll:down"), dict(kind="back", id="back")]
+        sc = [-16.0, -16.1, -2.0, -17.0]            # scroll:down dominates the full softmax
+        self.assertFalse(h._low_confidence(sc, {}))          # full softmax: confident
+        self.assertTrue(h._node_low_confidence(sc, c, {}))   # node-only: flat -> low confidence
 
     def test_low_confidence_reads_env_threshold(self):
         sc = [-15.0, -15.1, -15.2, -15.3]          # top_p ~0.29

@@ -42,6 +42,23 @@ def _low_confidence(scores, env=None):
     return top_p < conf or (top_p - runner_up) < margin
 
 
+def _node_low_confidence(scores, candidates, env=None):
+    """True when the NODE-ONLY softmax is flat/thin-margin.
+
+    ScorerConfidence.assess computes its softmax over the FULL array (nodes + fixed
+    rows: scroll:up|down|left|right, back, home, open_app, finish). On an unfamiliar
+    screen the fixed rows' raw scores are often less negative than the flat node scores,
+    so the full softmax looks confident (a fixed row like scroll:down wins) even though
+    mmbert cannot distinguish one node from another. Excluding the fixed rows gives the
+    "can mmbert pick a node?" signal that actually matters for routing to the VLM."""
+    conf, margin = _thresholds(env)
+    node_scores = [float(s) for k, s in enumerate(scores) if candidates[k]["kind"] == "node"]
+    if len(node_scores) < 2:
+        return False
+    top_p, runner_up = _softmax_top_two(node_scores)
+    return top_p < conf or (top_p - runner_up) < margin
+
+
 def dialog_texts_from_forest(forest_ctx, rows):
     """Texts of a dialog window, or []. Rule (revised after the real SIM-dialog forest was only 2.2 KB, i.e. a lone dialog
     window, so 'differs from the main window' cannot work): a dialog is present iff a cancel-like AND a confirm-like
@@ -87,7 +104,7 @@ def v1_hook(goal, req, scores, rows, forest_ctx, tracker, sig, scrolls_used, tog
     # promotion so ScorerConfidence.assess can route to the VLM instead of a blind
     # scroll (mirrors ScorerConfidence.assess's low_confidence + low_margin reasons).
     if dec.get("promote") and dec.get("scroll", {}).get("status") == "promote_scroll_down":
-        if _low_confidence(scores, env):
+        if _node_low_confidence(scores, req["candidates"], env):
             dec["promote"] = None
             dec["scroll"]["low_confidence_skip"] = True
     # Apply the (possibly dropped) promotion.
