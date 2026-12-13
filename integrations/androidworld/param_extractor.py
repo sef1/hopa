@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import json
 import re
-from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 _THINK_RE = re.compile(r"<think(?:ing)?>.*?</think(?:ing)?>", re.IGNORECASE | re.DOTALL)
 _FENCE_RE = re.compile(r"^```(?:json)?\s*|\s*```$", re.IGNORECASE)
@@ -71,13 +71,26 @@ def _expand_tokens(tokens: Iterable[str]) -> set:
     return expanded
 
 
-def _has_semantic_tokens(tokens: Iterable[str]) -> bool:
-    """True when any token belongs to a synonym group (the field is semantically
-    labelled, e.g. `name`/`file`/`body`/`phone`), vs a generic `edit_box_1`."""
-    for tok in tokens:
-        for group in _SYNONYM_GROUPS:
-            if tok in group:
-                return True
+def _matches_used_slot(label: str, slots: Dict[str, str], used: Iterable[str]) -> bool:
+    """True when the field label token-matches a slot whose value is already typed.
+
+    This is the precise "the field is satisfied" signal: a filled filename field
+    (`my_note … new_file_dialog__name`) matches the used `filename` slot, so it must
+    not be handed the still-pending body. Unlike a bare "does it contain a synonym
+    word" check, a generic field (or one with an incidental word like `to` in a hint)
+    only blocks the fallback when it actually resolves to an already-consumed slot."""
+    label_low = (label or "").strip().lower()
+    ltoks_raw = _clean_rid_tokens(label)
+    ltoks = _expand_tokens(ltoks_raw)
+    for k, v in slots.items():
+        if not is_value_used(v, used):
+            continue
+        if k.strip().lower() == label_low and label_low:
+            return True
+        ktoks_raw = _clean_rid_tokens(k)
+        ktoks = _expand_tokens(ktoks_raw)
+        if set(ltoks_raw) & set(ktoks_raw) or (ltoks & ktoks):
+            return True
     return False
 
 
@@ -274,11 +287,11 @@ def match_label_to_slots(
     if best_val is not None and best_score > 0:
         return best_val
 
-    # 3. Unambiguous single remaining value: only when the field label carries no
-    #    semantic signal (e.g. a generic edit_box_1). A labelled field like Markor's
-    #    `my_note` (name/file) must not be handed a pending body value for a later
-    #    screen (the editor), so skip this fallback when the label is meaningful.
-    if len(unused) == 1 and (n_editable is None or n_editable <= 1) and not _has_semantic_tokens(ltoks_raw):
+    # 3. Unambiguous single remaining value: only when the field does not already
+    #    match a consumed slot. A filled filename field (`my_note` -> used `filename`)
+    #    must not be handed the still-pending body value for a later screen, so skip
+    #    the fallback when the label resolves to an already-typed slot.
+    if len(unused) == 1 and (n_editable is None or n_editable <= 1) and not _matches_used_slot(label, slots, used):
         return unused[0][1]
     return None
 
@@ -399,15 +412,15 @@ class ParamExtractor:
             return merged
         # Only pay an extra LLM field-mapping call when token matching leaves any
         # label unmatched AND there are unused extracted values (or slots was empty).
-        # A semantically-labelled field (name/file/body/phone) whose value was already
-        # typed must not be re-mapped to a pending value that belongs to a later screen
-        # (e.g. Markor's filename field vs. the editor body), so only genuinely
-        # unlabelled fields (edit_box_1) are resolved by this extra call.
+        # A field whose label already resolves to a consumed slot must not be re-mapped
+        # to a pending value that belongs to a later screen (e.g. Markor's filename field
+        # vs. the editor body), so only genuinely unlabelled fields (edit_box_1) are
+        # resolved by this extra call.
         unresolved = [
             lab
             for lab in clean_labels
             if match_label_to_slots(lab, slots, used, n_editable=len(clean_labels)) is None
-            and not _has_semantic_tokens(_clean_rid_tokens(lab))
+            and not _matches_used_slot(lab, slots, used)
         ]
         if not unresolved or (slots and not [v for v in slots.values() if not is_value_used(v, used)]):
             return slots

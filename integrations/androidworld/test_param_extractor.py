@@ -137,7 +137,6 @@ class ParamExtractorTests(unittest.TestCase):
         self.assertEqual(ex.pending_values(goal, used | {"Ignorance is bliss."}), [])
 
     def test_markor_my_note_matches_filename_not_message(self):
-        goal = "Create a new note in Markor named 2023_01_26_wise_yacht.md with the following text: Ignorance is bliss."
         slots = {"filename": "2023_01_26_wise_yacht.md", "message": "Ignorance is bliss."}
         # The real Markor "new file" dialog field: text "my_note", rid "...new_file_dialog__name".
         name_box = _E(text="my_note", rid="net.gsantner.markor:id/new_file_dialog__name", editable=True)
@@ -161,9 +160,20 @@ class ParamExtractorTests(unittest.TestCase):
         self.assertEqual(len(llm.calls), 1)  # only the goal extraction, no mapping call
         self.assertEqual(merged, {"filename": "2023_01_26_wise_yacht.md", "message": "Ignorance is bliss."})
 
+    def test_incidental_to_does_not_block_fallback(self):
+        # "to" is in the phone/recipient synonym group, but a hint like "Tap to type"
+        # is not an already-satisfied field: with no used slot matching it, the single
+        # pending value must still be assigned.
+        slots = {"message": "Ignorance is bliss."}
+        self.assertEqual(
+            match_label_to_slots("Tap to type", slots, set(), n_editable=1),
+            "Ignorance is bliss.",
+        )
+        # But once that value is used, a field that matches the used slot is skipped.
+        self.assertIsNone(match_label_to_slots("Tap to type", slots, {"Ignorance is bliss."}, n_editable=1))
+
     def test_contacts_surname_and_sms_disambiguation(self):
         # Contacts with "Surname" label and accented/hyphenated name (misses regex _NAME).
-        goal_c = "Add contact José Jean-Pierre, phone +15550102"
         slots_c = {"first_name": "José", "last_name": "Jean-Pierre", "phone": "+15550102"}
         self.assertEqual(match_label_to_slots("Surname", slots_c, set(), n_editable=3), "Jean-Pierre")
         self.assertEqual(match_label_to_slots("First name", slots_c, set(), n_editable=3), "José")
