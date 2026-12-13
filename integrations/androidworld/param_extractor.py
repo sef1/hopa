@@ -399,10 +399,15 @@ class ParamExtractor:
             return merged
         # Only pay an extra LLM field-mapping call when token matching leaves any
         # label unmatched AND there are unused extracted values (or slots was empty).
+        # A semantically-labelled field (name/file/body/phone) whose value was already
+        # typed must not be re-mapped to a pending value that belongs to a later screen
+        # (e.g. Markor's filename field vs. the editor body), so only genuinely
+        # unlabelled fields (edit_box_1) are resolved by this extra call.
         unresolved = [
             lab
             for lab in clean_labels
             if match_label_to_slots(lab, slots, used, n_editable=len(clean_labels)) is None
+            and not _has_semantic_tokens(_clean_rid_tokens(lab))
         ]
         if not unresolved or (slots and not [v for v in slots.values() if not is_value_used(v, used)]):
             return slots

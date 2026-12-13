@@ -151,6 +151,16 @@ class ParamExtractorTests(unittest.TestCase):
         # filename field (it belongs to the editor on a later screen).
         self.assertIsNone(match_label_to_slots(label, slots, {"2023_01_26_wise_yacht.md"}, n_editable=1))
 
+    def test_map_fields_skips_semantically_labelled_fields(self):
+        goal = "Create a new note in Markor named 2023_01_26_wise_yacht.md with the following text: Ignorance is bliss."
+        llm = _FakeLlm(['{"filename": "2023_01_26_wise_yacht.md", "message": "Ignorance is bliss."}'])
+        ex = ParamExtractor(llm)
+        # A semantically-labelled filename field must NOT trigger a second field-mapping
+        # LLM call (its name/file tokens already bind it; the body belongs elsewhere).
+        merged = ex.map_fields(goal, ["my_note net.gsantner.markor:id/new_file_dialog__name"], {"2023_01_26_wise_yacht.md"})
+        self.assertEqual(len(llm.calls), 1)  # only the goal extraction, no mapping call
+        self.assertEqual(merged, {"filename": "2023_01_26_wise_yacht.md", "message": "Ignorance is bliss."})
+
     def test_contacts_surname_and_sms_disambiguation(self):
         # Contacts with "Surname" label and accented/hyphenated name (misses regex _NAME).
         goal_c = "Add contact José Jean-Pierre, phone +15550102"
