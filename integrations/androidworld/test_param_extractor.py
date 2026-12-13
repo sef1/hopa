@@ -136,6 +136,21 @@ class ParamExtractorTests(unittest.TestCase):
         # Once body is also typed, pending_values is empty -> COMMIT allowed.
         self.assertEqual(ex.pending_values(goal, used | {"Ignorance is bliss."}), [])
 
+    def test_markor_my_note_matches_filename_not_message(self):
+        goal = "Create a new note in Markor named 2023_01_26_wise_yacht.md with the following text: Ignorance is bliss."
+        slots = {"filename": "2023_01_26_wise_yacht.md", "message": "Ignorance is bliss."}
+        # The real Markor "new file" dialog field: text "my_note", rid "...new_file_dialog__name".
+        name_box = _E(text="my_note", rid="net.gsantner.markor:id/new_file_dialog__name", editable=True)
+        label = form_guard._field_label(name_box)
+        # With nothing typed, the field's name/file tokens bind it to `filename`.
+        self.assertEqual(
+            match_label_to_slots(label, slots, set(), n_editable=1),
+            "2023_01_26_wise_yacht.md",
+        )
+        # After the filename is typed, the pending body must NOT be handed to the
+        # filename field (it belongs to the editor on a later screen).
+        self.assertIsNone(match_label_to_slots(label, slots, {"2023_01_26_wise_yacht.md"}, n_editable=1))
+
     def test_contacts_surname_and_sms_disambiguation(self):
         # Contacts with "Surname" label and accented/hyphenated name (misses regex _NAME).
         goal_c = "Add contact José Jean-Pierre, phone +15550102"

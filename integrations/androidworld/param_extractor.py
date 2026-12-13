@@ -38,7 +38,7 @@ _SYNONYM_GROUPS: Tuple[Tuple[str, ...], ...] = (
     ("first", "given", "fname"),
     ("last", "family", "surname", "lname"),
     ("name", "filename", "file", "folder", "title", "subject", "label", "heading"),
-    ("body", "content", "text", "note", "message", "msg", "editor", "highlighting", "description", "desc", "details", "comment"),
+    ("body", "content", "text", "message", "msg", "editor", "highlighting", "description", "desc", "details", "comment"),
     ("phone", "number", "mobile", "tel", "recipient", "to", "contact"),
     ("email", "mail"),
     ("location", "address", "place"),
@@ -69,6 +69,16 @@ def _expand_tokens(tokens: Iterable[str]) -> set:
             if tok in group:
                 expanded.update(group)
     return expanded
+
+
+def _has_semantic_tokens(tokens: Iterable[str]) -> bool:
+    """True when any token belongs to a synonym group (the field is semantically
+    labelled, e.g. `name`/`file`/`body`/`phone`), vs a generic `edit_box_1`."""
+    for tok in tokens:
+        for group in _SYNONYM_GROUPS:
+            if tok in group:
+                return True
+    return False
 
 
 def _find_json_object_span(text: str) -> Optional[str]:
@@ -264,9 +274,11 @@ def match_label_to_slots(
     if best_val is not None and best_score > 0:
         return best_val
 
-    # 3. Unambiguous single remaining value: either only 1 unused slot exists, or
-    #    there is only 1 editable field on this screen and slots are ordered.
-    if len(unused) == 1 and (n_editable is None or n_editable <= 1):
+    # 3. Unambiguous single remaining value: only when the field label carries no
+    #    semantic signal (e.g. a generic edit_box_1). A labelled field like Markor's
+    #    `my_note` (name/file) must not be handed a pending body value for a later
+    #    screen (the editor), so skip this fallback when the label is meaningful.
+    if len(unused) == 1 and (n_editable is None or n_editable <= 1) and not _has_semantic_tokens(ltoks_raw):
         return unused[0][1]
     return None
 
