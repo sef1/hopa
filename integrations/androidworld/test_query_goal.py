@@ -14,6 +14,11 @@ class QueryGoalTests(unittest.TestCase):
             "Who sent the latest message?",
             "Which folder has the most notes?",
             "Is there an event tomorrow?",
+            "Is the note titled 'Shopping list' in the Joplin app marked as a todo item?",
+            "Are there any tasks due today?",
+            "Do I have any events next week?",
+            "Does the note contain the word 'budget'?",
+            "Did I complete the task yesterday?",
         ):
             self.assertTrue(query_goal.is_query_goal(g), g)
 

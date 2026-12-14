@@ -8,7 +8,7 @@ goals must be routed to MAI-UI-2B (which has an "answer" action).
 import re
 
 _QUERY_LEAD = re.compile(
-    r"^(what|when|where|who|how many|how much|which|is there|are there|why)\b", re.I
+    r"^(what|when|where|who|how many|how much|which|is|are|do|does|did|why)\b", re.I
 )
 _ANSWER_PHRASE = re.compile(
     r"(answer with|express your answer|format your answer|answer as|answer the question)", re.I

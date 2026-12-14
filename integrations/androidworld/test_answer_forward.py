@@ -21,6 +21,18 @@ class AnswerForwardTests(unittest.TestCase):
         self.assertIsNone(answer_forward.answer_to_forward(
             {"answer": "I kept repeating the same step, so I stopped.", "error": "repeated action: ui.tap"}))
 
+    def test_status_prose_with_none_error_skipped(self):
+        # VLM loop/step messages carry error=None but are not real answers.
+        for msg in (
+            "MAI-UI-2B repeated the same action on an unchanged screen; stopping.",
+            "MAI-UI-2B reached its step cap.",
+            "Stopped: reached MAI-UI-2B max_steps.",
+            "Task completed.",
+            "step limit",
+            "Done.",
+        ):
+            self.assertIsNone(answer_forward.answer_to_forward({"answer": msg, "error": None}), msg)
+
     def test_real_answer_forwarded(self):
         self.assertEqual(
             answer_forward.answer_to_forward({"answer": "Pay Rent", "error": None}), "Pay Rent")

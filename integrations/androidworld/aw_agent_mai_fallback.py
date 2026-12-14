@@ -337,14 +337,13 @@ class HopaAWAgentWithMaiFallback(p6.HopaAWAgentP6):
         # Forward the final answer into the env's interaction_cache: AndroidWorld's
         # information-retrieval / QA graders read env.interaction_cache, which is only
         # set by execute_action(JSONAction(action_type="answer", text=...)).
-        # Query goals: the VLM navigation loop rarely emits the "answer" action (it ends
-        # with a loop/step message), so read the final screen directly via a QA call.
-        # UI goals: forward a real non-empty answer, skipping status prose.
-        if query_goal.is_query_goal(goal) and self.vlm_controller is not None:
+        # Prefer a real answer from done.answer (the VLM's "answer" action); when there is
+        # none (the VLM loop ends with a status message), read a query goal's final screen
+        # directly via a QA call.
+        ans = answer_forward.answer_to_forward(r.get("done"))
+        if not ans and query_goal.is_query_goal(goal) and self.vlm_controller is not None:
             shot = self.dev.screenshot() or b""
             ans = self.vlm_controller.answer_query(self._current_run_id, goal, shot) if shot else ""
-        else:
-            ans = answer_forward.answer_to_forward(r.get("done"))
         if ans:
             try:
                 from android_world.env import json_action
