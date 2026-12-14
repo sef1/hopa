@@ -184,6 +184,10 @@ class HopaAWAgentWithMaiFallback(p6.HopaAWAgentP6):
         if skill_v1.goal_verb(goal) == "delete":
             self.unsupported.append(dict(kind="text", ref=ref, label="delete_goal_no_type"))
             return None
+        idx = int(ref[1:]) if ref and ref.startswith("i") else None
+        if idx is not None and 0 <= idx < len(self.dev.els) and form_guard.is_unrelated_search_field(goal, self.dev.els[idx]):
+            self.unsupported.append(dict(kind="text", ref=ref, label="unrelated_search_field"))
+            return None
         return super()._text(goal, ref)
 
     def _answer_source(self, goal: str) -> str:
@@ -223,7 +227,11 @@ class HopaAWAgentWithMaiFallback(p6.HopaAWAgentP6):
             return
         run_id = getattr(self, "_current_run_id", "aw-ep-0")
         step_idx = int(req.get("step", 0))
-        editables = [e for e in self.dev.els if getattr(e, "is_editable", False)]
+        editables = [
+            e for e in self.dev.els
+            if getattr(e, "is_editable", False)
+            and not form_guard.is_unrelated_search_field(goal, e)
+        ]
         typed_used = set(self.used) | {
             a.get("text")
             for a in self.dev.prior
@@ -276,7 +284,11 @@ class HopaAWAgentWithMaiFallback(p6.HopaAWAgentP6):
         )
         if not typed_any:
             return False
-        editables = [e for e in self.dev.els if getattr(e, "is_editable", False)]
+        editables = [
+            e for e in self.dev.els
+            if getattr(e, "is_editable", False)
+            and not form_guard.is_unrelated_search_field(goal, e)
+        ]
         if not editables:
             return False
         typed_used = set(self.used) | {

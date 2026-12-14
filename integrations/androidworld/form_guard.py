@@ -11,6 +11,8 @@ Example: on the Contacts form the goal "Hugo Pereira / +13920741751" still resol
 "Pereira" for the "Last name" field, so Save and finish are vetoed until that field is
 filled. This is the guard that fixes the mmbert-ranks-Phone-over-Last-name failure.
 """
+import re
+
 from aw_policy_p3 import COMMIT, NEG
 import goal_rules
 import skill_v1
@@ -20,22 +22,54 @@ import skill_v1
 # stuck/cap early exit and keep looping until maxSteps).
 STOP_SCORE = 1e9
 
+_SEARCH_FIELD_TOKENS = frozenset(("search", "find", "filter", "query", "lookup"))
+_SEARCH_GOAL_RE = re.compile(r"\b(?:search|find|filter|look\s+up)\b", re.I)
+_CAMEL_RE = re.compile(r"([a-z0-9])([A-Z])")
+
 
 def _field_label(e):
     """Label for an editable field, from its text/description/hint/resource id."""
     return " ".join(x for x in (e.text, e.content_description, e.hint_text, e.resource_id) if x)
 
 
+def _label_tokens(label):
+    parts = []
+    for raw in (label or "").split():
+        if ":id/" in raw:
+            raw = raw.split(":id/", 1)[1]
+        raw = _CAMEL_RE.sub(r"\1 \2", raw)
+        parts.extend(t for t in re.split(r"[^a-z0-9]+", raw.lower()) if t)
+    return set(parts)
+
+
+def is_unrelated_search_field(goal, element):
+    """True when `element` is a search/filter input and `goal` does not ask to search."""
+    if element is None or not getattr(element, "is_editable", False):
+        return False
+    if _SEARCH_GOAL_RE.search(goal or ""):
+        return False
+    return bool(_label_tokens(_field_label(element)) & _SEARCH_FIELD_TOKENS)
+
+
+def _value_for_editable(goal, e, used, extra_slots=None, n_editable=None):
+    label = _field_label(e)
+    if not label or is_unrelated_search_field(goal, e):
+        return None
+    return goal_rules.value_for_field(
+        goal, label, used, extra_slots=extra_slots, n_editable=n_editable
+    )
+
+
 def pending_fields(goal, editable_elements, used, extra_slots=None):
     """True if any editable field still resolves a non-None unused value from the goal."""
     if skill_v1.goal_verb(goal) == "delete":
         return False
-    editables = [e for e in editable_elements if getattr(e, "is_editable", False)]
+    editables = [
+        e for e in editable_elements
+        if getattr(e, "is_editable", False) and not is_unrelated_search_field(goal, e)
+    ]
     for e in editables:
-        label = _field_label(e)
-        if label and goal_rules.value_for_field(
-            goal, label, used, extra_slots=extra_slots, n_editable=len(editables)
-        ) is not None:
+        if _value_for_editable(goal, e, used, extra_slots=extra_slots, n_editable=len(editables)) is not None:
             return True
     return False
 
@@ -68,7 +102,10 @@ def decide(goal, candidates, node_elements, editable_elements, used, scores=None
             prohibited_commit=[],
             prohibited_vetoed=False,
         )
-    editables = [e for e in editable_elements if getattr(e, "is_editable", False)]
+    editables = [
+        e for e in editable_elements
+        if getattr(e, "is_editable", False) and not is_unrelated_search_field(goal, e)
+    ]
     overrides, reasons, promote = {}, {}, {}
     if pending:
         # Promote ONLY the first pending editable field (in candidate order). Promoting
@@ -84,11 +121,8 @@ def decide(goal, candidates, node_elements, editable_elements, used, scores=None
             e = node_elements.get(c.get("ref"))
             if e is None or not getattr(e, "is_editable", False):
                 continue
-            label = _field_label(e)
-            if not label:
-                continue
-            val = goal_rules.value_for_field(
-                goal, label, used, extra_slots=extra_slots, n_editable=len(editables)
+            val = _value_for_editable(
+                goal, e, used, extra_slots=extra_slots, n_editable=len(editables)
             )
             if val is not None:
                 promote[k] = val

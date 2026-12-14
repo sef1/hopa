@@ -113,6 +113,19 @@ def setup_emulator_baseline(env, retries=2):
     except Exception:
         pass
     ctrl = getattr(env, "controller", env)
+    a11y_enabled = False
+    try:
+        retry_adb(
+            lambda: adb_utils.issue_generic_request(
+                ["shell", "settings", "put", "secure", "accessibility_enabled", "1"],
+                ctrl,
+            ),
+            retries=retries,
+        )
+        a11y_enabled = True
+    except Exception:
+        a11y_enabled = False
+
     sms_role = False
     try:
         retry_adb(
@@ -161,7 +174,7 @@ def setup_emulator_baseline(env, retries=2):
             appops += 1
         except Exception:
             pass
-    return {"sms_role": sms_role, "granted": granted, "appops": appops}
+    return {"accessibility_enabled": a11y_enabled, "sms_role": sms_role, "granted": granted, "appops": appops}
 
 
 def build_arg_parser():
