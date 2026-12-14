@@ -147,11 +147,9 @@ class HopaAWAgentWithMaiFallback(p6.HopaAWAgentP6):
         w = int(req.get("width") or self.dev.screen[0])
         h = int(req.get("height") or self.dev.screen[1])
         goal = req["goal"]
-        # For read-only query goals, nudge the VLM to emit the "answer" action (which
-        # maps to Decision.Say -> done.answer) instead of "terminate" (whose text is the
-        # thinking prose, not a clean answer).
-        if query_goal.is_query_goal(goal):
-            goal = f"{goal}\n{query_goal.QUERY_ANSWER_HINT}"
+        # For read-only query goals, use a query-specific system prompt so the VLM emits
+        # the "answer" action (which maps to Decision.Say -> done.answer) once the answer
+        # is visible, instead of tapping around or "terminate" (whose text is thinking prose).
         return self.vlm_controller.decide(
             request_id=self._current_run_id,
             goal=goal,
@@ -162,6 +160,7 @@ class HopaAWAgentWithMaiFallback(p6.HopaAWAgentP6):
             rotation_degrees=int(req.get("rotation", 0)) * 90,
             screen_hash=req.get("screen_hash", ""),
             fallback_reason=req.get("reason", "low_confidence"),
+            query=query_goal.is_query_goal(goal),
         )
 
     def _answer_source(self, goal: str) -> str:

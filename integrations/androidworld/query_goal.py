@@ -14,14 +14,6 @@ _ANSWER_PHRASE = re.compile(
     r"(answer with|express your answer|format your answer|answer as|answer the question)", re.I
 )
 
-# Appended to a query goal when handing it to MAI-UI-2B, so the model emits the
-# "answer" action (which maps to Decision.Say -> done.answer) instead of "terminate"
-# (whose text is the thinking prose, not a clean answer).
-QUERY_ANSWER_HINT = (
-    'Answer the question using the "answer" action with the exact, concise answer '
-    "(no extra prose)."
-)
-
 
 def is_query_goal(goal):
     """True when the goal is a read-only information-retrieval question."""

@@ -89,12 +89,10 @@ class MaiUiConfig:
         )
 
 
-def build_system_prompt(available_apps: Optional[List[str]] = None) -> str:
+def _action_space(available_apps: Optional[List[str]] = None) -> str:
     apps = list(dict.fromkeys(available_apps or DEFAULT_AVAILABLE_APPS))
     apps_json = json.dumps(apps, ensure_ascii=False)
     return (
-        "You are a GUI agent. You are given a task and your action history, with screenshots. "
-        "You need to perform the next action to complete the task.\n\n"
         "## Output Format\n"
         "For each function call, return the thinking process in <thinking> </thinking> tags, and a json object "
         "with function name and arguments within <tool_call></tool_call> XML tags:\n"
@@ -120,6 +118,23 @@ def build_system_prompt(available_apps: Optional[List[str]] = None) -> str:
         "You should use the `open` action to open the app as possible as you can, because it is the fast way to open the app.\n"
         "- You must follow the Action Space strictly, and return the correct json object within <thinking> </thinking> and <tool_call></tool_call> XML tags."
     )
+
+
+def build_system_prompt(available_apps: Optional[List[str]] = None) -> str:
+    return (
+        "You are a GUI agent. You are given a task and your action history, with screenshots. "
+        "You need to perform the next action to complete the task.\n\n"
+    ) + _action_space(available_apps)
+
+
+def build_query_system_prompt(available_apps: Optional[List[str]] = None) -> str:
+    return (
+        "You are answering a question about a mobile app. You are shown the current screen; "
+        "navigate (click, swipe, back, open) only when the answer to the question is NOT yet "
+        "visible. As soon as the answer is visible in the screenshot, respond with the "
+        "\"answer\" action giving the exact, concise answer (no prose). Do NOT tap an item to "
+        "\"confirm\" it once you already know the answer — answer immediately.\n\n"
+    ) + _action_space(available_apps)
 
 
 QA_SYSTEM_PROMPT = (
@@ -493,13 +508,15 @@ class MaiUiFallbackController:
         goal: str,
         current_b64: str,
         available_apps: Optional[List[str]] = None,
+        query: bool = False,
     ) -> Tuple[List[Dict[str, str]], List[str]]:
         window = max(1, min(3, self.config.max_history_images))
         prior_imgs = window - 1
         start_img_idx = max(0, len(self.trajectory) - prior_imgs)
 
+        system = build_query_system_prompt(available_apps) if query else build_system_prompt(available_apps)
         messages: List[Dict[str, str]] = [
-            {"role": "system", "content": build_system_prompt(available_apps)},
+            {"role": "system", "content": system},
             {"role": "user", "content": goal},
         ]
         images: List[str] = []
@@ -531,6 +548,7 @@ class MaiUiFallbackController:
         fallback_reason: str = "low_confidence",
         available_apps: Optional[List[str]] = None,
         screen_text: str = "",
+        query: bool = False,
     ) -> Dict[str, Any]:
         if step >= self.config.max_steps:
             return {
@@ -541,7 +559,7 @@ class MaiUiFallbackController:
             }
 
         shot_b64, pre_ms, _, _ = preprocess_screenshot(screenshot_bytes, self.config)
-        messages, images = self.build_messages(goal, shot_b64, available_apps=available_apps)
+        messages, images = self.build_messages(goal, shot_b64, available_apps=available_apps, query=query)
 
         def _invoke():
             return self.vlm_client.complete(

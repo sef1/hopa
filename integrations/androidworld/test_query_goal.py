@@ -30,9 +30,6 @@ class QueryGoalTests(unittest.TestCase):
         ):
             self.assertFalse(query_goal.is_query_goal(g), g)
 
-    def test_answer_hint_present(self):
-        self.assertIn("answer", query_goal.QUERY_ANSWER_HINT)
-
 
 if __name__ == "__main__":
     unittest.main(verbosity=1)
