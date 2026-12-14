@@ -199,7 +199,10 @@ def preprocess_screenshot(image_bytes: bytes, config: MaiUiConfig) -> Tuple[str,
             rgb.save(buf, format="JPEG", quality=88)
             out_b64 = base64.b64encode(buf.getvalue()).decode("ascii")
             return out_b64, (time.perf_counter() - t0) * 1000.0, orig, target
-    except ImportError:
+    except Exception:
+        # Pillow unavailable OR the frame is corrupt/blank (e.g. a truncated 8-byte PNG
+        # stub raises PIL.UnidentifiedImageError, an OSError subclass). Fall back to raw
+        # bytes rather than crash: the caller always has valid raw bytes to pass on.
         out_b64 = base64.b64encode(image_bytes).decode("ascii")
         return out_b64, (time.perf_counter() - t0) * 1000.0, (0, 0), (0, 0)
 
