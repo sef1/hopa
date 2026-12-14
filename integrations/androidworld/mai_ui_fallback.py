@@ -122,6 +122,15 @@ def build_system_prompt(available_apps: Optional[List[str]] = None) -> str:
     )
 
 
+QA_SYSTEM_PROMPT = (
+    "You are answering a question about a mobile app shown in a screenshot. "
+    "Read the question and the screenshot, then answer the question using only the "
+    "information visible in the screenshot. Return ONLY the answer: a short phrase, a "
+    "number, a date, a time, or a comma-separated list. No explanation, no preamble, "
+    "no extra punctuation."
+)
+
+
 def compute_tile_target(
     width: int,
     height: int,
@@ -392,6 +401,63 @@ class MaiUiFallbackController:
     def reset(self) -> None:
         self.trajectory.clear()
         self._seen_action_screens.clear()
+
+    def answer_query(
+        self,
+        request_id: str,
+        goal: str,
+        screenshot_bytes: bytes,
+        step: int = 0,
+    ) -> str:
+        """Single screenshot QA call: answer the goal's question from the current screen.
+
+        Returns the model's answer text (stripped), or '' when there is no client or no
+        screenshot. Used by the answer_source path when mmbert picks finish on a query
+        goal: a dedicated plain-text prompt is more reliable than the UI-agent prompt for
+        extracting a concise answer."""
+        if self.vlm_client is None or not screenshot_bytes:
+            return ""
+        shot_b64, pre_ms, _, _ = preprocess_screenshot(screenshot_bytes, self.config)
+        messages = [
+            {"role": "system", "content": QA_SYSTEM_PROMPT},
+            {"role": "user", "content": goal},
+            {"role": "user", "content": "<__media__>"},
+        ]
+        images = [shot_b64]
+
+        def _invoke():
+            return self.vlm_client.complete(
+                messages=messages,
+                images_b64=images,
+                max_tokens=self.config.max_tokens,
+                temperature=self.config.temperature,
+                top_p=self.config.top_p,
+                top_k=self.config.top_k,
+            )
+
+        if self.telemetry is not None:
+            completion = self.telemetry.measure_call(
+                request_id=request_id,
+                step_index=step,
+                model_name=self.config.model_name,
+                model_role="answer_qa",
+                quantization=self.config.quantization,
+                fn=_invoke,
+                extract_response=lambda c: c.text,
+                extract_metrics=lambda c: {
+                    "image_preprocess_ms": pre_ms,
+                    "prefill_ms": c.prefill_ms,
+                    "decode_ms": c.decode_ms,
+                    "prompt_tokens": c.prompt_tokens,
+                    "generated_tokens": c.generated_tokens,
+                    "tokens_per_sec": c.tokens_per_sec,
+                },
+                fallback_triggered=False,
+                fallback_reason="answer_qa",
+            )
+        else:
+            completion = _invoke()
+        return completion.text.strip()
 
     def should_fallback_from_scores(
         self,

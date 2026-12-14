@@ -12,6 +12,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import answer_forward
 import aw_agent_p6 as p6
 import hopa_rpc
+import query_goal
 from mai_ui_client import MaiUiCompletion, MaiUiOpenAiClient, MaiUiServerClient
 from mai_ui_fallback import MaiUiConfig, MaiUiFallbackController
 from param_extractor import ParamExtractor
@@ -145,9 +146,15 @@ class HopaAWAgentWithMaiFallback(p6.HopaAWAgentP6):
         shot = self.dev.screenshot() or b""
         w = int(req.get("width") or self.dev.screen[0])
         h = int(req.get("height") or self.dev.screen[1])
+        goal = req["goal"]
+        # For read-only query goals, nudge the VLM to emit the "answer" action (which
+        # maps to Decision.Say -> done.answer) instead of "terminate" (whose text is the
+        # thinking prose, not a clean answer).
+        if query_goal.is_query_goal(goal):
+            goal = f"{goal}\n{query_goal.QUERY_ANSWER_HINT}"
         return self.vlm_controller.decide(
             request_id=self._current_run_id,
-            goal=req["goal"],
+            goal=goal,
             step=int(req.get("step", 0)),
             screenshot_bytes=shot,
             screen_width=w,
@@ -156,6 +163,18 @@ class HopaAWAgentWithMaiFallback(p6.HopaAWAgentP6):
             screen_hash=req.get("screen_hash", ""),
             fallback_reason=req.get("reason", "low_confidence"),
         )
+
+    def _answer_source(self, goal: str) -> str:
+        """Screenshot QA answer for mmbert-finish on query goals (answer.propose path).
+
+        Returns the answer text, or '' when the VLM controller is absent or the
+        screenshot is unavailable."""
+        if self.vlm_controller is None:
+            return ""
+        shot = self.dev.screenshot() or b""
+        if not shot:
+            return ""
+        return self.vlm_controller.answer_query(self._current_run_id, goal, shot)
 
     def close(self) -> None:
         """Close the MAI-UI-2B server child process when the run ends."""
@@ -197,7 +216,9 @@ class HopaAWAgentWithMaiFallback(p6.HopaAWAgentP6):
 
         def _prepare_param_slots(req):
             self.allow_commit = True
-            if self.param_extractor is None:
+            # Read-only query goals have nothing to type; extracting slots would only
+            # waste latency and can mis-fire on e.g. a calendar search bar.
+            if self.param_extractor is None or query_goal.is_query_goal(req["goal"]):
                 return
             import form_guard
             import goal_rules
@@ -251,6 +272,12 @@ class HopaAWAgentWithMaiFallback(p6.HopaAWAgentP6):
         def _timed_rank(req):
             if self.vlm_only:
                 return {"fallback": True, "fallback_reason": "scorer_unavailable"}
+            # Read-only query goals: mmbert has no "answer" candidate, so once the app
+            # is open (step 0 open_app is handled by mmbert/goal_rules) hand control to
+            # MAI-UI-2B, which can navigate and emit the "answer" action. "unresolved_action"
+            # is an existing FallbackReason wire value.
+            if query_goal.is_query_goal(req["goal"]) and int(req.get("step", 0)) >= 1:
+                return {"fallback": True, "fallback_reason": "unresolved_action"}
             # Stuck-scroll -> VLM: the previous action was a scroll (executed as a swipe)
             # and the screen signature is unchanged since, i.e. the scroll had no effect
             # (empty list / already at the edge). Route to the VLM before mmbert scrolls
@@ -299,7 +326,7 @@ class HopaAWAgentWithMaiFallback(p6.HopaAWAgentP6):
             self.dev,
             _timed_rank,
             self._text,
-            lambda g: None,
+            self._answer_source,
             self._app,
             max_steps=self.max_steps,
             run_id=self._current_run_id,
