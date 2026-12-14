@@ -166,9 +166,9 @@ class HopaAWAgentWithMaiFallback(p6.HopaAWAgentP6):
     def _answer_source(self, goal: str) -> str:
         """Screenshot QA answer for mmbert-finish on query goals (answer.propose path).
 
-        Returns the answer text, or '' when the VLM controller is absent or the
-        screenshot is unavailable."""
-        if self.vlm_controller is None:
+        Only query goals get a QA call; UI-action goals end with an empty answer (the
+        grader checks app state, not interaction_cache, so no QA is needed)."""
+        if self.vlm_controller is None or not query_goal.is_query_goal(goal):
             return ""
         shot = self.dev.screenshot() or b""
         if not shot:
@@ -334,11 +334,17 @@ class HopaAWAgentWithMaiFallback(p6.HopaAWAgentP6):
             confidence_threshold=self.mai_config.confidence_threshold,
             min_margin=self.mai_config.min_margin,
         )
-        # Forward a VLM answer into the env's interaction_cache: AndroidWorld's
+        # Forward the final answer into the env's interaction_cache: AndroidWorld's
         # information-retrieval / QA graders read env.interaction_cache, which is only
-        # set by execute_action(JSONAction(action_type="answer", text=...)). Without this,
-        # every answer task scores 0.0 even when the VLM emits the right answer.
-        ans = answer_forward.answer_to_forward(r.get("done"))
+        # set by execute_action(JSONAction(action_type="answer", text=...)).
+        # Query goals: the VLM navigation loop rarely emits the "answer" action (it ends
+        # with a loop/step message), so read the final screen directly via a QA call.
+        # UI goals: forward a real non-empty answer, skipping status prose.
+        if query_goal.is_query_goal(goal) and self.vlm_controller is not None:
+            shot = self.dev.screenshot() or b""
+            ans = self.vlm_controller.answer_query(self._current_run_id, goal, shot) if shot else ""
+        else:
+            ans = answer_forward.answer_to_forward(r.get("done"))
         if ans:
             try:
                 from android_world.env import json_action
