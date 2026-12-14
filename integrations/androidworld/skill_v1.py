@@ -87,10 +87,75 @@ def goal_verb(goal):
 
 
 def named_target(goal):
-    """Item named in the goal: text after 'named|called|titled' or in quotes. None when the goal names no item."""
-    m = re.search(r"""(?:named|called|titled)\s+["']?([^"'.]+?)["']?\s*(?:[.]|$|\s+in\s|\s+from\s)""", goal or "", re.I) \
-        or re.search(r"""["']([^"']+)["']""", goal or "")
-    return m.group(1).strip() if m else None
+    """Item named in the goal: text after 'named|called|titled', 'delete/remove/erase the file <name>',
+    'delete/remove/erase the following ...: <target>', or in quotes. None when the goal names no item."""
+    g = goal or ""
+    patterns = (
+        r"""(?:named|called|titled)\s+["']([^"']+)["']""",
+        r"""(?:named|called|titled)\s+(?!(?:in|from|on|at|located)\b)(.+?)(?=\s+(?:in|from|on|at|located)\b|\.(?:\s|$)|[,;!?]|$)""",
+        r"""\b(?:delete|remove|erase)\s+(?:the\s+)?file\s+["']([^"']+)["']""",
+        r"""\b(?:delete|remove|erase)\s+(?:the\s+)?file\s+(?!(?:named|called|titled|in|from|on|at|located)\b)(.+?)(?=\s+(?:in|from|on|at|located)\b|\.(?:\s|$)|[,;!?]|$)""",
+        r"""\b(?:delete|remove|erase)\s+the\s+following\b[^:]*:\s*["']?(.+?)["']?(?=\.(?:\s|$)|[;!?]|$)""",
+        r"""["']([^"']+)["']""",
+    )
+    for pat in patterns:
+        m = re.search(pat, g, re.I)
+        if m:
+            val = m.group(1).strip()
+            if val:
+                return val
+    return None
+
+
+_KB_DEL_TOKENS = (
+    "key_pos_del", "key_del", "keyboard_del", "keyboard_delete",
+    "softkey_del", "ime_del", "backspace", "delete_key", "del_key",
+)
+_KB_PKG_TOKENS = ("inputmethod", "gboard", "latinime", "swiftkey", "fleksy", "keyboard")
+_KB_EXACT_DEL_TAILS = frozenset({"del", "delete", "key_del", "key_pos_del", "backspace", "delete_key", "del_key"})
+
+
+def _has_edittext_or_keyboard(rows):
+    for r in rows or ():
+        cls = (r.get("cls") or "").lower()
+        pkg = (r.get("pkg") or r.get("package_name") or "").lower()
+        rid = (r.get("rid") or r.get("resource_id") or "").lower()
+        uid = str(r.get("uid") or "").lower()
+        txt = (r.get("text") or "").lower()
+        if ("edittext" in cls or "softkey" in cls or "keyboard" in cls
+                or any(k in pkg for k in _KB_PKG_TOKENS)
+                or "key_pos_" in rid or "key_pos_" in uid or "key_pos_" in txt):
+            return True
+    return False
+
+
+def is_keyboard_delete_key(row, rows=None, dialog_texts=None):
+    """True when `row` is a soft-keyboard backspace/delete key (e.g. Gboard's key_pos_del)
+    rather than an app toolbar or confirmation dialog Delete button."""
+    if not row:
+        return False
+    rid = str(row.get("rid") or row.get("resource_id") or "").strip().lower()
+    uid = str(row.get("uid") or "").strip().lower()
+    pkg = str(row.get("pkg") or row.get("package_name") or "").strip().lower()
+    cls = str(row.get("cls") or "").strip().lower()
+    txt = str(row.get("text") or "").strip()
+    segs = [s.strip().lower() for s in txt.split(" | ") if s.strip()]
+    label = _norm(first_seg(txt))
+    rid_tail = rid.split("/")[-1] if rid else ""
+    uid_tail = uid.split("/")[-1] if uid else ""
+    id_blob = " ".join((rid, uid, " ".join(segs)))
+    if any(tok in id_blob for tok in _KB_DEL_TOKENS):
+        return True
+    if any(k in pkg for k in _KB_PKG_TOKENS) or "softkey" in cls or "keyboard" in cls:
+        if label in ("delete", "backspace", "del") or any(s in ("delete", "backspace", "del") for s in segs):
+            return True
+        if "del" in rid_tail or "del" in uid_tail:
+            return True
+    if not dialog_texts and _has_edittext_or_keyboard(rows):
+        tail_candidates = {x for x in (rid_tail, uid_tail) if x} | set(segs[1:])
+        if tail_candidates & _KB_EXACT_DEL_TAILS:
+            return True
+    return False
 
 
 def _label_is(text, labels):
@@ -239,6 +304,15 @@ def decide_v1(goal, candidates, rows, dialog_texts, tracker, sig, scrolls_used=0
     b_ov, b_why = loop_breaker(tracker, sig, rows, candidates)
     for k, v in b_ov.items():
         ov[k] = v; why.setdefault(k, b_why[k])
+    if goal_verb(goal) == "delete":
+        by_ref = {r.get("ref"): r for r in rows}
+        for k, c in enumerate(candidates):
+            if c["kind"] != "node":
+                continue
+            r = by_ref.get(c.get("ref"))
+            if r and is_keyboard_delete_key(r, rows=rows, dialog_texts=dialog_texts):
+                ov[k] = NEG
+                why.setdefault(k, "delete goal: soft-keyboard backspace/delete key vetoed")
     s_ov, promote, s_info = scroll_to_find(goal, rows, candidates, scrolls_used, foreground, sig_scrolled=tracker.scrolled_on(sig))
     for k, v in s_ov.items():
         ov[k] = v; why.setdefault(k, "scroll cap reached")

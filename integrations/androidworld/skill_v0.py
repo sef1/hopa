@@ -61,6 +61,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import p4_set_toggle as st
 
 NEG = -1e30
+BACK_PROMOTE_SCORE = 5e7   # above checkpoint scores and 1e6 low_confidence gate, below open_app 1e8 and finish 5e8
 # Finish promotion score: sits above ordinary checkpoint scores (small magnitudes) and
 # p3's open_app tier (1e8), below p3's own rule-based finish tiers (stuck/commit 1e9,
 # cap 1e10), so a promoted finish wins mid-episode but never outranks p3's rule finishes.
@@ -80,6 +81,9 @@ LANDMARKS = {
     'bluetooth': {
         'path': [('settings_home', 'connected devices'),
                  ('connected_devices', 'connection preferences')],
+    },
+    'airplane': {
+        'path': [('settings_home', 'network & internet')],
     },
 }
 
@@ -149,7 +153,46 @@ def _probe_state(probe, target, desired, obs_id):
     return r['state'], 'ok', r
 
 
-def decide(goal, candidates, rows, forest, probe, app=None, obs_id=None):
+def _is_composed_probe(probe_reading):
+    """True when probe_reading combines UI switch state with an independent system setting."""
+    if not isinstance(probe_reading, dict) or probe_reading.get('ui_only_interim'):
+        return False
+    m = probe_reading.get('method') or ''
+    return m.startswith('ui_switch_state+') and m.endswith('_setting')
+
+
+def _subgoal_satisfied(probe_state, probe_reading, desired):
+    """Evaluate whether a subgoal is satisfied (either on-screen holds or independent
+    system setting holds without UI/setting disagreement). Returns (satisfied, lack_probe)."""
+    if probe_reading is not None and probe_reading.get('reader_missing'):
+        return False, False
+    if probe_reading is not None and probe_reading.get('setting') == 'not_applicable':
+        return False, True
+    if probe_state == 'holds':
+        return True, False
+    if probe_reading is not None and probe_reading.get('setting_on') is not None:
+        want_on = (desired == 'on')
+        ui_on = probe_reading.get('checked')
+        if ui_on is not None and ui_on != probe_reading['setting_on']:
+            return False, False
+        return (probe_reading['setting_on'] == want_on), False
+    return False, False
+
+
+def _is_settings_home(rows):
+    """True when rows show Settings homepage markers (search bar or homepage container),
+    so foreign-screen recovery will not press back out of the Settings app."""
+    for r in rows or ():
+        txt = _norm(r.get('text'))
+        rid = (r.get('rid') or '').lower()
+        if ('settings_homepage_container' in txt or 'search_action_bar' in txt
+                or 'settings_homepage_container' in rid or 'search_action_bar' in rid
+                or _row_label(r) == 'search settings'):
+            return True
+    return False
+
+
+def decide(goal, candidates, rows, forest, probe, app=None, obs_id=None, allow_back_promote=True):
     """One controller decision for one observed screen.
     goal: raw goal string. candidates: live-shaped list (kind, ref/id), same kinds as
     awbridge CandidateBuilder ('node', 'scroll', 'back', 'home', 'open_app', 'finish').
@@ -162,21 +205,60 @@ def decide(goal, candidates, rows, forest, probe, app=None, obs_id=None):
     (steering-wise) with the reason recorded; completion stays gated."""
     if app and 'settings' not in (app or '').lower():
         return dict(status='inactive', reason='outside settings app (%s)' % app, overrides={})
-    p = st.parse_goal(goal)
-    if p['status'] == 'non_toggle':
+    seq = st.parse_goal_sequence(goal)
+    if seq['status'] == 'non_toggle':
         return dict(status='inactive', reason='non_toggle goal', overrides={})
-    if p['status'] != 'ok':
+    if seq['status'] != 'ok':
         # the guard already blocks every state-changing row for unsupported goals (fail-closed);
         # the controller adds nothing rather than owning the same decision twice
-        return dict(status='inactive', reason='unsupported goal owned by guard: %s' % p.get('reason'),
+        return dict(status='inactive', reason='unsupported goal owned by guard: %s' % seq.get('reason'),
                     overrides={})
-    target, desired = p['target'], p['desired']
-    if target not in LANDMARKS:
-        return dict(status='inactive', reason='no landmark table for target %s' % target,
-                    target=target, desired=desired, overrides={})
+    subgoals = seq['subgoals']
+    has_non_toggle = bool(seq.get('has_non_toggle'))
+    is_composite = len(subgoals) > 1 or has_non_toggle
+    if not is_composite:
+        target, desired = subgoals[0]['target'], subgoals[0]['desired']
+        if target not in LANDMARKS:
+            return dict(status='inactive', reason='no landmark table for target %s' % target,
+                        target=target, desired=desired, overrides={})
+        probe_state, probe_note, probe_reading = _probe_state(probe, target, desired, obs_id)
+        active_idx = 0
+    else:
+        probed = []
+        active_idx = None
+        for idx, sub in enumerate(subgoals):
+            t, d = sub['target'], sub['desired']
+            if t not in LANDMARKS:
+                return dict(status='inactive', reason='no landmark table for target %s' % t,
+                            target=t, desired=d, subgoals=subgoals, active_subgoal_index=idx,
+                            fallback_to_non_toggle=True, overrides={})
+            ps, pn, pr = _probe_state(probe, t, d, obs_id)
+            satisfied, lack_probe = _subgoal_satisfied(ps, pr, d)
+            if lack_probe:
+                return dict(status='inactive', reason='subgoal %s lacks independent probe' % t,
+                            target=t, desired=d, subgoals=subgoals, active_subgoal_index=idx,
+                            fallback_to_non_toggle=True, overrides={})
+            probed.append((ps, pn, pr, satisfied))
+            if not satisfied and active_idx is None:
+                active_idx = idx
+                break
+        if active_idx is None:
+            if has_non_toggle:
+                return dict(status='inactive',
+                            reason='all toggle subgoals hold; non_toggle remainder',
+                            subgoals=subgoals, fallback_to_non_toggle=True, overrides={})
+            # All toggle subgoals hold: prefer one already proven on-screen via composed probe.
+            composed_hits = [i for i, (ps, _, pr, _) in enumerate(probed)
+                             if ps == 'holds' and _is_composed_probe(pr)]
+            if composed_hits:
+                active_idx = composed_hits[-1]
+            else:
+                on_screen = [i for i, (ps, _, _, _) in enumerate(probed) if ps == 'holds']
+                active_idx = on_screen[-1] if on_screen else len(subgoals) - 1
+        target, desired = subgoals[active_idx]['target'], subgoals[active_idx]['desired']
+        probe_state, probe_note, probe_reading = probed[active_idx][:3]
     # The completion gate runs on every active screen, including empty or unclassified
     # ones: an episode never completes on an unproven state.
-    probe_state, probe_note, probe_reading = _probe_state(probe, target, desired, obs_id)
     overrides, reasons = {}, {}
     for k, c in enumerate(candidates):
         if c['kind'] == 'finish' and probe_state != 'holds':
@@ -186,9 +268,12 @@ def decide(goal, candidates, rows, forest, probe, app=None, obs_id=None):
         # empty observation (e.g. transient empty tree): no steering, so p3's own
         # empty-tree relaunch tier stays reachable, but the completion gate above
         # still applies (an empty tree cannot prove the goal)
-        return dict(status='active', target=target, desired=desired, screen='empty',
-                    steering='abstain:no_rows', probe=probe_state, probe_note=probe_note,
-                    overrides=overrides, reasons=reasons)
+        rec = dict(status='active', target=target, desired=desired, screen='empty',
+                   steering='abstain:no_rows', probe=probe_state, probe_note=probe_note,
+                   overrides=overrides, reasons=reasons)
+        if is_composite:
+            rec.update(subgoals=subgoals, active_subgoal_index=active_idx)
+        return rec
     screen, evidence = classify_screen(target, rows, forest)
 
     def veto_all_but(keep_ref, why):
@@ -216,9 +301,12 @@ def decide(goal, candidates, rows, forest, probe, app=None, obs_id=None):
     keep_ref = None
     steering = 'none'
     if screen == 'foreign':
-        veto_all_but(None, 'foreign screen for goal (%s, %s): node rows and scrolls vetoed; '
-                           'back/home/open_app remain checkpoint-ranked' % (target, desired))
-        steering = 'recover:system_actions'
+        if any(c['kind'] in ('back', 'home', 'open_app') for c in candidates):
+            veto_all_but(None, 'foreign screen for goal (%s, %s): node rows and scrolls vetoed; '
+                               'back/home/open_app remain checkpoint-ranked' % (target, desired))
+            steering = 'recover:system_actions'
+        else:
+            steering = 'abstain:foreign_no_recovery'
     elif screen == 'goal_panel':
         if binds_uniquely(evidence.get('row_ref')):
             keep_ref = evidence['row_ref']
@@ -264,7 +352,7 @@ def decide(goal, candidates, rows, forest, probe, app=None, obs_id=None):
     # fires only when ALL of these hold, and is otherwise absent (fail-closed):
     #   - the probe state is holds (a fresh reading naming the current observation, per
     #     _probe_state; stale, unidentified or foreign-forest readings are unknown);
-    #   - the reading is the composed one (method ui_switch_state+wifi_on_setting), so the
+    #   - the reading is the composed one (method ui_switch_state+<key>_setting), so the
     #     on-screen switch AND the independent system setting agree;
     #   - it is not the legacy UI-only interim probe (no automatic UI-only finish);
     #   - the finish candidate exists and is not itself vetoed.
@@ -272,16 +360,24 @@ def decide(goal, candidates, rows, forest, probe, app=None, obs_id=None):
     promote = None
     fin_idx = next((k for k, c in enumerate(candidates) if c['kind'] == 'finish'), None)
     if probe_state == 'holds' and fin_idx is not None and fin_idx not in overrides \
-            and probe_reading is not None \
-            and probe_reading.get('method') == 'ui_switch_state+wifi_on_setting' \
-            and not probe_reading.get('ui_only_interim'):
+            and _is_composed_probe(probe_reading):
         promote = dict(index=fin_idx, score=FINISH_PROMOTE_SCORE,
                        basis='composed probe holds on the current observation (ui switch and '
                              'independent setting agree): finish promoted so the completed goal '
                              'ends as finish-Say instead of a stagnation stop')
-    return dict(status='active', target=target, desired=desired, screen=screen,
-                screen_evidence=evidence, steering=steering, probe=probe_state, probe_note=probe_note,
-                overrides=overrides, reasons=reasons, promote=promote)
+    if promote is None and screen == 'foreign' and allow_back_promote and not _is_settings_home(rows):
+        back_idx = next((k for k, c in enumerate(candidates) if c['kind'] == 'back'), None)
+        if back_idx is not None and back_idx not in overrides:
+            promote = dict(index=back_idx, score=BACK_PROMOTE_SCORE,
+                           basis='foreign Settings sub-screen for (%s, %s): back promoted to return '
+                                 'toward Settings home without low-confidence VLM thrashing'
+                                 % (target, desired))
+    rec = dict(status='active', target=target, desired=desired, screen=screen,
+               screen_evidence=evidence, steering=steering, probe=probe_state, probe_note=probe_note,
+               overrides=overrides, reasons=reasons, promote=promote)
+    if is_composite:
+        rec.update(subgoals=subgoals, active_subgoal_index=active_idx)
+    return rec
 
 
 def apply_decision(scores, dec, promote=True):

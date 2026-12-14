@@ -24,6 +24,10 @@ STOP_SCORE = 1e9
 
 _SEARCH_FIELD_TOKENS = frozenset(("search", "find", "filter", "query", "lookup"))
 _SEARCH_GOAL_RE = re.compile(r"\b(?:search|find|filter|look\s+up)\b", re.I)
+_QUOTED_SPAN_RE = re.compile(r"""["“'‘][^"”’\n]{1,200}?["”’'](?![a-z])""")
+_PICKER_EXACT_TOKENS = frozenset(("numberpicker", "timepicker", "datepicker"))
+_PICKER_QUALIFIERS = frozenset(("date", "time", "number", "hour", "minute", "day", "month", "year"))
+_MATERIAL_PICKER_TOKENS = frozenset(("hour", "minute", "timepicker", "datepicker"))
 _CAMEL_RE = re.compile(r"([a-z0-9])([A-Z])")
 
 
@@ -46,14 +50,40 @@ def is_unrelated_search_field(goal, element):
     """True when `element` is a search/filter input and `goal` does not ask to search."""
     if element is None or not getattr(element, "is_editable", False):
         return False
-    if _SEARCH_GOAL_RE.search(goal or ""):
+    goal_unquoted = _QUOTED_SPAN_RE.sub(" ", goal or "")
+    if _SEARCH_GOAL_RE.search(goal_unquoted):
         return False
     return bool(_label_tokens(_field_label(element)) & _SEARCH_FIELD_TOKENS)
 
 
+def is_picker_input(element):
+    """True when `element` is an internal Android date/time/number picker input."""
+    if element is None:
+        return False
+    toks = _label_tokens(_field_label(element))
+    if toks & _PICKER_EXACT_TOKENS:
+        return True
+    if "picker" in toks and bool(toks & _PICKER_QUALIFIERS):
+        return True
+    if "material" in toks and bool(toks & _MATERIAL_PICKER_TOKENS):
+        return True
+    return False
+
+
+def _is_active_editable(goal, element):
+    return (
+        element is not None
+        and bool(getattr(element, "is_editable", False))
+        and bool(getattr(element, "is_visible", True))
+        and bool(getattr(element, "is_enabled", True))
+        and not is_unrelated_search_field(goal, element)
+        and not is_picker_input(element)
+    )
+
+
 def _value_for_editable(goal, e, used, extra_slots=None, n_editable=None):
     label = _field_label(e)
-    if not label or is_unrelated_search_field(goal, e):
+    if not label or not _is_active_editable(goal, e):
         return None
     return goal_rules.value_for_field(
         goal, label, used, extra_slots=extra_slots, n_editable=n_editable
@@ -64,10 +94,7 @@ def pending_fields(goal, editable_elements, used, extra_slots=None):
     """True if any editable field still resolves a non-None unused value from the goal."""
     if skill_v1.goal_verb(goal) == "delete":
         return False
-    editables = [
-        e for e in editable_elements
-        if getattr(e, "is_editable", False) and not is_unrelated_search_field(goal, e)
-    ]
+    editables = [e for e in editable_elements if _is_active_editable(goal, e)]
     for e in editables:
         if _value_for_editable(goal, e, used, extra_slots=extra_slots, n_editable=len(editables)) is not None:
             return True
@@ -102,10 +129,7 @@ def decide(goal, candidates, node_elements, editable_elements, used, scores=None
             prohibited_commit=[],
             prohibited_vetoed=False,
         )
-    editables = [
-        e for e in editable_elements
-        if getattr(e, "is_editable", False) and not is_unrelated_search_field(goal, e)
-    ]
+    editables = [e for e in editable_elements if _is_active_editable(goal, e)]
     overrides, reasons, promote = {}, {}, {}
     if pending:
         # Promote ONLY the first pending editable field (in candidate order). Promoting
@@ -119,7 +143,7 @@ def decide(goal, candidates, node_elements, editable_elements, used, scores=None
             if scores is not None and len(scores) == len(candidates) and scores[k] <= NEG:
                 continue
             e = node_elements.get(c.get("ref"))
-            if e is None or not getattr(e, "is_editable", False):
+            if not _is_active_editable(goal, e):
                 continue
             val = _value_for_editable(
                 goal, e, used, extra_slots=extra_slots, n_editable=len(editables)

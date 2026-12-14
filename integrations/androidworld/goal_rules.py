@@ -40,39 +40,102 @@ def texts_for_goal(goal):
 
 _PHONE = re.compile(r"\+?\d[\d\s().\-]{6,}\d")
 _EMAIL = re.compile(r"[\w.+\-]+@[\w\-]+\.[\w.\-]+")
-_NAME = re.compile(r"(?:for|named|called|contact|person)\s+((?:[A-Z][a-z]+)(?:\s+[A-Z][a-z]+)+)")
+_NAME_UPPER = r"A-Z\u00C0-\u00D6\u00D8-\u00DE"
+_NAME_LOWER = r"a-z\u00DF-\u00F6\u00F8-\u00FF"
+_NAME_PART = rf"(?:[{_NAME_UPPER}][{_NAME_LOWER}]+(?:[-'’][{_NAME_UPPER}]?[{_NAME_LOWER}]+)*|[{_NAME_UPPER}][-'’][{_NAME_UPPER}]?[{_NAME_LOWER}]+)"
+_NAME = re.compile(rf"\b(?:for|named|called|contact|person)\s+({_NAME_PART}(?:\s+{_NAME_PART})+)")
+_NAME_TRIGGER_RE = re.compile(r"\b(?:for|named|called|contact|person)\s+", re.I)
+_CAMEL_RE = re.compile(r"([a-z0-9])([A-Z])")
+
+
+def _label_tokens(label):
+    parts = []
+    for raw in (label or "").split():
+        if ":id/" in raw:
+            raw = raw.split(":id/", 1)[1]
+        raw = _CAMEL_RE.sub(r"\1 \2", raw)
+        parts.extend(t for t in re.split(r"[^a-z0-9]+", raw.lower()) if t)
+    return set(parts)
+
+
+def _is_unicode_name_part(tok):
+    segs = re.split(r"[-'’]", tok)
+    if not segs or any(not s for s in segs):
+        return False
+    first = segs[0]
+    if not (first[0].isupper() and all(ch.isalpha() for ch in first)):
+        return False
+    if len(segs) == 1 and len(first) < 2:
+        return False
+    return len(segs[-1]) >= 2 and all(all(ch.isalpha() for ch in s) for s in segs[1:])
+
+
+def _extract_person_name(goal):
+    m = _NAME.search(goal or "")
+    if m:
+        return m.group(1)
+    for tm in _NAME_TRIGGER_RE.finditer(goal or ""):
+        tail = (goal or "")[tm.end():]
+        parts = []
+        for raw in tail.split():
+            tok = raw.rstrip(".,;:!?\"'”’)")
+            if _is_unicode_name_part(tok) and tok == raw.rstrip(".,;:!?"):
+                parts.append(tok)
+                if tok != raw:
+                    break
+            else:
+                break
+        if len(parts) >= 2:
+            return " ".join(parts)
+    return None
+
 
 def field_values(goal):
     """Typed values found in the goal: quoted strings (ordered), phone, email, person name."""
     v = {"quoted": texts_for_goal(goal), "phone": None, "email": None, "name": None}
     m = _EMAIL.search(goal);  v["email"] = m.group(0) if m else None
     m = _PHONE.search(goal);  v["phone"] = m.group(0).strip() if m else None
-    m = _NAME.search(goal);   v["name"] = m.group(1) if m else None
+    v["name"] = _extract_person_name(goal)
     return v
+
 
 def value_for_field(goal, label, used, extra_slots=None, n_editable=None):
     """label: the editable field's own text/description/hint/resource id (lowercased inside).
     Returns a string or None (unsupported). `used` is a set of already-typed values."""
-    l = (label or "").lower(); v = field_values(goal)
+    l = (label or "").lower(); ltoks = _label_tokens(label); v = field_values(goal)
     def pick(x): return x if x and x not in used else None
-    if "email" in l: return pick(v["email"])
-    if "phone" in l or "number" in l: return pick(v["phone"])
-    if v["name"] and "first" in l: return pick(v["name"].split()[0])
-    if v["name"] and "last" in l and "name" in l: return pick(v["name"].split()[-1])
-    if v["name"] and "name" in l and not v["quoted"]: return pick(v["name"])
-    # Prefer quoted strings verbatim; if extra_slots was extracted by the generative
-    # parameter-extractor, let it take precedence over the loose unquoted `_N` fallback
-    # (which can truncate filenames like `note.md` at the dot).
+    is_type_or_label = bool({"label", "type"} & ltoks)
+    if "email" in l and not is_type_or_label: return pick(v["email"])
+    if ("phone" in l or "number" in l) and not is_type_or_label and not ({"servings", "portions", "count", "items", "quantity"} & ltoks):
+        return pick(v["phone"])
+    is_first = "first" in l or "fname" in ltoks or ("given" in ltoks and "name" in ltoks)
+    is_last = (
+        ("last" in l and "name" in l)
+        or "surname" in ltoks
+        or "lname" in ltoks
+        or "lastname" in ltoks
+        or ("family" in ltoks and "name" in ltoks)
+        or (l.strip() == "family")
+    )
+    if v["name"] and is_first and not is_last: return pick(v["name"].split()[0])
+    if v["name"] and is_last and not is_first: return pick(v["name"].split()[-1])
+    if v["name"] and "name" in l and not is_type_or_label and not v["quoted"]:
+        if not ({"file", "filename", "folder", "title", "category", "recipe", "expense", "event"} & ltoks):
+            return pick(v["name"])
     has_quotes = bool(_Q.search(goal))
-    if has_quotes:
-        for q in v["quoted"]:
-            if q not in used: return q
     if extra_slots:
         import param_extractor as _pe
         matched = _pe.match_label_to_slots(label, extra_slots, used, n_editable=n_editable)
         if matched is not None:
             return matched
-    if not has_quotes:
-        for q in v["quoted"]:
-            if q not in used: return q
+        if _pe._matches_used_slot(label, extra_slots, used):
+            return None
+        if has_quotes and n_editable is not None and n_editable > 1:
+            slot_norms = {" ".join(_pe._norm_tokens(str(sv))) for sv in extra_slots.values()}
+            for q in v["quoted"]:
+                if q not in used and " ".join(_pe._norm_tokens(q)) not in slot_norms:
+                    return q
+            return None
+    for q in v["quoted"]:
+        if q not in used: return q
     return None

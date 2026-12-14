@@ -14,12 +14,35 @@ NEG = -1e30
 SCORES_FIXED_ROWS = True
 FIXED_IDS = [("scroll", "scroll:up"), ("scroll", "scroll:down"), ("scroll", "scroll:left"), ("scroll", "scroll:right"), ("back", None), ("home", None), ("open_app", None)]
 COMMIT = re.compile(r"^(save|done|ok|confirm|submit)\b|^(add|create)$", re.I)  # p2: narrower labels
+_PICKER_RID_RE = re.compile(
+    r"(?:date_?picker|time_?picker|numberpicker|material_timepicker|material_calendar|mtrl_(?:picker|calendar)|day_picker|radial_picker)",
+    re.I,
+)
+_SAVE_OR_FORM_COMMIT_RE = re.compile(r"^(save|submit|create|done)\b", re.I)
+
+
+def _is_picker_or_subdialog_ok(st, nodes):
+    if getattr(st, "last_tap_is_picker", False):
+        return True
+    rid = getattr(st, "last_tap_rid", "") or ""
+    if rid and _PICKER_RID_RE.search(rid):
+        return True
+    label = (getattr(st, "last_tap_label", "") or "").strip().lower()
+    if label == "ok":
+        for info in (nodes or {}).values():
+            nt = (info.get("node_text") or "").split(" | ")[0].strip()
+            if nt and _SAVE_OR_FORM_COMMIT_RE.match(nt):
+                return True
+    return False
+
 
 class PolicyState:
     def __init__(self):
         self.sigs, self.scrolled_on, self.typed_any, self.last_tap_label, self.coverage = [], set(), False, "", []
         self.relaunched_empty = False; self.last_action_kind = ""  # p2: kind of the last executed action (policy-visible)
         self.allow_stuck_finish = True
+        self.last_tap_rid = ""
+        self.last_tap_is_picker = False
 
 def rank_scores(req, st, nodes, ranker, max_steps, app_goal, n_elements=None, obs_invalid=False, allow_commit=True, allow_stuck_finish=None):
     """nodes: {ref: dict(text,node_text,scrollable,interactable)}; ranker(texts)->scores; returns scores list."""
@@ -37,7 +60,13 @@ def rank_scores(req, st, nodes, ranker, max_steps, app_goal, n_elements=None, ob
         allow_stuck_finish = getattr(st, "allow_stuck_finish", True)
     sig = st.sigs[-1] if st.sigs else None
     stuck = len(st.sigs) >= 3 and len(set(st.sigs[-3:])) == 1
-    commit = allow_commit and st.typed_any and st.last_action_kind == "tap" and bool(COMMIT.match(st.last_tap_label or ""))  # p2: the LAST action must be the commit tap
+    commit = (
+        allow_commit
+        and st.typed_any
+        and st.last_action_kind == "tap"
+        and bool(COMMIT.match(st.last_tap_label or ""))
+        and not _is_picker_or_subdialog_ok(st, nodes)
+    )  # p2: the LAST action must be the commit tap (never a picker/sub-dialog OK)
     if obs_invalid:  # observation not consistent with the foreground after the wait cap: never let the scorer act on it
         st.coverage[-1]["stop"] = "observation_invalid"; st.coverage[-1]["infra_failure"] = True
         setk("finish", val=1e10); return scores

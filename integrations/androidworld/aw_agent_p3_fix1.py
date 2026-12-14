@@ -36,6 +36,8 @@ class AWDevice(hopa_rpc.Device):
     EMPTY_RETRIES, EMPTY_SLEEP = 5, 1.0
     def __init__(self, env, pause=1.0, outdir=None):
         self.env, self.pause, self.els, self.prior, self.sigs, self.last_tap = env, pause, [], [], [], ""
+        self.last_tap_rid = None
+        self.last_tap_was_picker = False
         self.screen = (1080, 2400); self.outdir = outdir; self.nobs = 0; self.log = []; self.empty_retries = []
         self.obs_total = 0.0; self.exec_total = 0.0; self.n_obs = 0
         self._apps_cache = None
@@ -201,15 +203,53 @@ class AWDevice(hopa_rpc.Device):
     def _center(self, i):
         b = self.els[i].bbox_pixels
         return (int(b.center[0]), int(b.center[1])) if b is not None else None
+    _PICKER_RID_HINTS = (
+        "date_picker", "datepicker", "time_picker", "timepicker",
+        "numberpicker", "material_timepicker", "material_calendar",
+        "mtrl_picker", "mtrl_calendar", "month_navigation",
+        "calendar_view", "radial_picker", "day_picker",
+    )
+    _PICKER_CLS_HINTS = (
+        "datepicker", "timepicker", "numberpicker",
+        "calendarview", "radialtimepickerview", "daypickerview",
+    )
+
+    def _clear_last_tap(self):
+        self.last_tap = None
+        self.last_tap_rid = None
+        self.last_tap_was_picker = False
+
+    def _is_picker_confirm(self, e):
+        if e is None:
+            return False
+        rid = (getattr(e, "resource_id", None) or "").lower()
+        if any(h in rid for h in self._PICKER_RID_HINTS):
+            return True
+        label = (node_text({"text": getattr(e, "text", None), "content_description": getattr(e, "content_description", None)}) or "").strip().lower()
+        if label not in ("ok", "done", "confirm"):
+            return False
+        for el in getattr(self, "els", ()) or ():
+            el_rid = (getattr(el, "resource_id", None) or "").lower()
+            el_cls = (getattr(el, "class_name", None) or "").lower()
+            if any(h in el_rid for h in self._PICKER_RID_HINTS) or any(h in el_cls for h in self._PICKER_CLS_HINTS):
+                return True
+        return False
+
     def _resolve_xy(self, ref, x, y):
         i = self._idx(ref); c = None; e = None
         if i is not None and i < len(self.els):
             e = self.els[i]; c = self._center(i)
             self.last_tap = node_text({"text": e.text, "content_description": e.content_description})
+            self.last_tap_rid = getattr(e, "resource_id", None) or None
+            self.last_tap_was_picker = self._is_picker_confirm(e)
         cx, cy = c if c else (x, y)
         return e, i, c, cx, cy
     def _tap_like(self, kind, ref, x, y):
         e, _i, c, cx, cy = self._resolve_xy(ref, x, y)
+        if kind == "tap" and e is None:
+            # Coordinate-only tap (e.g. VLM fallback with ref=None): never retain a
+            # stale ref-tap label like a dialog "OK" across subsequent steps.
+            self._clear_last_tap()
         if cx is None or cy is None:
             raise ValueError(f"{kind} requires valid ref or (x, y); got ref={ref!r}, x={x!r}, y={y!r}")
         cx, cy = int(cx), int(cy)
@@ -251,6 +291,8 @@ class AWDevice(hopa_rpc.Device):
         self._rec(kind="slide", obs=self.nobs - 1, ref="i%d" % i, level=level, from_xy=[sx, sy], to_xy=[ex, ey], sig=self.sigs[-1])
         self.swipe(sx, sy, ex, ey)
         self.last_tap = node_text({"text": e.text, "content_description": e.content_description})
+        self.last_tap_rid = getattr(e, "resource_id", None) or None
+        self.last_tap_was_picker = False
         self.slider_slid = getattr(self, "slider_slid", set()) | {"i%d" % i}
     def _brightness_value(self):
         """Read-only `settings get system screen_brightness` (the exact int the AndroidWorld
@@ -320,6 +362,7 @@ class AWDevice(hopa_rpc.Device):
             if c:
                 kw["x"], kw["y"] = c[0], c[1]
             self._do(**kw)
+        self._clear_last_tap()
         self.prior.append({"action_type": "input_text", "text": text})
     def swipe(self, x1, y1, x2, y2):
         # Preserve the explicit (x1, y1) -> (x2, y2) coordinates: the old path discarded
@@ -336,8 +379,8 @@ class AWDevice(hopa_rpc.Device):
             # Defensive: the Kotlin ui.swipe / ui.scroll always supplies coordinates, so this
             # branch should not run. Avoid the None arithmetic of the old direction derivation.
             self._rec(kind="swipe_skip", obs=self.nobs - 1, reason="missing coordinates")
-    def back(self): self._rec(kind="back", obs=self.nobs - 1); self._do(action_type="navigate_back"); self.prior.append({"action_type": "navigate_back"})
-    def home(self): self._rec(kind="home", obs=self.nobs - 1); self._do(action_type="navigate_home"); self.prior.append({"action_type": "navigate_home"})
+    def back(self): self._clear_last_tap(); self._rec(kind="back", obs=self.nobs - 1); self._do(action_type="navigate_back"); self.prior.append({"action_type": "navigate_back"})
+    def home(self): self._clear_last_tap(); self._rec(kind="home", obs=self.nobs - 1); self._do(action_type="navigate_home"); self.prior.append({"action_type": "navigate_home"})
     def press_key(self, key):
         k = (key or "").strip().lower()
         keycode = self._KEYCODES.get(k)
@@ -353,6 +396,7 @@ class AWDevice(hopa_rpc.Device):
             self._do(action_type="keyboard_enter")
         else:
             raise RuntimeError("press_key('menu') requires env.controller")
+        self._clear_last_tap()
         self.prior.append({"action_type": "keyboard_enter" if k == "enter" else "press_key", "key": k})
     @staticmethod
     def _pattern_package_labels():
@@ -439,6 +483,7 @@ class AWDevice(hopa_rpc.Device):
             self.last_action_t = time.time()
         else:
             self._do(action_type="open_app", app_name=app)
+        self._clear_last_tap()
         self.prior.append({"action_type": "open_app", "app_name": app})
 
 class HopaAWAgent(base_agent.EnvironmentInteractingAgent):
@@ -468,6 +513,8 @@ class HopaAWAgent(base_agent.EnvironmentInteractingAgent):
     def _rank(self, req):
         nodes = self._nodes(req); goal = req["goal"]
         self.state.last_tap_label = self.dev.last_tap
+        self.state.last_tap_rid = getattr(self.dev, "last_tap_rid", None) or ""
+        self.state.last_tap_is_picker = bool(getattr(self.dev, "last_tap_was_picker", False))
         self.state.last_action_kind = {"click": "tap", "input_text": "type"}.get((self.dev.prior[-1]["action_type"] if self.dev.prior else ""), (self.dev.prior[-1]["action_type"] if self.dev.prior else ""))
         if any(a.get("action_type") == "input_text" for a in self.dev.prior):
             self.state.typed_any = True  # covers VLM-typed text too, not just _text()

@@ -17,9 +17,58 @@ import hopa_rpc
 import query_goal
 import skill_v1
 from mai_ui_client import MaiUiCompletion, MaiUiOpenAiClient, MaiUiServerClient
-from mai_ui_fallback import MaiUiConfig, MaiUiFallbackController, select_type_target_ref
-from param_extractor import ParamExtractor
+from mai_ui_fallback import (
+    MaiUiConfig,
+    MaiUiFallbackController,
+    format_a11y_tree,
+    format_prior_actions,
+    select_type_target_ref,
+)
+from param_extractor import ParamExtractor, is_value_used
 from runtime_logger import ModelRuntimeLogger, TimedScorer
+
+
+_TAP_ACTION_TYPES = frozenset(("click", "tap", "double_tap", "long_press"))
+
+
+def _is_ping_pong_sigs(sigs: Any) -> bool:
+    """True when the latest 4 screen signatures alternate A -> B -> A -> B."""
+    return (
+        bool(sigs)
+        and len(sigs) >= 4
+        and sigs[-4] == sigs[-2]
+        and sigs[-3] == sigs[-1]
+        and sigs[-1] != sigs[-2]
+    )
+
+
+def _is_ping_pong_taps(tap_trace: Any) -> bool:
+    """True when the latest 4 actions are non-numeric taps alternating A -> B -> A -> B."""
+    if not tap_trace or len(tap_trace) < 4:
+        return False
+    tail = tap_trace[-4:]
+    if any(kind not in _TAP_ACTION_TYPES or not lbl or lbl.isdigit() for kind, lbl in tail):
+        return False
+    labels = [lbl for _, lbl in tail]
+    return labels[0] == labels[2] and labels[1] == labels[3] and labels[0] != labels[1]
+
+
+def _read_device_clipboard(env: Any) -> str:
+    """Safely read device clipboard via `adb_utils` without crashing when unavailable."""
+    ctrl = getattr(env, "controller", None)
+    if ctrl is None:
+        return ""
+    try:
+        from android_world.env import adb_utils  # type: ignore
+
+        val = adb_utils.get_clipboard_contents(ctrl)
+        if isinstance(val, str):
+            val = val.strip()
+            if val and val != "~~~RESET~~~":
+                return val
+    except Exception:
+        pass
+    return ""
 
 
 class AWDeviceWithScreenshot(p6.p5.p4.AWDeviceP4):
@@ -150,14 +199,63 @@ class HopaAWAgentWithMaiFallback(p6.HopaAWAgentP6):
         )
         self._extracted_params = None
         self.allow_commit = True
+        self._clipboard_text = ""
+        self._clipboard_loaded = False
+        self._tap_trace: list[tuple[str, str]] = []
+        self._tap_trace_prior_len = 0
+        self._last_step_was_vlm = False
+
+    def _sync_tap_trace(self) -> list[tuple[str, str]]:
+        if not hasattr(self, "_tap_trace"):
+            self._tap_trace = []
+            self._tap_trace_prior_len = 0
+            self._last_step_was_vlm = False
+        prior = getattr(self.dev, "prior", None) or []
+        prev_len = self._tap_trace_prior_len
+        if len(prior) < prev_len:
+            self._tap_trace = []
+            prev_len = 0
+        if len(prior) > prev_len:
+            last_tap = (getattr(self.dev, "last_tap", None) or "").strip().lower()
+            vlm_step = getattr(self, "_last_step_was_vlm", False)
+            self._last_step_was_vlm = False
+            for idx in range(prev_len, len(prior)):
+                act = prior[idx]
+                if not isinstance(act, dict):
+                    self._tap_trace.append(("", ""))
+                    continue
+                kind = str(act.get("action_type") or act.get("action") or "")
+                lbl = str(act.get("label") or "").strip().lower()
+                if not lbl and idx == len(prior) - 1 and not vlm_step and kind in _TAP_ACTION_TYPES:
+                    lbl = last_tap
+                self._tap_trace.append((kind, lbl))
+            self._tap_trace_prior_len = len(prior)
+        else:
+            self._last_step_was_vlm = False
+        return self._tap_trace
+
+    def _ensure_clipboard(self, goal: str) -> str:
+        if "clipboard" not in (goal or "").lower():
+            return ""
+        if not getattr(self, "_clipboard_loaded", False):
+            self._clipboard_text = _read_device_clipboard(getattr(self, "env", None))
+            self._clipboard_loaded = True
+        return getattr(self, "_clipboard_text", "") or ""
 
     def _vlm_decide(self, req: dict) -> dict:
         if self.vlm_controller is None:
             return {"raw_response": ""}
+        self._last_step_was_vlm = True
         shot = self.dev.screenshot() or b""
         w = int(req.get("width") or self.dev.screen[0])
         h = int(req.get("height") or self.dev.screen[1])
         goal = req["goal"]
+        els = getattr(self.dev, "els", None)
+        prior = getattr(self.dev, "prior", None)
+        last_tap = getattr(self.dev, "last_tap", None)
+        screen_text = format_a11y_tree(els, w, h)
+        prior_actions_text = format_prior_actions(prior, last_tap=last_tap)
+        clipboard_text = self._ensure_clipboard(goal)
         # For read-only query goals, use a query-specific system prompt so the VLM emits
         # the "answer" action (which maps to Decision.Say -> done.answer) once the answer
         # is visible, instead of tapping around or "terminate" (whose text is thinking prose).
@@ -171,8 +269,12 @@ class HopaAWAgentWithMaiFallback(p6.HopaAWAgentP6):
             rotation_degrees=int(req.get("rotation", 0)) * 90,
             screen_hash=req.get("screen_hash", ""),
             fallback_reason=req.get("reason", "low_confidence"),
+            screen_text=screen_text,
             query=query_goal.is_query_goal(goal),
-            elements=getattr(self.dev, "els", None),
+            elements=els,
+            prior_actions_text=prior_actions_text,
+            last_tap=last_tap,
+            clipboard_text=clipboard_text,
         )
         if not res.get("stop"):
             act = res.get("action") or {}
@@ -190,6 +292,28 @@ class HopaAWAgentWithMaiFallback(p6.HopaAWAgentP6):
             return None
         return super()._text(goal, ref)
 
+    def _qa_answer(self, goal: str) -> str:
+        """Run single-shot QA on the current screenshot + compact A11y/action context."""
+        if self.vlm_controller is None:
+            return ""
+        shot = self.dev.screenshot() or b""
+        if not shot:
+            return ""
+        w, h = getattr(self.dev, "screen", (1080, 2400))
+        els = getattr(self.dev, "els", None)
+        prior = getattr(self.dev, "prior", None)
+        last_tap = getattr(self.dev, "last_tap", None)
+        qa_screen_text = format_a11y_tree(els, int(w), int(h))
+        prior_actions_text = format_prior_actions(prior, last_tap=last_tap)
+        return self.vlm_controller.answer_query(
+            self._current_run_id,
+            goal,
+            shot,
+            step=len(prior or ()),
+            qa_screen_text=qa_screen_text,
+            prior_actions_text=prior_actions_text,
+        )
+
     def _answer_source(self, goal: str) -> str:
         """Screenshot QA answer for mmbert-finish on query goals (answer.propose path).
 
@@ -197,10 +321,7 @@ class HopaAWAgentWithMaiFallback(p6.HopaAWAgentP6):
         grader checks app state, not interaction_cache, so no QA is needed)."""
         if self.vlm_controller is None or not query_goal.is_query_goal(goal):
             return ""
-        shot = self.dev.screenshot() or b""
-        if not shot:
-            return ""
-        return self.vlm_controller.answer_query(self._current_run_id, goal, shot)
+        return self._qa_answer(goal)
 
     def close(self) -> None:
         """Close the MAI-UI-2B server child process when the run ends."""
@@ -223,7 +344,10 @@ class HopaAWAgentWithMaiFallback(p6.HopaAWAgentP6):
             return
         # Read-only query goals have nothing to type; extracting slots would only
         # waste latency and can mis-fire on e.g. a calendar search bar.
-        if self.param_extractor is None or query_goal.is_query_goal(goal):
+        if query_goal.is_query_goal(goal):
+            return
+        clipboard_text = self._ensure_clipboard(goal)
+        if self.param_extractor is None and not clipboard_text:
             return
         run_id = getattr(self, "_current_run_id", "aw-ep-0")
         step_idx = int(req.get("step", 0))
@@ -247,27 +371,38 @@ class HopaAWAgentWithMaiFallback(p6.HopaAWAgentP6):
         )
         last_act = self.dev.prior[-1]["action_type"] if self.dev.prior else ""
         would_commit = typed_any and last_act == "click" and bool(COMMIT.match(self.dev.last_tap or ""))
-        if regex_missed:
-            self._extracted_params = self.param_extractor.map_fields(
-                goal,
-                labels,
-                typed_used,
-                request_id=run_id,
-                step_index=step_idx,
-            )
-        elif editables or would_commit:
-            self._extracted_params = self.param_extractor.ensure_goal_values(
-                goal,
-                request_id=run_id,
-                step_index=step_idx,
-            )
+        if self.param_extractor is not None:
+            if regex_missed:
+                self._extracted_params = self.param_extractor.map_fields(
+                    goal,
+                    labels,
+                    typed_used,
+                    request_id=run_id,
+                    step_index=step_idx,
+                )
+            elif editables or would_commit:
+                self._extracted_params = self.param_extractor.ensure_goal_values(
+                    goal,
+                    request_id=run_id,
+                    step_index=step_idx,
+                )
+        if clipboard_text:
+            merged = dict(self._extracted_params or {})
+            merged.setdefault("clipboard_content", clipboard_text)
+            self._extracted_params = merged
         if would_commit and self._extracted_params:
-            pending = self.param_extractor.pending_values(
-                goal,
-                typed_used,
-                request_id=run_id,
-                step_index=step_idx,
+            pending = (
+                self.param_extractor.pending_values(
+                    goal,
+                    typed_used,
+                    request_id=run_id,
+                    step_index=step_idx,
+                )
+                if self.param_extractor is not None
+                else []
             )
+            if clipboard_text and not is_value_used(clipboard_text, typed_used):
+                pending.append(clipboard_text)
             # Suppress COMMIT only when the resulting screen still presents editable
             # inputs (e.g. Markor OK opening the note body editor) and goal text
             # remains untyped; if no EditText is on screen (e.g. Save -> view),
@@ -306,6 +441,9 @@ class HopaAWAgentWithMaiFallback(p6.HopaAWAgentP6):
                 goal, typed_used, request_id=run_id, step_index=step_idx
             ):
                 return False
+        clip = (self._extracted_params or {}).get("clipboard_content")
+        if clip and not is_value_used(clip, typed_used):
+            return False
         return True
 
     def _timed_rank(self, req: dict):
@@ -356,9 +494,15 @@ class HopaAWAgentWithMaiFallback(p6.HopaAWAgentP6):
         if not fin_vetoed and self._is_negative_commit_draft_satisfied(req["goal"], fg, step_idx=step_idx):
             scores[fin_idx] = max(scores[fin_idx], p6.v1.FINISH_PROMOTE)
             return scores
-        # Stuck (3 identical sigs / no_change): route to VLM fallback before forcing
-        # finish=1e9, unless a real completion tier (e.g. delete_verify) holds.
-        if cov.get("stuck") or cov.get("stop") == "no_change":
+        # Stuck (3 identical sigs / no_change) or 2-state A-B-A-B ping-pong oscillation
+        # (signature alternation OR alternating Start <-> Pause tap labels even when live
+        # timer digits mutate sig every step): route to VLM before looping until step cap,
+        # unless a completion tier holds.
+        sigs = getattr(self.dev, "sigs", None) or []
+        tap_trace = self._sync_tap_trace()
+        is_stuck = bool(cov.get("stuck") or cov.get("stop") == "no_change")
+        is_ping_pong = _is_ping_pong_sigs(sigs) or _is_ping_pong_taps(tap_trace)
+        if is_stuck or is_ping_pong:
             del_holds = ((last_log.get("skill_v1") or {}).get("delete_probe") or {}).get("state") == "holds"
             if del_holds and not fin_vetoed:
                 scores[fin_idx] = max(scores[fin_idx], p6.v1.FINISH_PROMOTE)
@@ -409,6 +553,12 @@ class HopaAWAgentWithMaiFallback(p6.HopaAWAgentP6):
             self.param_extractor.reset()
         self._extracted_params = None
         self.allow_commit = True
+        self._clipboard_text = ""
+        self._clipboard_loaded = False
+        self._tap_trace = []
+        self._tap_trace_prior_len = 0
+        self._last_step_was_vlm = False
+        self._ensure_clipboard(goal)
 
         r = hopa_rpc.run(
             self.bin,
@@ -433,8 +583,7 @@ class HopaAWAgentWithMaiFallback(p6.HopaAWAgentP6):
         # directly via a QA call.
         ans = answer_forward.answer_to_forward(r.get("done"))
         if not ans and query_goal.is_query_goal(goal) and self.vlm_controller is not None:
-            shot = self.dev.screenshot() or b""
-            ans = self.vlm_controller.answer_query(self._current_run_id, goal, shot) if shot else ""
+            ans = self._qa_answer(goal)
         if ans:
             try:
                 from android_world.env import json_action
