@@ -11,10 +11,13 @@ from typing import Any, Optional
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import answer_forward
 import aw_agent_p6 as p6
+import form_guard
+import goal_rules
 import hopa_rpc
 import query_goal
+import skill_v1
 from mai_ui_client import MaiUiCompletion, MaiUiOpenAiClient, MaiUiServerClient
-from mai_ui_fallback import MaiUiConfig, MaiUiFallbackController
+from mai_ui_fallback import MaiUiConfig, MaiUiFallbackController, select_type_target_ref
 from param_extractor import ParamExtractor
 from runtime_logger import ModelRuntimeLogger, TimedScorer
 
@@ -27,8 +30,16 @@ class AWDeviceWithScreenshot(p6.p5.p4.AWDeviceP4):
 
     def observe(self):
         self._last_png_bytes = None  # invalidate the lazy cache for the new frame
+        self._pending_vlm_type_coord = None
         obs = super().observe()
         return obs
+
+    def type(self, text, ref):
+        vlm_coord = getattr(self, "_pending_vlm_type_coord", None)
+        self._pending_vlm_type_coord = None
+        if ref is None:
+            ref = select_type_target_ref(getattr(self, "els", None), pixel_coordinate=vlm_coord)
+        return super().type(text, ref)
 
     def screenshot(self) -> Optional[bytes]:
         # Encode lazily, so mmbert-only steps never pay the PNG cost (the VLM path
@@ -150,7 +161,7 @@ class HopaAWAgentWithMaiFallback(p6.HopaAWAgentP6):
         # For read-only query goals, use a query-specific system prompt so the VLM emits
         # the "answer" action (which maps to Decision.Say -> done.answer) once the answer
         # is visible, instead of tapping around or "terminate" (whose text is thinking prose).
-        return self.vlm_controller.decide(
+        res = self.vlm_controller.decide(
             request_id=self._current_run_id,
             goal=goal,
             step=int(req.get("step", 0)),
@@ -161,7 +172,19 @@ class HopaAWAgentWithMaiFallback(p6.HopaAWAgentP6):
             screen_hash=req.get("screen_hash", ""),
             fallback_reason=req.get("reason", "low_confidence"),
             query=query_goal.is_query_goal(goal),
+            elements=getattr(self.dev, "els", None),
         )
+        if not res.get("stop"):
+            act = res.get("action") or {}
+            if act.get("action") == "type":
+                self.dev._pending_vlm_type_coord = act.get("pixel_coordinate")
+        return res
+
+    def _text(self, goal: str, ref: str):
+        if skill_v1.goal_verb(goal) == "delete":
+            self.unsupported.append(dict(kind="text", ref=ref, label="delete_goal_no_type"))
+            return None
+        return super()._text(goal, ref)
 
     def _answer_source(self, goal: str) -> str:
         """Screenshot QA answer for mmbert-finish on query goals (answer.propose path).
@@ -183,12 +206,175 @@ class HopaAWAgentWithMaiFallback(p6.HopaAWAgentP6):
             except Exception:
                 pass
 
+    def _prepare_param_slots(self, req: dict) -> None:
+        from aw_policy_p3 import COMMIT
+
+        goal = req["goal"]
+        neg_verbs = skill_v1.prohibited_commit_verbs(goal)
+        self.allow_commit = not bool(neg_verbs)
+        # Delete goals must never extract or fill form parameters (prevents typing
+        # target filenames into note bodies on e.g. MarkorDeleteNote).
+        if skill_v1.goal_verb(goal) == "delete":
+            self._extracted_params = None
+            return
+        # Read-only query goals have nothing to type; extracting slots would only
+        # waste latency and can mis-fire on e.g. a calendar search bar.
+        if self.param_extractor is None or query_goal.is_query_goal(goal):
+            return
+        run_id = getattr(self, "_current_run_id", "aw-ep-0")
+        step_idx = int(req.get("step", 0))
+        editables = [e for e in self.dev.els if getattr(e, "is_editable", False)]
+        typed_used = set(self.used) | {
+            a.get("text")
+            for a in self.dev.prior
+            if a.get("action_type") == "input_text" and a.get("text")
+        }
+        labels = [form_guard._field_label(e) for e in editables]
+        regex_missed = any(
+            lab and goal_rules.value_for_field(goal, lab, typed_used) is None
+            for lab in labels
+        )
+        typed_any = self.state.typed_any or any(
+            a.get("action_type") == "input_text" for a in self.dev.prior
+        )
+        last_act = self.dev.prior[-1]["action_type"] if self.dev.prior else ""
+        would_commit = typed_any and last_act == "click" and bool(COMMIT.match(self.dev.last_tap or ""))
+        if regex_missed:
+            self._extracted_params = self.param_extractor.map_fields(
+                goal,
+                labels,
+                typed_used,
+                request_id=run_id,
+                step_index=step_idx,
+            )
+        elif editables or would_commit:
+            self._extracted_params = self.param_extractor.ensure_goal_values(
+                goal,
+                request_id=run_id,
+                step_index=step_idx,
+            )
+        if would_commit and self._extracted_params:
+            pending = self.param_extractor.pending_values(
+                goal,
+                typed_used,
+                request_id=run_id,
+                step_index=step_idx,
+            )
+            # Suppress COMMIT only when the resulting screen still presents editable
+            # inputs (e.g. Markor OK opening the note body editor) and goal text
+            # remains untyped; if no EditText is on screen (e.g. Save -> view),
+            # non-typed slots like date/time pickers shouldn't block completion.
+            if pending and editables:
+                self.allow_commit = False
+
+    def _is_negative_commit_draft_satisfied(self, goal: str, fg: dict, step_idx: int = 0) -> bool:
+        """True when a prohibited-commit form task has all visible/extracted fields filled."""
+        if not skill_v1.prohibited_commit_verbs(goal) or skill_v1.goal_verb(goal) == "delete":
+            return False
+        typed_any = self.state.typed_any or any(
+            a.get("action_type") == "input_text" for a in self.dev.prior
+        )
+        if not typed_any:
+            return False
+        editables = [e for e in self.dev.els if getattr(e, "is_editable", False)]
+        if not editables:
+            return False
+        typed_used = set(self.used) | {
+            a.get("text")
+            for a in self.dev.prior
+            if a.get("action_type") == "input_text" and a.get("text")
+        }
+        if fg.get("promote") or form_guard.pending_fields(
+            goal, editables, typed_used, extra_slots=self._extracted_params
+        ):
+            return False
+        if self.param_extractor is not None and self._extracted_params:
+            run_id = getattr(self, "_current_run_id", "aw-ep-0")
+            if self.param_extractor.pending_values(
+                goal, typed_used, request_id=run_id, step_index=step_idx
+            ):
+                return False
+        return True
+
+    def _timed_rank(self, req: dict):
+        if self.vlm_only:
+            return {"fallback": True, "fallback_reason": "scorer_unavailable"}
+        # Read-only query goals: mmbert has no "answer" candidate, so once the app
+        # is open (step 0 open_app is handled by mmbert/goal_rules) hand control to
+        # MAI-UI-2B, which can navigate and emit the "answer" action. "unresolved_action"
+        # is an existing FallbackReason wire value.
+        if query_goal.is_query_goal(req["goal"]) and int(req.get("step", 0)) >= 1:
+            return {"fallback": True, "fallback_reason": "unresolved_action"}
+        # Stuck-scroll -> VLM: the previous action was a scroll (executed as a swipe)
+        # and the screen signature is unchanged since, i.e. the scroll had no effect
+        # (empty list / already at the edge). Route to the VLM before mmbert scrolls
+        # again or the p3 no-change tier hard-finishes. A scroll that reveals content
+        # changes the signature, so this never blocks a useful scroll.
+        prior = self.dev.prior
+        if prior and prior[-1].get("action_type") == "swipe":
+            sigs = self.dev.sigs
+            if len(sigs) >= 2 and sigs[-1] == sigs[-2]:
+                return {"fallback": True, "fallback_reason": "unresolved_action"}
+        run_id = getattr(self, "_current_run_id", "aw-ep-0")
+        step_idx = int(req.get("step", 0))
+        if self.scorer is not None:
+            self.scorer.set_context(run_id, step_idx)
+        self._prepare_param_slots(req)
+        scores = self._rank(req)
+        cov = self.state.coverage[-1] if getattr(self.state, "coverage", None) else {}
+        fin_idx = next((k for k, c in enumerate(req["candidates"]) if c["kind"] == "finish"), None)
+        # Preserve valid rule-level finishes (cap, commit) and post-action completion
+        # tiers (skill_v0, slider_rule) before stuck routing.
+        if cov.get("stop") in ("cap", "commit"):
+            return scores
+        # An empty / invalid a11y tree is not a reason to hard-finish: the screenshot
+        # may still show the UI (e.g. the Android brightness dialog, whose SeekBar the
+        # forwarder does not expose). Route it to the VLM, which reads pixels.
+        if cov.get("stop") in ("empty_tree", "observation_invalid"):
+            return {"fallback": True, "fallback_reason": "unresolved_action"}
+        if fin_idx is not None and scores[fin_idx] >= 1e6:
+            return scores
+        last_log = self.rank_log[-1] if self.rank_log else {}
+        fg = last_log.get("form_guard", {}) or {}
+        v0_overrides = (last_log.get("skill_v0") or {}).get("overrides") or {}
+        fg_overrides = fg.get("overrides") or {}
+        fin_vetoed = fin_idx is None or fin_idx in v0_overrides or fin_idx in fg_overrides
+        # Negative-commit draft satisfied (e.g. ContactsNewContactDraft with all
+        # fields filled and Save vetoed): finish safely without tapping Save.
+        if not fin_vetoed and self._is_negative_commit_draft_satisfied(req["goal"], fg, step_idx=step_idx):
+            scores[fin_idx] = max(scores[fin_idx], p6.v1.FINISH_PROMOTE)
+            return scores
+        # Stuck (3 identical sigs / no_change): route to VLM fallback before forcing
+        # finish=1e9, unless a real completion tier (e.g. delete_verify) holds.
+        if cov.get("stuck") or cov.get("stop") == "no_change":
+            del_holds = ((last_log.get("skill_v1") or {}).get("delete_probe") or {}).get("state") == "holds"
+            if del_holds and not fin_vetoed:
+                scores[fin_idx] = max(scores[fin_idx], p6.v1.FINISH_PROMOTE)
+                return scores
+            if self.vlm_controller is not None:
+                return {"fallback": True, "fallback_reason": "unresolved_action"}
+            return scores
+        # If the form guard vetoed a commit control (editable fields still
+        # unfilled), fall back to the VLM so it can locate and fill the field.
+        if fg.get("vetoed_commit"):
+            return {"fallback": True, "fallback_reason": "form_unfilled"}
+        # When mmbert cannot confidently distinguish any node (flat/thin node-only
+        # softmax), route to the VLM instead of executing its raw fixed-row pick.
+        if scores and max(scores) < 1e6 and p6.hook._node_low_confidence(
+            scores, req["candidates"],
+            conf=self.mai_config.confidence_threshold,
+            margin=self.mai_config.min_margin,
+        ):
+            return {"fallback": True, "fallback_reason": "low_confidence"}
+        return scores
+
     def step(self, goal: str):
         self.ep = getattr(self, "ep", -1) + 1
         self._current_run_id = f"aw-ep-{self.ep}"
         self.env.hide_automation_ui()
         self.dev = AWDeviceWithScreenshot(self.env)
         self.state = p6.p5.PolicyState() if hasattr(p6.p5, "PolicyState") else __import__("aw_policy_p3").PolicyState()
+        self.state.allow_stuck_finish = (self.vlm_controller is None)
         self.rank_log = []
         self.used = set()
         self.unsupported = []
@@ -197,7 +383,6 @@ class HopaAWAgentWithMaiFallback(p6.HopaAWAgentP6):
         # step(), so replicate it here.
         self.tracker = p6.v1.Tracker()
         if p6.hook.enabled():
-            import goal_rules
             orig = goal_rules.app_for_goal
             try:
                 goal_rules.app_for_goal = p6.v1.with_hint(orig, getattr(goal_rules, '_vocab', None))
@@ -205,7 +390,7 @@ class HopaAWAgentWithMaiFallback(p6.HopaAWAgentP6):
             finally:
                 goal_rules.app_for_goal = orig
         else:
-            self.app = __import__("goal_rules").app_for_goal(goal)
+            self.app = goal_rules.app_for_goal(goal)
         if self.vlm_controller is not None:
             self.vlm_controller.reset()
         if self.param_extractor is not None:
@@ -213,117 +398,11 @@ class HopaAWAgentWithMaiFallback(p6.HopaAWAgentP6):
         self._extracted_params = None
         self.allow_commit = True
 
-        def _prepare_param_slots(req):
-            self.allow_commit = True
-            # Read-only query goals have nothing to type; extracting slots would only
-            # waste latency and can mis-fire on e.g. a calendar search bar.
-            if self.param_extractor is None or query_goal.is_query_goal(req["goal"]):
-                return
-            import form_guard
-            import goal_rules
-            from aw_policy_p3 import COMMIT
-            goal = req["goal"]
-            step_idx = int(req.get("step", 0))
-            editables = [e for e in self.dev.els if getattr(e, "is_editable", False)]
-            typed_used = set(self.used) | {
-                a.get("text")
-                for a in self.dev.prior
-                if a.get("action_type") == "input_text" and a.get("text")
-            }
-            labels = [form_guard._field_label(e) for e in editables]
-            regex_missed = any(
-                lab and goal_rules.value_for_field(goal, lab, typed_used) is None
-                for lab in labels
-            )
-            typed_any = self.state.typed_any or any(
-                a.get("action_type") == "input_text" for a in self.dev.prior
-            )
-            last_act = self.dev.prior[-1]["action_type"] if self.dev.prior else ""
-            would_commit = typed_any and last_act == "click" and bool(COMMIT.match(self.dev.last_tap or ""))
-            if regex_missed:
-                self._extracted_params = self.param_extractor.map_fields(
-                    goal,
-                    labels,
-                    typed_used,
-                    request_id=self._current_run_id,
-                    step_index=step_idx,
-                )
-            elif editables or would_commit:
-                self._extracted_params = self.param_extractor.ensure_goal_values(
-                    goal,
-                    request_id=self._current_run_id,
-                    step_index=step_idx,
-                )
-            if would_commit and self._extracted_params:
-                pending = self.param_extractor.pending_values(
-                    goal,
-                    typed_used,
-                    request_id=self._current_run_id,
-                    step_index=step_idx,
-                )
-                # Suppress COMMIT only when the resulting screen still presents editable
-                # inputs (e.g. Markor OK opening the note body editor) and goal text
-                # remains untyped; if no EditText is on screen (e.g. Save -> view),
-                # non-typed slots like date/time pickers shouldn't block completion.
-                if pending and editables:
-                    self.allow_commit = False
-
-        def _timed_rank(req):
-            if self.vlm_only:
-                return {"fallback": True, "fallback_reason": "scorer_unavailable"}
-            # Read-only query goals: mmbert has no "answer" candidate, so once the app
-            # is open (step 0 open_app is handled by mmbert/goal_rules) hand control to
-            # MAI-UI-2B, which can navigate and emit the "answer" action. "unresolved_action"
-            # is an existing FallbackReason wire value.
-            if query_goal.is_query_goal(req["goal"]) and int(req.get("step", 0)) >= 1:
-                return {"fallback": True, "fallback_reason": "unresolved_action"}
-            # Stuck-scroll -> VLM: the previous action was a scroll (executed as a swipe)
-            # and the screen signature is unchanged since, i.e. the scroll had no effect
-            # (empty list / already at the edge). Route to the VLM before mmbert scrolls
-            # again or the p3 no-change tier hard-finishes. A scroll that reveals content
-            # changes the signature, so this never blocks a useful scroll.
-            prior = self.dev.prior
-            if prior and prior[-1].get("action_type") == "swipe":
-                sigs = self.dev.sigs
-                if len(sigs) >= 2 and sigs[-1] == sigs[-2]:
-                    # "unresolved_action" is an existing FallbackReason wire value
-                    # (ScorerPolicy.kt maps it to FallbackReason.UNRESOLVED_ACTION);
-                    # a dedicated "stuck_scroll" enum would need a Kotlin rebuild.
-                    return {"fallback": True, "fallback_reason": "unresolved_action"}
-            self.scorer.set_context(self._current_run_id, int(req.get("step", 0)))
-            _prepare_param_slots(req)
-            scores = self._rank(req)
-            # If the form guard vetoed a commit control (editable fields still
-            # unfilled), fall back to the VLM so it can locate and fill the field.
-            fg = self.rank_log[-1].get("form_guard", {}) if self.rank_log else {}
-            if fg.get("vetoed_commit"):
-                return {"fallback": True, "fallback_reason": "form_unfilled"}
-            # When mmbert cannot confidently distinguish any node (flat/thin node-only
-            # softmax), route to the VLM instead of executing its raw fixed-row pick
-            # (e.g. a blind scroll:down on an empty list). Node-only: the fixed rows'
-            # scores can mask a flat node distribution (see skill_v1_hook.
-            # _node_low_confidence). max(scores) < 1e6 skips the fallback when a rule
-            # already promoted/stopped a definite action (finish 1e9/1e10, open_app
-            # 1e8, skill finish 5e8, slider/form_guard promote 1e6).
-            if scores and max(scores) < 1e6 and p6.hook._node_low_confidence(
-                scores, req["candidates"],
-                conf=self.mai_config.confidence_threshold,
-                margin=self.mai_config.min_margin,
-            ):
-                return {"fallback": True, "fallback_reason": "low_confidence"}
-            # An empty / invalid a11y tree is not a reason to hard-finish: the screenshot
-            # may still show the UI (e.g. the Android brightness dialog, whose SeekBar the
-            # forwarder does not expose). Route it to the VLM, which reads pixels.
-            cov = self.state.coverage[-1] if getattr(self.state, "coverage", None) else {}
-            if cov.get("stop") in ("empty_tree", "observation_invalid"):
-                return {"fallback": True, "fallback_reason": "unresolved_action"}
-            return scores
-
         r = hopa_rpc.run(
             self.bin,
             goal,
             self.dev,
-            _timed_rank,
+            self._timed_rank,
             self._text,
             self._answer_source,
             self._app,

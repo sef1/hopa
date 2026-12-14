@@ -1,6 +1,8 @@
 package com.hopa.agent.action
 
 import com.hopa.contracts.error.ErrorCodes
+import com.hopa.contracts.ports.DevicePort
+import com.hopa.contracts.ports.InstalledApp
 import com.hopa.contracts.ports.SystemPort
 import com.hopa.contracts.testing.FakeApproval
 import com.hopa.contracts.testing.FakeClock
@@ -11,6 +13,7 @@ import com.hopa.contracts.turn.ProviderCallPort
 import com.hopa.contracts.turn.ProviderCallRequest
 import com.hopa.contracts.turn.ProviderOperationInfo
 import com.hopa.contracts.wire.Action
+import com.hopa.contracts.wire.Observation
 import com.hopa.runlog.record.RunRecordFactory
 import com.hopa.runlog.store.InMemoryRunRecorder
 import kotlinx.coroutines.runBlocking
@@ -83,6 +86,59 @@ class ActionExecutorTest {
         assertEquals(1, harness.device.doubleTaps)
         assertEquals(1, harness.device.longPresses)
         assertEquals(0, harness.device.taps)
+    }
+
+    @Test
+    fun key_action_presses_enter_and_menu_on_device() = runBlocking {
+        val harness = Harness(allow = true)
+        val enterResult = harness.execute(Action(kind = "ui.key", text = "enter"))
+        val menuResult = harness.execute(Action(kind = "ui.key", text = "menu"))
+
+        assertTrue(enterResult.record.executed)
+        assertTrue(enterResult.record.verified)
+        assertTrue(menuResult.record.executed)
+        assertTrue(menuResult.record.verified)
+        assertEquals(listOf("enter", "menu"), harness.device.pressedKeys)
+    }
+
+    @Test
+    fun default_device_port_press_key_rejects_unsupported_keys_cleanly() = runBlocking {
+        val clock = FakeClock()
+        val recorder = InMemoryRunRecorder()
+        val minimalDevice = object : DevicePort {
+            override suspend fun observe(): Observation = FakeDevice.sample()
+            override suspend fun tap(ref: String?, x: Int?, y: Int?) = Unit
+            override suspend fun type(text: String, ref: String?) = Unit
+            override suspend fun swipe(fromX: Int, fromY: Int, toX: Int, toY: Int, velocity: Int) = Unit
+            override suspend fun pressBack() = Unit
+            override suspend fun pressHome() = Unit
+            override suspend fun launch(packageName: String) = Unit
+            override suspend fun stop(packageName: String) = Unit
+            override suspend fun foreground(): String = ""
+            override suspend fun screenshot(): ByteArray? = null
+            override suspend fun apps(): List<InstalledApp> = emptyList()
+        }
+        val executor = ActionExecutor(
+            device = minimalDevice,
+            browser = null,
+            system = null,
+            sandbox = null,
+            policy = { ApprovalPolicy(autonomous = true) },
+            approval = FakeApproval(true),
+            recorder = recorder,
+            factory = RunRecordFactory(clock),
+            clock = clock,
+        )
+        val result = executor.execute(
+            runId = "run-key-unsupported",
+            step = 0,
+            traceId = "trace-key",
+            action = Action(kind = "ui.key", text = "enter"),
+            before = FakeDevice.sample(),
+        )
+
+        assertFalse(result.record.executed)
+        assertEquals(ErrorCodes.UNSUPPORTED, result.record.error)
     }
 
     @Test

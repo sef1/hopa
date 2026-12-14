@@ -150,9 +150,12 @@ object MaiUiActionAdapter {
                 decision = Decision.Act(Action(kind = ActionKind.UI_WAIT.wire, timeoutMs = 2_000)),
             )
 
-            MaiUiActionType.SYSTEM_BUTTON -> when (action.button) {
+            MaiUiActionType.SYSTEM_BUTTON -> when (val button = action.button?.lowercase(Locale.US)) {
                 "back" -> AdaptedDecision(decision = Decision.Act(Action(kind = ActionKind.UI_BACK.wire)))
                 "home" -> AdaptedDecision(decision = Decision.Act(Action(kind = ActionKind.UI_HOME.wire)))
+                "enter", "menu" -> AdaptedDecision(
+                    decision = Decision.Act(Action(kind = ActionKind.UI_KEY.wire, text = button)),
+                )
                 else -> AdaptedDecision(
                     decision = Decision.Ask(
                         answer = "System button '${action.button}' is not exposed via standard " +
@@ -174,7 +177,8 @@ object MaiUiActionAdapter {
         installedApps.firstOrNull { it.label.equals(query, ignoreCase = true) }
             ?.let { return it.packageName }
         installedApps.firstOrNull {
-            it.label.contains(query, ignoreCase = true) || query.contains(it.label, ignoreCase = true)
+            it.label.isNotBlank() &&
+                (it.label.contains(query, ignoreCase = true) || query.contains(it.label, ignoreCase = true))
         }?.let { return it.packageName }
         return query
     }

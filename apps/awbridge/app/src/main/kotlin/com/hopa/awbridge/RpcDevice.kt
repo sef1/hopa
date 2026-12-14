@@ -79,6 +79,9 @@ class RpcDevice(private val rpc: RpcChannel) : DevicePort {
     }
     override suspend fun pressBack() { rpc.call("device.back") }
     override suspend fun pressHome() { rpc.call("device.home") }
+    override suspend fun pressKey(key: String) {
+        rpc.call("device.key", buildJsonObject { put("key", key) })
+    }
     override suspend fun launch(packageName: String) {
         rpc.call("device.launch", buildJsonObject { put("app", packageName) })
     }

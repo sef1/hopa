@@ -121,7 +121,7 @@ class ActionExecutor(
                 val afterHash = ObservationHasher.hashOf(after)
                 val changed = afterHash != beforeHash
                 val verified = text.isNotEmpty() || attempt.action.kind in setOf(
-                    "ui.observe", "ui.wait", "ui.back", "ui.home", "ui.stop",
+                    "ui.observe", "ui.wait", "ui.back", "ui.home", "ui.key", "ui.stop",
                 ) || changed
                 val record = factory.draft(
                     runId = runId,
@@ -246,6 +246,7 @@ class ActionExecutor(
 
             "ui.back" -> device.pressBack()
             "ui.home" -> device.pressHome()
+            "ui.key" -> device.pressKey(action.text.orEmpty())
             "ui.launch" -> {
                 device.launch(action.app.orEmpty())
                 return ""

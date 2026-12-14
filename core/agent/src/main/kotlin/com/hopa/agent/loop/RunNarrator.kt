@@ -66,6 +66,7 @@ object RunNarrator {
         "ui.swipe", "ui.scroll" -> "Scroll the screen"
         "ui.back" -> "Go back"
         "ui.home" -> "Go home"
+        "ui.key" -> "Press ${action.text.orEmpty()}"
         "ui.stop" -> "Close ${appName(action.app.orEmpty(), names)}"
         "web.navigate" -> "Open ${action.url.orEmpty()}"
         "system.openLink" -> "Open ${action.url.orEmpty()} (finish in the app)"

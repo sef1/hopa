@@ -13,6 +13,7 @@ filled. This is the guard that fixes the mmbert-ranks-Phone-over-Last-name failu
 """
 from aw_policy_p3 import COMMIT, NEG
 import goal_rules
+import skill_v1
 
 # aw_policy_p3 rule stops: cap/stuck/commit -> 1e9, obs_invalid -> 1e10. The form
 # guard must not override a stop the policy already decided (it would suppress the
@@ -27,6 +28,8 @@ def _field_label(e):
 
 def pending_fields(goal, editable_elements, used, extra_slots=None):
     """True if any editable field still resolves a non-None unused value from the goal."""
+    if skill_v1.goal_verb(goal) == "delete":
+        return False
     editables = [e for e in editable_elements if getattr(e, "is_editable", False)]
     for e in editables:
         label = _field_label(e)
@@ -53,38 +56,50 @@ def decide(goal, candidates, node_elements, editable_elements, used, scores=None
     handing off to the VLM's un-targeted `type` (which types into whatever field
     is currently focused and corrupts the form). Never raises.
     """
-    if not pending_fields(goal, editable_elements, used, extra_slots=extra_slots):
-        return dict(status="inactive", overrides={}, reasons={}, vetoed_commit=False, promote={})
+    neg_verbs = skill_v1.prohibited_commit_verbs(goal)
+    pending = pending_fields(goal, editable_elements, used, extra_slots=extra_slots)
+    if not pending and not neg_verbs:
+        return dict(
+            status="inactive",
+            overrides={},
+            reasons={},
+            vetoed_commit=False,
+            promote={},
+            prohibited_commit=[],
+            prohibited_vetoed=False,
+        )
     editables = [e for e in editable_elements if getattr(e, "is_editable", False)]
     overrides, reasons, promote = {}, {}, {}
-    # Promote ONLY the first pending editable field (in candidate order). Promoting
-    # several at once would tie their scores, which ScorerConfidence.assess reads as
-    # a low-margin / low-confidence distribution and falls back to the VLM.
-    for k, c in enumerate(candidates):
-        if c["kind"] != "node":
-            continue
-        # Never promote a candidate an earlier guard (p4 / skill_v0 / skill_v1)
-        # already vetoed to NEG; promotion must not un-veto.
-        if scores is not None and len(scores) == len(candidates) and scores[k] <= NEG:
-            continue
-        e = node_elements.get(c.get("ref"))
-        if e is None or not getattr(e, "is_editable", False):
-            continue
-        label = _field_label(e)
-        if not label:
-            continue
-        val = goal_rules.value_for_field(
-            goal, label, used, extra_slots=extra_slots, n_editable=len(editables)
-        )
-        if val is not None:
-            promote[k] = val
-            break
+    if pending:
+        # Promote ONLY the first pending editable field (in candidate order). Promoting
+        # several at once would tie their scores, which ScorerConfidence.assess reads as
+        # a low-margin / low-confidence distribution and falls back to the VLM.
+        for k, c in enumerate(candidates):
+            if c["kind"] != "node":
+                continue
+            # Never promote a candidate an earlier guard (p4 / skill_v0 / skill_v1)
+            # already vetoed to NEG; promotion must not un-veto.
+            if scores is not None and len(scores) == len(candidates) and scores[k] <= NEG:
+                continue
+            e = node_elements.get(c.get("ref"))
+            if e is None or not getattr(e, "is_editable", False):
+                continue
+            label = _field_label(e)
+            if not label:
+                continue
+            val = goal_rules.value_for_field(
+                goal, label, used, extra_slots=extra_slots, n_editable=len(editables)
+            )
+            if val is not None:
+                promote[k] = val
+                break
     vetoed_commit = False
+    prohibited_vetoed = False
     top_idx = None
     if scores is not None and len(scores) == len(candidates):
         top_idx = max(range(len(scores)), key=lambda i: scores[i])
     for k, c in enumerate(candidates):
-        if c["kind"] == "finish":
+        if pending and c["kind"] == "finish":
             # Preserve a rule stop already decided by aw_policy_p3 (cap/stuck/commit
             # at 1e9, obs_invalid at 1e10): the form guard only vetoes a finish that
             # the policy has not already turned into a stop.
@@ -97,10 +112,26 @@ def decide(goal, candidates, node_elements, editable_elements, used, scores=None
             if e is None:
                 continue
             label = " ".join(x for x in (e.text, e.content_description) if x)
-            if label and COMMIT.match(label):
+            if not label:
+                continue
+            if neg_verbs and not getattr(e, "is_editable", False) and skill_v1.matches_prohibited_commit(label, neg_verbs):
+                overrides[k] = NEG
+                reasons[k] = "negative-commit guard: prohibited %s control vetoed" % "/".join(sorted(neg_verbs))
+                prohibited_vetoed = True
+                if pending and k == top_idx and not promote:
+                    vetoed_commit = True
+            elif pending and COMMIT.match(label):
                 overrides[k] = NEG
                 reasons[k] = "form guard: commit control vetoed while editable fields unfilled"
                 # Only fall back to the VLM when we could NOT promote a field to fill.
                 if k == top_idx and not promote:
                     vetoed_commit = True
-    return dict(status="active", overrides=overrides, reasons=reasons, vetoed_commit=vetoed_commit, promote=promote)
+    return dict(
+        status="active" if (pending or overrides) else "inactive",
+        overrides=overrides,
+        reasons=reasons,
+        vetoed_commit=vetoed_commit,
+        promote=promote,
+        prohibited_commit=sorted(neg_verbs),
+        prohibited_vetoed=prohibited_vetoed,
+    )

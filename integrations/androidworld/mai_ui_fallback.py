@@ -16,6 +16,7 @@ import time
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
+import skill_v1
 from runtime_logger import ModelRuntimeLogger
 
 SCALE_MAX = 999
@@ -391,6 +392,113 @@ def parse_mai_ui_output(raw_text: str) -> Dict[str, Any]:
     }
 
 
+def _el_is_dict(el: Any) -> bool:
+    return isinstance(el, dict)
+
+
+def _el_bounds(el: Any) -> Optional[Tuple[int, int, int, int]]:
+    if _el_is_dict(el):
+        b = el.get("bounds")
+        if b and len(b) == 4:
+            return int(b[0]), int(b[1]), int(b[2]), int(b[3])
+        return None
+    b = getattr(el, "bbox_pixels", None)
+    if b is not None:
+        return int(b.x_min), int(b.y_min), int(b.x_max), int(b.y_max)
+    return None
+
+
+def _el_is_visible(el: Any) -> bool:
+    return (el.get("visible", True) is not False) if _el_is_dict(el) else (getattr(el, "is_visible", True) is not False)
+
+
+def _el_is_enabled(el: Any) -> bool:
+    return (el.get("enabled", True) is not False) if _el_is_dict(el) else (getattr(el, "is_enabled", True) is not False)
+
+
+def _el_is_editable(el: Any) -> bool:
+    if _el_is_dict(el):
+        return bool(el.get("editable")) or "edittext" in str(el.get("type") or el.get("class_name") or "").lower()
+    return bool(getattr(el, "is_editable", False)) or "edittext" in str(getattr(el, "class_name", "") or "").lower()
+
+
+def _el_is_focused(el: Any) -> bool:
+    return bool(el.get("focused", False)) if _el_is_dict(el) else bool(getattr(el, "is_focused", False))
+
+
+def _el_label(el: Any) -> str:
+    if _el_is_dict(el):
+        return " ".join(str(x) for x in (el.get("text"), el.get("description"), el.get("content_description")) if x)
+    return " ".join(str(x) for x in (getattr(el, "text", None), getattr(el, "content_description", None)) if x)
+
+
+def select_type_target_ref(
+    elements: Optional[List[Any]],
+    pixel_coordinate: Optional[List[int]] = None,
+) -> Optional[str]:
+    """Auto-target an EditText when VLM emits `type` without a ref.
+
+    Priority: (1) editable element containing `pixel_coordinate` (smallest bbox),
+    (2) focused visible EditText, (3) single visible EditText, else None.
+    """
+    if not elements:
+        return None
+    editables: List[Tuple[str, bool, Optional[Tuple[int, int, int, int]]]] = []
+    for idx, el in enumerate(elements):
+        if not _el_is_editable(el) or not _el_is_visible(el) or not _el_is_enabled(el):
+            continue
+        bounds = _el_bounds(el)
+        if bounds is not None and (bounds[2] <= bounds[0] or bounds[3] <= bounds[1]):
+            continue
+        ref = (el.get("ref") if _el_is_dict(el) else getattr(el, "ref", None)) or f"i{idx}"
+        editables.append((ref, _el_is_focused(el), bounds))
+    if not editables:
+        return None
+    if pixel_coordinate is not None and len(pixel_coordinate) == 2:
+        px, py = int(pixel_coordinate[0]), int(pixel_coordinate[1])
+        hits = [
+            (max(1, (b[2] - b[0]) * (b[3] - b[1])), ref)
+            for ref, _foc, b in editables
+            if b is not None and b[0] <= px <= b[2] and b[1] <= py <= b[3]
+        ]
+        if hits:
+            hits.sort(key=lambda t: t[0])
+            return hits[0][1]
+    focused = [ref for ref, foc, _b in editables if foc]
+    if focused:
+        return focused[0]
+    if len(editables) == 1:
+        return editables[0][0]
+    return None
+
+
+def find_prohibited_commit_hit(
+    elements: Optional[List[Any]],
+    pixel_coordinate: Optional[List[int]],
+    verbs: set,
+) -> Optional[str]:
+    """Return the matched label if `pixel_coordinate` hits a non-editable control matching `verbs`."""
+    if not elements or not pixel_coordinate or len(pixel_coordinate) != 2 or not verbs:
+        return None
+    px, py = int(pixel_coordinate[0]), int(pixel_coordinate[1])
+    hits: List[Tuple[int, str]] = []
+    for el in elements:
+        if _el_is_editable(el) or not _el_is_visible(el):
+            continue
+        b = _el_bounds(el)
+        if b is None or not (b[0] <= px <= b[2] and b[1] <= py <= b[3]):
+            continue
+        lab = _el_label(el)
+        if lab:
+            area = max(1, (b[2] - b[0]) * (b[3] - b[1]))
+            hits.append((area, lab))
+    if not hits:
+        return None
+    hits.sort(key=lambda t: t[0])
+    top_lab = hits[0][1]
+    return top_lab if skill_v1.matches_prohibited_commit(top_lab, verbs) else None
+
+
 @dataclass
 class _TrajectoryItem:
     step_index: int
@@ -552,6 +660,7 @@ class MaiUiFallbackController:
         available_apps: Optional[List[str]] = None,
         screen_text: str = "",
         query: bool = False,
+        elements: Optional[List[Any]] = None,
     ) -> Dict[str, Any]:
         if step >= self.config.max_steps:
             return {
@@ -619,6 +728,21 @@ class MaiUiFallbackController:
                 screen_width, screen_height, rotation_degrees,
             )
             act["pixel_end_coordinate"] = [ex, ey]
+
+        if kind == "type" and not act.get("ref") and elements is not None:
+            target_ref = select_type_target_ref(elements, pixel_coordinate=act.get("pixel_coordinate"))
+            if target_ref is not None:
+                act["ref"] = target_ref
+
+        if kind in ("click", "long_press") and elements is not None and act.get("pixel_coordinate"):
+            neg_verbs = skill_v1.prohibited_commit_verbs(goal)
+            if neg_verbs and find_prohibited_commit_hit(elements, act["pixel_coordinate"], neg_verbs) is not None:
+                return {
+                    "stop": True,
+                    "reason": f"negative_commit_blocked:{'/'.join(sorted(neg_verbs))}",
+                    "raw_response": completion.text,
+                    "action": act,
+                }
 
         # Confirmation hook for ask_user and destructive/commit actions
         if kind == "ask_user":

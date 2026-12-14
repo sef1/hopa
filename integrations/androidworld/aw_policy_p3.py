@@ -19,8 +19,9 @@ class PolicyState:
     def __init__(self):
         self.sigs, self.scrolled_on, self.typed_any, self.last_tap_label, self.coverage = [], set(), False, "", []
         self.relaunched_empty = False; self.last_action_kind = ""  # p2: kind of the last executed action (policy-visible)
+        self.allow_stuck_finish = True
 
-def rank_scores(req, st, nodes, ranker, max_steps, app_goal, n_elements=None, obs_invalid=False, allow_commit=True):
+def rank_scores(req, st, nodes, ranker, max_steps, app_goal, n_elements=None, obs_invalid=False, allow_commit=True, allow_stuck_finish=None):
     """nodes: {ref: dict(text,node_text,scrollable,interactable)}; ranker(texts)->scores; returns scores list."""
     cands = req["candidates"]; kinds = [c["kind"] for c in cands]; step = req["step"]
     scores = [NEG] * len(cands)
@@ -32,15 +33,22 @@ def rank_scores(req, st, nodes, ranker, max_steps, app_goal, n_elements=None, ob
     def setk(kind, ref=None, val=1.0):
         for k, c in enumerate(cands):
             if c["kind"] == kind and (ref is None or c.get("id") == ref): scores[k] = val
+    if allow_stuck_finish is None:
+        allow_stuck_finish = getattr(st, "allow_stuck_finish", True)
     sig = st.sigs[-1] if st.sigs else None
     stuck = len(st.sigs) >= 3 and len(set(st.sigs[-3:])) == 1
     commit = allow_commit and st.typed_any and st.last_action_kind == "tap" and bool(COMMIT.match(st.last_tap_label or ""))  # p2: the LAST action must be the commit tap
     if obs_invalid:  # observation not consistent with the foreground after the wait cap: never let the scorer act on it
         st.coverage[-1]["stop"] = "observation_invalid"; st.coverage[-1]["infra_failure"] = True
         setk("finish", val=1e10); return scores
-    if step >= max_steps - 1 or stuck or commit:
-        st.coverage[-1]["stop"] = "cap" if step >= max_steps - 1 else ("no_change" if stuck else "commit")
+    if step >= max_steps - 1 or commit:
+        st.coverage[-1]["stop"] = "cap" if step >= max_steps - 1 else "commit"
         setk("finish", val=1e9); return scores
+    if stuck:
+        st.coverage[-1]["stuck"] = True
+        if allow_stuck_finish:
+            st.coverage[-1]["stop"] = "no_change"
+            setk("finish", val=1e9); return scores
     if step == 0 and app_goal:
         setk("open_app", val=1e8); return scores
     if n_elements == 0:  # empty accessibility tree after the observe retries: never press back (it leaves the app)

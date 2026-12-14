@@ -69,6 +69,8 @@ class ScreenSourceDevice(
 
     override suspend fun pressHome() = device().pressHome()
 
+    override suspend fun pressKey(key: String) = device().pressKey(key)
+
     override suspend fun launch(packageName: String) = device().launch(packageName)
 
     override suspend fun stop(packageName: String) = device().stop(packageName)

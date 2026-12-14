@@ -1,6 +1,7 @@
 package com.hopa.agent.decision.vlm
 
 import com.hopa.agent.decision.Decision
+import com.hopa.contracts.ports.InstalledApp
 import com.hopa.contracts.wire.ActionKind
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
@@ -23,6 +24,9 @@ class MaiUiParserAndMapperTest {
             ) to MaiUiActionType.DRAG,
             wrap("""{"action":"open","text":"Settings"}""") to MaiUiActionType.OPEN,
             wrap("""{"action":"system_button","button":"back"}""") to MaiUiActionType.SYSTEM_BUTTON,
+            wrap("""{"action":"system_button","button":"home"}""") to MaiUiActionType.SYSTEM_BUTTON,
+            wrap("""{"action":"system_button","button":"menu"}""") to MaiUiActionType.SYSTEM_BUTTON,
+            wrap("""{"action":"system_button","button":"enter"}""") to MaiUiActionType.SYSTEM_BUTTON,
             wrap("""{"action":"wait"}""") to MaiUiActionType.WAIT,
             wrap("""{"action":"ask_user","text":"Which date?"}""") to MaiUiActionType.ASK_USER,
             wrap("""{"action":"answer","text":"Wi-Fi is off."}""") to MaiUiActionType.ANSWER,
@@ -174,5 +178,57 @@ class MaiUiParserAndMapperTest {
             mmprojGgufPath = "/models/MAI-UI-2B.mmproj-f16.gguf",
         )
         assertEquals(null, goodF16.validateMmprojPrecision())
+    }
+
+    @Test
+    fun maps_system_button_enter_menu_back_home_to_actions_and_gates_unknown() {
+        val geometry = DisplayGeometry(width = 1080, height = 2400)
+
+        for (btn in listOf("enter", "menu")) {
+            val raw = """<thinking>press $btn</thinking>""" +
+                """<tool_call>{"name":"mobile_use","arguments":""" +
+                """{"action":"system_button","button":"$btn"}}</tool_call>"""
+            val parsed = MaiUiOutputParser.parse(raw)
+            val adapted = MaiUiActionAdapter.toDecision(parsed, geometry)
+            assertFalse(adapted.requiresConfirmation)
+            assertEquals(null, adapted.unsupportedReason)
+            assertTrue(adapted.decision is Decision.Act)
+            val act = (adapted.decision as Decision.Act).action
+            assertEquals(ActionKind.UI_KEY.wire, act.kind)
+            assertEquals(btn, act.text)
+        }
+
+        val back = MaiUiActionAdapter.toDecision(
+            MaiUiParsedResponse("back", MaiUiAction(MaiUiActionType.SYSTEM_BUTTON, button = "back")),
+            geometry,
+        )
+        assertEquals(ActionKind.UI_BACK.wire, (back.decision as Decision.Act).action.kind)
+
+        val home = MaiUiActionAdapter.toDecision(
+            MaiUiParsedResponse("home", MaiUiAction(MaiUiActionType.SYSTEM_BUTTON, button = "home")),
+            geometry,
+        )
+        assertEquals(ActionKind.UI_HOME.wire, (home.decision as Decision.Act).action.kind)
+
+        val unknown = MaiUiActionAdapter.toDecision(
+            MaiUiParsedResponse("power", MaiUiAction(MaiUiActionType.SYSTEM_BUTTON, button = "power")),
+            geometry,
+        )
+        assertTrue(unknown.decision is Decision.Ask)
+        assertTrue(unknown.requiresConfirmation)
+        assertEquals("unsupported system_button: power", unknown.unsupportedReason)
+    }
+
+    @Test
+    fun resolve_package_name_matches_package_and_non_blank_labels() {
+        val apps = listOf(
+            InstalledApp("com.android.empty", ""),
+            InstalledApp("com.android.settings", "Settings"),
+            InstalledApp("net.gsantner.markor", "Markor"),
+        )
+        assertEquals("com.android.settings", MaiUiActionAdapter.resolvePackageName("Settings", apps))
+        assertEquals("com.android.settings", MaiUiActionAdapter.resolvePackageName("com.android.settings", apps))
+        assertEquals("net.gsantner.markor", MaiUiActionAdapter.resolvePackageName("markor notes", apps))
+        assertEquals("UnknownApp", MaiUiActionAdapter.resolvePackageName("UnknownApp", apps))
     }
 }
