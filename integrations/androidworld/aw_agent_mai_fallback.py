@@ -9,6 +9,7 @@ import sys
 from typing import Any, Optional
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import answer_forward
 import aw_agent_p6 as p6
 import hopa_rpc
 from mai_ui_client import MaiUiCompletion, MaiUiOpenAiClient, MaiUiServerClient
@@ -307,6 +308,17 @@ class HopaAWAgentWithMaiFallback(p6.HopaAWAgentP6):
             confidence_threshold=self.mai_config.confidence_threshold,
             min_margin=self.mai_config.min_margin,
         )
+        # Forward a VLM answer into the env's interaction_cache: AndroidWorld's
+        # information-retrieval / QA graders read env.interaction_cache, which is only
+        # set by execute_action(JSONAction(action_type="answer", text=...)). Without this,
+        # every answer task scores 0.0 even when the VLM emits the right answer.
+        ans = answer_forward.answer_to_forward(r.get("done"))
+        if ans:
+            try:
+                from android_world.env import json_action
+                self.env.execute_action(json_action.JSONAction(action_type=json_action.ANSWER, text=ans))
+            except Exception:
+                pass
         if os.environ.get("HOPA_TIMING") == "1":
             mm = sum(x.get("total_runtime_ms", 0.0) for x in self.telemetry_logger.records if x.get("model_role") == "primary_scorer")
             vlm = sum(x.get("total_runtime_ms", 0.0) for x in self.telemetry_logger.records if x.get("model_role") == "fallback_vlm")
