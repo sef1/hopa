@@ -175,6 +175,23 @@ Safety notes
 - The ranker is not validated for unattended or safety-sensitive control. Watch the screen, and keep a finger on the power button.
 - Step cap: use `max_steps` (we used 15) and a wall-clock limit around the whole run; the agent also stops on its own repeat guard.
 
+## Information-retrieval (answer) tasks
+
+AndroidWorld's ~25 information-retrieval tasks (`Notes*`, `SimpleCalendar*` queries, `Tasks*`, `SportsTracker*`) are
+graded from `env.interaction_cache`, not app state. The agent answers them through MAI-UI-2B:
+
+- `query_goal.is_query_goal` classifies a read-only query goal (`What/When/How many/Is/Are/Do/Does/Did ...` or
+  `answer with / express your answer`).
+- On such a goal the agent opens the app with mmbert (step 0), then routes every later step to MAI-UI-2B, which
+  navigates with a query-specific system prompt and emits `{"action": "answer", "text": ...}`.
+- If the VLM never emits an answer (it often loops on navigation), `MaiUiFallbackController.answer_query` does one
+  screenshot QA call on the final screen at episode end.
+- `answer_forward.answer_to_forward` forwards the resulting non-empty, non-status answer into `env.interaction_cache`,
+  skipping the `MAI-UI-2B repeated...` / `Stopped: ...` / `step limit` status prose.
+
+Live result (13 IR tasks sampled): **5 pass / 8 fail (~38%)**. The plumbing is complete; the residual failures are the
+4-bit MAI-UI-2B reading/counting accuracy on multi-item screens (e.g. counting to-dos, comparing events), not routing.
+
 ## Known limits
 
 - 68.1% is offline top-1 on one validation split. Live success on AndroidWorld is much lower; we have not yet run a broad set and will publish it with sample sizes.
