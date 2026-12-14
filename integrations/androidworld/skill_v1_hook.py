@@ -95,6 +95,41 @@ def enabled(env=None):
     return (env if env is not None else os.environ).get("HOPA_SKILLS_V1") == "1"
 
 
+def _enrich_rows_from_forest(forest_ctx, rows):
+    """Attach pkg/rid from forest_ctx onto a shallow copy of rows when missing, so
+    soft-keyboard detection sees IME window/package/resource-id metadata."""
+    if forest_ctx is None or not rows:
+        return rows
+    by_uid = {}
+    for w in getattr(forest_ctx, "windows", ()) or ():
+        win_type = getattr(w, "window_type", None)
+        tree = getattr(w, "tree", None)
+        for n in getattr(tree, "nodes", ()) or ():
+            uid = getattr(n, "unique_id", None)
+            if uid is None:
+                continue
+            by_uid[uid] = (
+                getattr(n, "package_name", None) or ("inputmethod" if win_type == 2 else None),
+                getattr(n, "view_id_resource_name", None),
+            )
+    if not by_uid:
+        return rows
+    out = []
+    for r in rows:
+        uid = r.get("uid")
+        if uid in by_uid and (r.get("pkg") is None or r.get("rid") is None):
+            pkg, rid = by_uid[uid]
+            nr = dict(r)
+            if nr.get("pkg") is None and pkg is not None:
+                nr["pkg"] = pkg
+            if nr.get("rid") is None and rid is not None:
+                nr["rid"] = rid
+            out.append(nr)
+        else:
+            out.append(r)
+    return out
+
+
 def v1_hook(goal, req, scores, rows, forest_ctx, tracker, sig, scrolls_used, toggle_status="non_toggle", env=None, foreground=None):
     """-> (scores, record). toggle_status: p4_set_toggle.parse_goal(goal)['status']."""
     if not enabled(env):
@@ -102,7 +137,8 @@ def v1_hook(goal, req, scores, rows, forest_ctx, tracker, sig, scrolls_used, tog
     if toggle_status != "non_toggle":
         return scores, dict(status="inactive:toggle_goal_owned_by_skill_v0")
     dialog = dialog_texts_from_forest(forest_ctx, rows) if forest_ctx is not None else []
-    dec = v1.decide_v1(goal, req["candidates"], rows, dialog, tracker, sig, scrolls_used=scrolls_used, foreground=foreground)
+    enriched_rows = _enrich_rows_from_forest(forest_ctx, rows)
+    dec = v1.decide_v1(goal, req["candidates"], enriched_rows, dialog, tracker, sig, scrolls_used=scrolls_used, foreground=foreground)
     # Apply the NEG vetoes first so the confidence check below scores the SAME
     # post-veto distribution that ScorerConfidence.assess will (a top node that v1 is
     # about to veto must not inflate the confidence).

@@ -67,10 +67,13 @@ $env:HOPA_MAI_UI_SERVER = "$REPO\integrations\androidworld\mai_ui_server\build\m
 $env:HOPA_MAI_UI_LLM_GGUF = "$REPO\integrations\androidworld\build\models\mai-ui-2b\MAI-UI-2B.Q4_K_M.gguf"
 $env:HOPA_MAI_UI_MMPROJ_GGUF = "$REPO\integrations\androidworld\build\models\mai-ui-2b\MAI-UI-2B.mmproj-Q8_0.gguf"
 
-# Optional speed / window / telemetry knobs
+# Optional speed / window / telemetry knobs (defaults shown)
 $env:HOPA_MAI_UI_GPU_LAYERS = "99"      # 0 = CPU, 99 = full Vulkan offload
-$env:HOPA_MAI_UI_HISTORY_IMAGES = "1"   # 1..3 screenshots in VLM sliding window
-$env:HOPA_MAI_UI_MAX_PIXELS = "262144"  # 256*32*32 (fast); 524288 or 786432 for higher res
+$env:HOPA_MAI_UI_CTX = "6144"           # context window tokens (default: 6144)
+$env:HOPA_MAI_UI_MAX_TOKENS = "512"     # max decode tokens per VLM call (default: 512)
+$env:HOPA_MAI_UI_HISTORY_IMAGES = "1"   # 1..3 screenshots in VLM sliding window (default: 1)
+$env:HOPA_MAI_UI_MAX_PIXELS = "524288"  # 512*32*32 navigation default (262144 fast, 786432 high-res)
+$env:HOPA_MAI_UI_QA_MAX_PIXELS = "786432"  # 768*32*32 QA/OCR default for answer_query
 $env:HOPA_TELEMETRY_LOG = "$REPO\integrations\androidworld\build\telemetry.jsonl"
 ```
 

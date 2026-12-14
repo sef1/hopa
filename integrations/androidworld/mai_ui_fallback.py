@@ -45,16 +45,17 @@ class MaiUiConfig:
     model_name: str = "MAI-UI-2B"
     quantization: str = "Q4_K_M"
     threads: int = 4
-    context_size: int = 4096
+    context_size: int = 6144
     gpu_layers: int = 0
     temperature: float = 0.0
     top_p: float = 0.8
     top_k: int = 20
-    max_tokens: int = 384
+    max_tokens: int = 512
     preload: bool = False
-    max_history_images: int = 2
+    max_history_images: int = 1
     min_image_pixels: int = 256 * 32 * 32
-    max_image_pixels: int = 768 * 32 * 32
+    max_image_pixels: int = 512 * 32 * 32
+    qa_max_image_pixels: int = 768 * 32 * 32
     patch_align: int = 32
     confidence_threshold: float = 0.30
     min_margin: float = 0.10
@@ -74,15 +75,16 @@ class MaiUiConfig:
             model_name=env.get("HOPA_MAI_UI_MODEL_NAME", "MAI-UI-2B"),
             quantization=env.get("HOPA_MAI_UI_QUANTIZATION", "Q4_K_M"),
             threads=int(env.get("HOPA_MAI_UI_THREADS", "4")),
-            context_size=int(env.get("HOPA_MAI_UI_CTX", "4096")),
+            context_size=int(env.get("HOPA_MAI_UI_CTX", "6144")),
             gpu_layers=int(env.get("HOPA_MAI_UI_GPU_LAYERS", "0")),
             temperature=float(env.get("HOPA_MAI_UI_TEMPERATURE", "0.0")),
             top_p=float(env.get("HOPA_MAI_UI_TOP_P", "0.8")),
             top_k=int(env.get("HOPA_MAI_UI_TOP_K", "20")),
-            max_tokens=int(env.get("HOPA_MAI_UI_MAX_TOKENS", "384")),
+            max_tokens=int(env.get("HOPA_MAI_UI_MAX_TOKENS", "512")),
             preload=env.get("HOPA_MAI_UI_PRELOAD", "0") == "1",
-            max_history_images=max(1, min(3, int(env.get("HOPA_MAI_UI_HISTORY_IMAGES", "2")))),
-            max_image_pixels=int(env.get("HOPA_MAI_UI_MAX_PIXELS", str(768 * 32 * 32))),
+            max_history_images=max(1, min(3, int(env.get("HOPA_MAI_UI_HISTORY_IMAGES", "1")))),
+            max_image_pixels=int(env.get("HOPA_MAI_UI_MAX_PIXELS", str(512 * 32 * 32))),
+            qa_max_image_pixels=int(env.get("HOPA_MAI_UI_QA_MAX_PIXELS", str(768 * 32 * 32))),
             confidence_threshold=float(env.get("HOPA_MAI_UI_CONFIDENCE_THRESHOLD", "0.30")),
             min_margin=float(env.get("HOPA_MAI_UI_MIN_MARGIN", "0.10")),
             max_steps=int(env.get("HOPA_MAI_UI_MAX_STEPS", "15")),
@@ -179,7 +181,11 @@ def compute_tile_target(
     return ow, oh
 
 
-def preprocess_screenshot(image_bytes: bytes, config: MaiUiConfig) -> Tuple[str, float, Tuple[int, int], Tuple[int, int]]:
+def preprocess_screenshot(
+    image_bytes: bytes,
+    config: MaiUiConfig,
+    max_pixels: Optional[int] = None,
+) -> Tuple[str, float, Tuple[int, int], Tuple[int, int]]:
     """Downscale screenshot to tile budget when Pillow is available; returns (b64, ms, orig, scaled)."""
     t0 = time.perf_counter()
     try:
@@ -188,10 +194,11 @@ def preprocess_screenshot(image_bytes: bytes, config: MaiUiConfig) -> Tuple[str,
         with Image.open(io.BytesIO(image_bytes)) as img:
             rgb = img.convert("RGB")
             orig = rgb.size
+            budget = config.max_image_pixels if max_pixels is None else max_pixels
             target = compute_tile_target(
                 orig[0], orig[1],
                 min_pixels=config.min_image_pixels,
-                max_pixels=config.max_image_pixels,
+                max_pixels=budget,
                 patch_align=config.patch_align,
             )
             if target != orig:
@@ -426,10 +433,166 @@ def _el_is_focused(el: Any) -> bool:
     return bool(el.get("focused", False)) if _el_is_dict(el) else bool(getattr(el, "is_focused", False))
 
 
-def _el_label(el: Any) -> str:
+def _el_is_checked(el: Any) -> bool:
+    return bool(el.get("checked", False)) if _el_is_dict(el) else bool(getattr(el, "is_checked", False))
+
+
+def _el_is_scrollable(el: Any) -> bool:
+    return bool(el.get("scrollable", False)) if _el_is_dict(el) else bool(getattr(el, "is_scrollable", False))
+
+
+def _el_class_short(el: Any) -> str:
+    raw = str((el.get("class_name") or el.get("type") or "") if _el_is_dict(el) else (getattr(el, "class_name", None) or ""))
+    short = raw.rsplit(".", 1)[-1].strip()
+    return short or "View"
+
+
+def _el_text_desc_hint(el: Any) -> Tuple[str, str, str]:
     if _el_is_dict(el):
-        return " ".join(str(x) for x in (el.get("text"), el.get("description"), el.get("content_description")) if x)
-    return " ".join(str(x) for x in (getattr(el, "text", None), getattr(el, "content_description", None)) if x)
+        text = el.get("text")
+        desc = el.get("description") or el.get("content_description")
+        hint = el.get("hint") or el.get("hint_text")
+    else:
+        text = getattr(el, "text", None)
+        desc = getattr(el, "content_description", None)
+        hint = getattr(el, "hint_text", None)
+    clean = lambda v: " ".join(str(v).split()) if v else ""
+    return clean(text), clean(desc), clean(hint)
+
+
+def _el_label(el: Any) -> str:
+    text, desc, _ = _el_text_desc_hint(el)
+    return " ".join(x for x in (text, desc) if x)
+
+
+def format_a11y_tree(
+    elements: Optional[List[Any]],
+    width: int,
+    height: int,
+    max_chars: int = 1500,
+) -> str:
+    """Format visible UI elements into compact normalized [0-999] lines within `max_chars`."""
+    if not elements or max_chars <= 0:
+        return ""
+    lines: List[str] = []
+    total = 0
+    has_dims = width > 0 and height > 0
+    x_denom = max(1, width - 1)
+    y_denom = max(1, height - 1)
+    for idx, el in enumerate(elements):
+        if not _el_is_visible(el):
+            continue
+        bounds = _el_bounds(el)
+        if bounds is not None and (bounds[2] <= bounds[0] or bounds[3] <= bounds[1]):
+            continue
+        text, desc, hint = _el_text_desc_hint(el)
+        flags: List[str] = []
+        if _el_is_checked(el):
+            flags.append("checked")
+        if _el_is_editable(el):
+            flags.append("editable")
+        if _el_is_scrollable(el):
+            flags.append("scrollable")
+        if not text and not desc and not hint and not flags:
+            continue
+
+        ref = (el.get("ref") if _el_is_dict(el) else getattr(el, "ref", None)) or f"i{idx}"
+        cls = _el_class_short(el)
+        coord_part = ""
+        if bounds is not None and has_dims:
+            cx = (bounds[0] + bounds[2]) / 2.0
+            cy = (bounds[1] + bounds[3]) / 2.0
+            nx = max(0, min(SCALE_MAX, int(round(cx * SCALE_MAX / x_denom))))
+            ny = max(0, min(SCALE_MAX, int(round(cy * SCALE_MAX / y_denom))))
+            coord_part = f" ({nx},{ny})"
+
+        if text and desc and text != desc:
+            label_part = f"{text} | {desc}"
+        else:
+            label_part = text or desc or hint
+
+        line = f"[{ref}]{coord_part} {cls}"
+        if label_part:
+            line += f": {label_part}"
+        if flags:
+            line += f" [{'/'.join(flags)}]"
+
+        sep = 1 if lines else 0
+        if total + sep + len(line) > max_chars:
+            if not lines:
+                return line[:max_chars]
+            break
+        lines.append(line)
+        total += sep + len(line)
+    return "\n".join(lines)
+
+
+def _infer_swipe_direction(act: Dict[str, Any]) -> str:
+    explicit = act.get("direction")
+    if explicit:
+        return str(explicit)
+    x1, y1 = act.get("x1"), act.get("y1")
+    x2, y2 = act.get("x2"), act.get("y2")
+    if all(v is not None for v in (x1, y1, x2, y2)):
+        dx = float(x2) - float(x1)
+        dy = float(y2) - float(y1)
+        if abs(dy) >= abs(dx):
+            return "down" if dy >= 0 else "up"
+        return "right" if dx >= 0 else "left"
+    return ""
+
+
+def format_prior_actions(
+    prior: Optional[List[Dict[str, Any]]],
+    last_tap: Optional[str] = None,
+    limit: int = 6,
+) -> str:
+    """Format the latest `limit` executed actions (mmbert + VLM) as compact history lines."""
+    if not prior or limit <= 0:
+        return ""
+    total_len = len(prior)
+    tail = list(prior)[-limit:]
+    start_num = total_len - len(tail) + 1
+    lines: List[str] = []
+    tap_label = " ".join(str(last_tap).split()) if last_tap else ""
+    for offset, act in enumerate(tail):
+        step_num = start_num + offset
+        is_last = offset == len(tail) - 1
+        if not isinstance(act, dict):
+            lines.append(f"{step_num}. {act}")
+            continue
+        atype = str(act.get("action_type") or act.get("action") or "unknown")
+        if atype in ("click", "tap", "double_tap", "long_press"):
+            x, y = act.get("x"), act.get("y")
+            coord = f"({int(x)},{int(y)})" if x is not None and y is not None else ""
+            lbl = act.get("label") or (tap_label if is_last else "")
+            lbl_part = f" '{lbl}'" if lbl else ""
+            lines.append(f"{step_num}. {atype}{coord}{lbl_part}")
+        elif atype == "input_text":
+            txt = str(act.get("text") or "")
+            if len(txt) > 80:
+                txt = txt[:77] + "..."
+            lines.append(f"{step_num}. type({txt!r})")
+        elif atype == "swipe":
+            direction = _infer_swipe_direction(act)
+            x1, y1, x2, y2 = act.get("x1"), act.get("y1"), act.get("x2"), act.get("y2")
+            coords = f" ({int(x1)},{int(y1)}->{int(x2)},{int(y2)})" if all(v is not None for v in (x1, y1, x2, y2)) else ""
+            dir_part = f" {direction}" if direction else ""
+            lbl_part = f" '{tap_label}'" if is_last and tap_label else ""
+            lines.append(f"{step_num}. swipe{dir_part}{coords}{lbl_part}")
+        elif atype == "open_app":
+            app = act.get("app_name") or act.get("app") or ""
+            lines.append(f"{step_num}. open_app({app!r})")
+        elif atype == "navigate_back":
+            lines.append(f"{step_num}. back")
+        elif atype == "navigate_home":
+            lines.append(f"{step_num}. home")
+        elif atype in ("keyboard_enter", "press_key"):
+            key = act.get("key") or ("enter" if atype == "keyboard_enter" else "")
+            lines.append(f"{step_num}. key({key})")
+        else:
+            lines.append(f"{step_num}. {atype}")
+    return "\n".join(lines)
 
 
 def select_type_target_ref(
@@ -472,18 +635,18 @@ def select_type_target_ref(
     return None
 
 
-def find_prohibited_commit_hit(
+def _top_element_label_at_point(
     elements: Optional[List[Any]],
     pixel_coordinate: Optional[List[int]],
-    verbs: set,
+    skip_editable: bool = True,
 ) -> Optional[str]:
-    """Return the matched label if `pixel_coordinate` hits a non-editable control matching `verbs`."""
-    if not elements or not pixel_coordinate or len(pixel_coordinate) != 2 or not verbs:
+    """Return the label of the smallest visible element containing `pixel_coordinate`."""
+    if not elements or not pixel_coordinate or len(pixel_coordinate) != 2:
         return None
     px, py = int(pixel_coordinate[0]), int(pixel_coordinate[1])
     hits: List[Tuple[int, str]] = []
     for el in elements:
-        if _el_is_editable(el) or not _el_is_visible(el):
+        if (skip_editable and _el_is_editable(el)) or not _el_is_visible(el):
             continue
         b = _el_bounds(el)
         if b is None or not (b[0] <= px <= b[2] and b[1] <= py <= b[3]):
@@ -495,8 +658,19 @@ def find_prohibited_commit_hit(
     if not hits:
         return None
     hits.sort(key=lambda t: t[0])
-    top_lab = hits[0][1]
-    return top_lab if skill_v1.matches_prohibited_commit(top_lab, verbs) else None
+    return hits[0][1]
+
+
+def find_prohibited_commit_hit(
+    elements: Optional[List[Any]],
+    pixel_coordinate: Optional[List[int]],
+    verbs: set,
+) -> Optional[str]:
+    """Return the matched label if `pixel_coordinate` hits a non-editable control matching `verbs`."""
+    if not verbs:
+        return None
+    top_lab = _top_element_label_at_point(elements, pixel_coordinate, skip_editable=True)
+    return top_lab if (top_lab and skill_v1.matches_prohibited_commit(top_lab, verbs)) else None
 
 
 @dataclass
@@ -534,6 +708,8 @@ class MaiUiFallbackController:
         goal: str,
         screenshot_bytes: bytes,
         step: int = 0,
+        qa_screen_text: str = "",
+        prior_actions_text: str = "",
     ) -> str:
         """Single screenshot QA call: answer the goal's question from the current screen.
 
@@ -543,12 +719,23 @@ class MaiUiFallbackController:
         extracting a concise answer."""
         if self.vlm_client is None or not screenshot_bytes:
             return ""
-        shot_b64, pre_ms, _, _ = preprocess_screenshot(screenshot_bytes, self.config)
+        shot_b64, pre_ms, _, _ = preprocess_screenshot(
+            screenshot_bytes,
+            self.config,
+            max_pixels=self.config.qa_max_image_pixels,
+        )
         messages = [
             {"role": "system", "content": QA_SYSTEM_PROMPT},
             {"role": "user", "content": goal},
             {"role": "user", "content": "<__media__>"},
         ]
+        ctx_parts: List[str] = []
+        if prior_actions_text:
+            ctx_parts.append(f"Recent actions:\n{prior_actions_text}")
+        if qa_screen_text:
+            ctx_parts.append(f"Visible UI elements:\n{qa_screen_text}")
+        if ctx_parts:
+            messages.append({"role": "user", "content": "\n\n".join(ctx_parts)})
         images = [shot_b64]
 
         def _invoke():
@@ -620,6 +807,10 @@ class MaiUiFallbackController:
         current_b64: str,
         available_apps: Optional[List[str]] = None,
         query: bool = False,
+        screen_text: str = "",
+        prior_actions_text: str = "",
+        fallback_reason: str = "",
+        clipboard_text: str = "",
     ) -> Tuple[List[Dict[str, str]], List[str]]:
         window = max(1, min(3, self.config.max_history_images))
         prior_imgs = window - 1
@@ -643,6 +834,17 @@ class MaiUiFallbackController:
         if current_b64:
             images.append(current_b64)
             messages.append({"role": "user", "content": "<__media__>"})
+        ctx_parts: List[str] = []
+        if fallback_reason:
+            ctx_parts.append(f"Fallback reason: {fallback_reason}")
+        if clipboard_text:
+            ctx_parts.append(f"Clipboard content: {clipboard_text}")
+        if prior_actions_text:
+            ctx_parts.append(f"Prior actions:\n{prior_actions_text}")
+        if screen_text:
+            ctx_parts.append(f"Visible UI elements (0-999 normalized):\n{screen_text}")
+        if ctx_parts:
+            messages.append({"role": "user", "content": "\n\n".join(ctx_parts)})
         return messages, images
 
     def decide(
@@ -661,6 +863,10 @@ class MaiUiFallbackController:
         screen_text: str = "",
         query: bool = False,
         elements: Optional[List[Any]] = None,
+        prior_actions: Optional[List[Dict[str, Any]]] = None,
+        prior_actions_text: str = "",
+        last_tap: Optional[str] = None,
+        clipboard_text: str = "",
     ) -> Dict[str, Any]:
         if step >= self.config.max_steps:
             return {
@@ -670,8 +876,23 @@ class MaiUiFallbackController:
                 "action": {"action": "terminate", "status": "fail"},
             }
 
+        a11y_text = screen_text or (
+            format_a11y_tree(elements, screen_width, screen_height) if elements is not None else ""
+        )
+        prior_text = prior_actions_text or (
+            format_prior_actions(prior_actions, last_tap=last_tap) if prior_actions else ""
+        )
         shot_b64, pre_ms, _, _ = preprocess_screenshot(screenshot_bytes, self.config)
-        messages, images = self.build_messages(goal, shot_b64, available_apps=available_apps, query=query)
+        messages, images = self.build_messages(
+            goal,
+            shot_b64,
+            available_apps=available_apps,
+            query=query,
+            screen_text=a11y_text,
+            prior_actions_text=prior_text,
+            fallback_reason=fallback_reason,
+            clipboard_text=clipboard_text,
+        )
 
         def _invoke():
             return self.vlm_client.complete(
@@ -757,7 +978,15 @@ class MaiUiFallbackController:
                     "action": act,
                 }
         else:
-            haystack = f"{parsed['thinking']} {act.get('text', '')} {screen_text}".lower()
+            if elements is not None:
+                target_label = (
+                    _top_element_label_at_point(elements, act.get("pixel_coordinate"), skip_editable=False)
+                    if kind in ("click", "long_press") and act.get("pixel_coordinate")
+                    else None
+                ) or ""
+                haystack = f"{parsed['thinking']} {act.get('text', '')} {target_label}".lower()
+            else:
+                haystack = f"{parsed['thinking']} {act.get('text', '')} {screen_text}".lower()
             matched = next((kw for kw in DESTRUCTIVE_KEYWORDS if re.search(rf"\b{re.escape(kw)}\b", haystack)), None)
             if matched is not None:
                 approved = self.confirmation_hook(act, matched) if self.confirmation_hook else False

@@ -16,6 +16,21 @@ from run_task import (
 )
 
 
+def classify_result(is_successful):
+    """Map AndroidWorld `is_successful` score into PASS (>=1.0), PARTIAL (0<s<1), or FAIL."""
+    if isinstance(is_successful, bool):
+        return "PASS" if is_successful else "FAIL"
+    try:
+        score = float(is_successful)
+    except (TypeError, ValueError):
+        return "FAIL"
+    if score >= 1.0:
+        return "PASS"
+    if score > 0.0:
+        return "PARTIAL"
+    return "FAIL"
+
+
 def build_arg_parser():
     ap = argparse.ArgumentParser()
     ap.add_argument("--tasks", required=True, help="comma-separated task names")
@@ -46,8 +61,10 @@ def main(argv=None):
     print(header, flush=True)
     print("-" * len(header), flush=True)
 
+    counts = {"PASS": 0, "PARTIAL": 0, "FAIL": 0, "ERROR": 0, "SKIP": 0}
     for task_name in tasks:
         if task_name not in reg:
+            counts["SKIP"] += 1
             print("%-32s %8s %10s %7s %s" % (task_name, "SKIP", "-", "-", "not in registry"), flush=True)
             continue
         t0 = time.time()
@@ -66,6 +83,8 @@ def main(argv=None):
             # res is a list of per-task result dicts
             r = res[0] if isinstance(res, list) and res else res
             ok = r.get("is_successful")
+            status = classify_result(ok)
+            counts[status] += 1
             rt = r.get("run_time")
             # count vlm fallback + param-extractor calls from this task's telemetry only
             recs = telemetry.records[start_idx:] if telemetry else []
@@ -79,15 +98,21 @@ def main(argv=None):
                     steps = len(ep[0].get("steps", []))
             except Exception:
                 steps = None
-            print("%-32s %8s %10.2fs %7s %s" % (task_name, "PASS" if ok else "FAIL", rt if rt is not None else wall, steps if steps is not None else "-", "%d/%d" % (vlm, pe)), flush=True)
+            print("%-32s %8s %10.2fs %7s %s" % (task_name, status, rt if rt is not None else wall, steps if steps is not None else "-", "%d/%d" % (vlm, pe)), flush=True)
         except Exception as e:
+            counts["ERROR"] += 1
             print("%-32s %8s %10s %7s %s  (%s)" % (task_name, "ERROR", "%.2fs" % (time.time()-t0), "-", "-", str(e)[:60]), flush=True)
 
     try:
         agent.close()
     except Exception:
         pass
-    print("=== done ===", flush=True)
+    ran = counts["PASS"] + counts["PARTIAL"] + counts["FAIL"] + counts["ERROR"]
+    print(
+        "=== done: %d/%d PASS (%d PARTIAL, %d FAIL, %d ERROR) ==="
+        % (counts["PASS"], ran, counts["PARTIAL"], counts["FAIL"], counts["ERROR"]),
+        flush=True,
+    )
 
 
 if __name__ == "__main__":

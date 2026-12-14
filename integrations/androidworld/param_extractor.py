@@ -8,28 +8,32 @@ episode, and feeds them into `goal_rules.value_for_field`, `form_guard`, and the
 """
 from __future__ import annotations
 
+import datetime
 import json
 import re
+import unicodedata
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 _THINK_RE = re.compile(r"<think(?:ing)?>.*?</think(?:ing)?>", re.IGNORECASE | re.DOTALL)
 _FENCE_RE = re.compile(r"^```(?:json)?\s*|\s*```$", re.IGNORECASE)
 _TRAILING_COMMA_RE = re.compile(r",\s*([}\]])")
 _NON_ALNUM_RE = re.compile(r"[^a-z0-9]+")
+_CAMEL_RE = re.compile(r"([a-z0-9])([A-Z])")
 
 _SYSTEM_EXTRACT = (
-    "Extract ALL literal text inputs from the user goal for an Android app form. "
+    "Extract ALL inputs from the user goal (and any provided context) for an Android app form. "
     "Return ONLY a compact flat JSON object mapping short snake_case slot names "
-    "(e.g. filename, body, recipient, message, first_name, last_name, phone, email, "
-    "title, description) to the exact substring values to type. "
-    "Never include empty strings or values not present in the goal."
+    "(e.g. filename, body, recipient, message, first_name, last_name, phone, phone_label, "
+    "email, title, description, category, servings, prep_time, ingredients, directions, "
+    "date, start_time, end_time, duration, repeat, amount, currency, source, url, notes) "
+    "to the value to enter (literal substring, or normalized YYYY-MM-DD date / HH:MM time / "
+    "minutes duration / label). Never include empty strings or ungrounded values."
 )
 
 _SYSTEM_MAP_FIELDS = (
-    "Match visible Android input field labels to the exact literal values to type "
-    "from the user goal. Reply with ONLY a compact flat JSON object mapping the "
-    "matching field label strings verbatim to their exact values. Omit fields with "
-    "no matching value."
+    "Match visible Android input field labels to the exact values to enter from the user goal "
+    "(and any provided context). Reply with ONLY a compact flat JSON object mapping the "
+    "matching field label strings verbatim to their values. Omit fields with no matching value."
 )
 
 # Generic semantic synonyms connecting LLM slot names and Android field labels
@@ -37,18 +41,39 @@ _SYSTEM_MAP_FIELDS = (
 _SYNONYM_GROUPS: Tuple[Tuple[str, ...], ...] = (
     ("first", "given", "fname"),
     ("last", "family", "surname", "lname"),
-    ("name", "filename", "file", "folder", "title", "subject", "label", "heading"),
+    ("name", "filename", "file", "folder", "title", "subject", "heading"),
     ("body", "content", "text", "message", "msg", "editor", "highlighting", "description", "desc", "details", "comment"),
     ("phone", "number", "mobile", "tel", "recipient", "contact"),
     ("email", "mail"),
     ("location", "address", "place"),
     ("search", "query", "find"),
-    ("amount", "price", "cost"),
+    ("amount", "price", "cost", "total"),
+    ("currency", "curr"),
+    ("category", "categories", "group", "tag"),
+    ("servings", "serving", "portions", "portion", "yield"),
+    ("ingredients", "ingredient"),
+    ("directions", "direction", "instructions", "instruction", "steps", "method"),
+    ("preparation", "prep"),
+    ("date", "day"),
+    ("start", "starts", "begin", "begins"),
+    ("end", "ends", "until"),
+    ("time", "hour", "hours"),
+    ("duration", "length", "mins", "minutes"),
+    ("repeat", "repeats", "recurrence", "recurring", "frequency"),
+    ("label", "type"),
+    ("source", "origin", "author"),
+    ("url", "link", "website", "web"),
+    ("notes", "memo", "remarks", "remark"),
 )
 
 
+def _fold_accents(text: str) -> str:
+    decomposed = unicodedata.normalize("NFKD", text or "")
+    return "".join(ch for ch in decomposed if unicodedata.category(ch) != "Mn")
+
+
 def _norm_tokens(text: str) -> List[str]:
-    return [t for t in _NON_ALNUM_RE.split((text or "").lower()) if t]
+    return [t for t in _NON_ALNUM_RE.split(_fold_accents(text).lower()) if t]
 
 
 def _clean_rid_tokens(label: str) -> List[str]:
@@ -56,9 +81,8 @@ def _clean_rid_tokens(label: str) -> List[str]:
     parts = []
     for raw in (label or "").split():
         if ":id/" in raw:
-            parts.append(raw.split(":id/", 1)[1])
-        else:
-            parts.append(raw)
+            raw = raw.split(":id/", 1)[1]
+        parts.append(_CAMEL_RE.sub(r"\1 \2", raw))
     return _norm_tokens(" ".join(parts))
 
 
@@ -76,7 +100,7 @@ def _slot_score(label_low: str, ltoks_raw: List[str], ltoks: set, k: str) -> int
 
     Shared by `match_label_to_slots` (unused slots) and `_matches_used_slot` (used
     slots) so the two never drift. Encodes exact-key dominance, exact-token weighting,
-    and the first-vs-last-name disambiguation."""
+    and symmetric disambiguation (first/last, start/end, date/time, label vs value)."""
     if k.strip().lower() == label_low and label_low:
         return 1_000
     ktoks_raw = _clean_rid_tokens(k)
@@ -85,9 +109,23 @@ def _slot_score(label_low: str, ltoks_raw: List[str], ltoks: set, k: str) -> int
     syn_overlap = len(ltoks & ktoks)
     score = exact_overlap * 4 + syn_overlap
     if ("first" in ktoks or "given" in ktoks) and ("last" in ltoks or "family" in ltoks or "surname" in ltoks):
-        score = 0
+        return 0
     if ("last" in ktoks or "family" in ktoks or "surname" in ktoks) and ("first" in ltoks or "given" in ltoks):
-        score = 0
+        return 0
+    if ("start" in ktoks and "end" not in ktoks) and ("end" in ltoks and "start" not in ltoks):
+        return 0
+    if ("end" in ktoks and "start" not in ktoks) and ("start" in ltoks and "end" not in ltoks):
+        return 0
+    if ("date" in ltoks and "time" not in ltoks) and ("time" in ktoks and "date" not in ktoks):
+        return 0
+    if ("time" in ltoks and "date" not in ltoks) and ("date" in ktoks and "time" not in ktoks):
+        return 0
+    l_is_type = bool({"label", "type"} & set(ltoks_raw))
+    k_is_type = bool({"label", "type"} & set(ktoks_raw))
+    if l_is_type and not k_is_type and ({"phone", "email", "address", "first", "last"} & ktoks):
+        return 0
+    if k_is_type and not l_is_type and ({"phone", "email", "address", "first", "last"} & set(ltoks_raw)):
+        return 0
     return score
 
 
@@ -227,7 +265,9 @@ def parse_json_object(raw_text: str) -> Dict[str, str]:
         key = k.strip()
         if not key or v is None:
             continue
-        if isinstance(v, (int, float)) and not isinstance(v, bool):
+        if isinstance(v, bool):
+            val = "true" if v else "false"
+        elif isinstance(v, (int, float)):
             val = str(v)
         elif isinstance(v, str):
             val = v.strip()
@@ -284,7 +324,11 @@ def match_label_to_slots(
         if score > best_score:
             best_score = score
             best_val = v
-    if best_val is not None and best_score > 0:
+    best_used_score = max(
+        (_slot_score(label_low, ltoks_raw, ltoks, k) for k, v in slots.items() if is_value_used(v, used)),
+        default=0,
+    )
+    if best_val is not None and best_score > 0 and best_score >= best_used_score:
         return best_val
 
     # 3. Unambiguous single remaining value: only when the field does not already
@@ -294,6 +338,389 @@ def match_label_to_slots(
     if len(unused) == 1 and (n_editable is None or n_editable <= 1) and not _matches_used_slot(label, slots, used):
         return unused[0][1]
     return None
+
+
+_MONTH_MAP = {
+    "jan": 1, "january": 1,
+    "feb": 2, "february": 2,
+    "mar": 3, "march": 3,
+    "apr": 4, "april": 4,
+    "may": 5,
+    "jun": 6, "june": 6,
+    "jul": 7, "july": 7,
+    "aug": 8, "august": 8,
+    "sep": 9, "sept": 9, "september": 9,
+    "oct": 10, "october": 10,
+    "nov": 11, "november": 11,
+    "dec": 12, "december": 12,
+}
+_WEEKDAY_MAP = {
+    "monday": 0, "mon": 0,
+    "tuesday": 1, "tue": 1, "tues": 1,
+    "wednesday": 2, "wed": 2,
+    "thursday": 3, "thu": 3, "thur": 3, "thurs": 3,
+    "friday": 4, "fri": 4,
+    "saturday": 5, "sat": 5,
+    "sunday": 6, "sun": 6,
+}
+_NUM_WORDS = {
+    "zero": 0.0, "one": 1.0, "two": 2.0, "three": 3.0, "four": 4.0,
+    "five": 5.0, "six": 6.0, "seven": 7.0, "eight": 8.0, "nine": 9.0,
+    "ten": 10.0, "eleven": 11.0, "twelve": 12.0, "thirteen": 13.0,
+    "fourteen": 14.0, "fifteen": 15.0, "sixteen": 16.0, "seventeen": 17.0,
+    "eighteen": 18.0, "nineteen": 19.0, "twenty": 20.0, "thirty": 30.0,
+    "forty": 40.0, "fifty": 50.0, "sixty": 60.0, "half": 0.5, "quarter": 0.25,
+}
+_ISO_DATE_RE = re.compile(r"\b(\d{4})[-/](\d{1,2})[-/](\d{1,2})\b")
+_MDY_DATE_RE = re.compile(r"\b(\d{1,2})/(\d{1,2})/(\d{2,4})\b")
+_MONTH_NAME_PAT = "|".join(sorted(_MONTH_MAP.keys(), key=len, reverse=True))
+_MD_TEXT_RE = re.compile(rf"\b({_MONTH_NAME_PAT})\s+(\d{{1,2}})(?:st|nd|rd|th)?(?:\s*,?\s*(\d{{4}}))?\b", re.I)
+_DM_TEXT_RE = re.compile(rf"\b(\d{{1,2}})(?:st|nd|rd|th)?\s+({_MONTH_NAME_PAT})(?:\s*,?\s*(\d{{4}}))?\b", re.I)
+_REL_DATE_RE = re.compile(
+    r"\b(?:today|tomorrow|yesterday|"
+    r"(?:this|next|last)\s+(?:mon|tues?|wed(?:nes)?|thurs?|fri|sat(?:ur)?|sun)(?:day)?|"
+    r"in\s+(?:\d+|one|two|three|four|five|six|a|an)\s+(?:day|week|month)s?)\b",
+    re.I,
+)
+_TIME_VAL_RE = re.compile(
+    r"^(?:(?P<h>\d{1,2}):(?P<m>\d{2})(?::(?P<s>\d{2}))?(?:\s*(?P<ap>am|pm|a\.m\.|p\.m\.))?|"
+    r"(?P<h24>\d{1,2})\s*(?P<ap2>am|pm|a\.m\.|p\.m\.)|"
+    r"(?P<hh>\d{1,2})\s*h(?:\s*(?P<hm>\d{2}))?)$",
+    re.I,
+)
+_CORPUS_COLON_TIME_RE = re.compile(r"\b(\d{1,2}):(\d{2})(?:\s*(am|pm|a\.m\.|p\.m\.))?\b", re.I)
+_CORPUS_H_TIME_RE = re.compile(r"\b(\d{1,2})\s*h(?:\s*(\d{2}))?\b", re.I)
+_CORPUS_AP_TIME_RE = re.compile(r"\b(\d{1,2})\s*(am|pm|a\.m\.|p\.m\.)\b", re.I)
+_DURATION_VAL_RE = re.compile(
+    r"^(?P<num>\d+(?:\.\d+)?)(?:\s*(?P<unit>mins?|minutes?|hrs?|hours?|secs?|seconds?|days?|weeks?|months?|years?))?$",
+    re.I,
+)
+_CORPUS_DURATION_RE = re.compile(
+    r"\b(\d+(?:\.\d+)?|a|an|half(?:\s+an)?|quarter(?:\s+of\s+an)?|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|fifteen|twenty|thirty|forty|fifty|sixty)\s*(hours?|hrs?|minutes?|mins?|seconds?|secs?|days?|weeks?)\b",
+    re.I,
+)
+_CURRENCY_TRIGGERS = {
+    "usd": ("$", "usd", "dollar", "dollars"),
+    "eur": ("€", "eur", "euro", "euros"),
+    "gbp": ("£", "gbp", "pound", "pounds"),
+    "jpy": ("¥", "jpy", "yen"),
+    "inr": ("₹", "inr", "rupee", "rupees"),
+    "cad": ("cad", "c$"),
+    "aud": ("aud", "a$"),
+    "chf": ("chf", "franc", "francs"),
+    "cny": ("cny", "rmb", "yuan"),
+}
+_DROPDOWN_TRIGGERS = {
+    "work": ("work", "office", "business", "company", "corporate"),
+    "home": ("home", "house", "personal", "residential"),
+    "mobile": ("mobile", "cell", "cellular", "smartphone"),
+    "main": ("main", "primary"),
+    "fax": ("fax", "facsimile"),
+    "daily": ("daily", "every day", "each day"),
+    "weekly": ("weekly", "every week", "each week"),
+    "biweekly": ("biweekly", "bi-weekly", "every two weeks", "every 2 weeks", "fortnightly"),
+    "monthly": ("monthly", "every month", "each month"),
+    "yearly": ("yearly", "annually", "annual", "every year", "each year"),
+    "annually": ("yearly", "annually", "annual", "every year", "each year"),
+    "weekdays": ("weekdays", "every weekday", "monday to friday", "monday through friday"),
+    "weekends": ("weekends", "every weekend", "saturday and sunday"),
+    "never": ("no repeat", "does not repeat", "don't repeat", "never repeat", "one-time", "once"),
+    "none": ("no repeat", "does not repeat", "don't repeat", "never repeat", "one-time", "once"),
+}
+_NEG_CUE_RE = re.compile(r"\b(?:not|don['’]t|doesn['’]t|never|no|without|disable|disabled|off|false|uncheck)\b", re.I)
+
+
+def _safe_date(year: int, month: int, day: int) -> Optional[datetime.date]:
+    try:
+        return datetime.date(year, month, day)
+    except ValueError:
+        return None
+
+
+def _parse_date_value(value: str) -> Optional[datetime.date]:
+    s = (value or "").strip()
+    m = _ISO_DATE_RE.fullmatch(s)
+    if m:
+        return _safe_date(int(m.group(1)), int(m.group(2)), int(m.group(3)))
+    m = _MDY_DATE_RE.fullmatch(s)
+    if m:
+        y = int(m.group(3))
+        if y < 100:
+            y += 2000
+        return _safe_date(y, int(m.group(1)), int(m.group(2))) or _safe_date(y, int(m.group(2)), int(m.group(1)))
+    m = _MD_TEXT_RE.fullmatch(s)
+    if m and m.group(3):
+        return _safe_date(int(m.group(3)), _MONTH_MAP[m.group(1).lower()], int(m.group(2)))
+    m = _DM_TEXT_RE.fullmatch(s)
+    if m and m.group(3):
+        return _safe_date(int(m.group(3)), _MONTH_MAP[m.group(2).lower()], int(m.group(1)))
+    return None
+
+
+def _extract_corpus_dates(corpus: str) -> List[Tuple[Optional[int], int, int]]:
+    out: List[Tuple[Optional[int], int, int]] = []
+    for m in _ISO_DATE_RE.finditer(corpus):
+        out.append((int(m.group(1)), int(m.group(2)), int(m.group(3))))
+    for m in _MDY_DATE_RE.finditer(corpus):
+        y = int(m.group(3))
+        if y < 100:
+            y += 2000
+        out.append((y, int(m.group(1)), int(m.group(2))))
+        out.append((y, int(m.group(2)), int(m.group(1))))
+    for m in _MD_TEXT_RE.finditer(corpus):
+        y = int(m.group(3)) if m.group(3) else None
+        out.append((y, _MONTH_MAP[m.group(1).lower()], int(m.group(2))))
+    for m in _DM_TEXT_RE.finditer(corpus):
+        y = int(m.group(3)) if m.group(3) else None
+        out.append((y, _MONTH_MAP[m.group(2).lower()], int(m.group(1))))
+    return out
+
+
+def _is_grounded_date(value: str, goal: str, hints: Dict[str, str]) -> bool:
+    d = _parse_date_value(value)
+    if d is None:
+        return False
+    explicit = _extract_corpus_dates(goal)
+    if explicit:
+        return any(
+            (cy is None or cy == d.year) and cm == d.month and cd == d.day
+            for cy, cm, cd in explicit
+        )
+    if not _REL_DATE_RE.search(goal):
+        return False
+    ref_raw = next(
+        (hints[k] for k in ("current_date", "today", "reference_date") if hints.get(k)),
+        None,
+    )
+    ref_date = _parse_date_value(ref_raw) if ref_raw else None
+    if ref_date is None:
+        return True
+    delta = (d - ref_date).days
+    g_low = goal.lower()
+    if re.search(r"\btoday\b", g_low):
+        return delta == 0
+    if re.search(r"\btomorrow\b", g_low):
+        return delta == 1
+    if re.search(r"\byesterday\b", g_low):
+        return delta == -1
+    if re.search(r"\b(?:two|2)\s+weeks\b", g_low):
+        return delta == 14
+    for wname, widx in _WEEKDAY_MAP.items():
+        if re.search(rf"\b(?:this|next)\s+{wname}\b", g_low):
+            return 0 <= delta <= 14 and d.weekday() == widx
+    return -31 <= delta <= 366
+
+
+def _to_24h(hour: int, minute: int, ampm: Optional[str]) -> Optional[Tuple[int, int, bool]]:
+    if minute < 0 or minute > 59:
+        return None
+    if ampm:
+        if hour < 1 or hour > 12:
+            return None
+        ap = ampm.lower().replace(".", "")
+        if ap == "am":
+            h = 0 if hour == 12 else hour
+        else:
+            h = 12 if hour == 12 else hour + 12
+        return (h, minute, True)
+    if hour < 0 or hour > 23:
+        return None
+    return (hour, minute, False)
+
+
+def _extract_corpus_durations_mins(corpus: str) -> List[float]:
+    mins: List[float] = []
+    for m in _CORPUS_DURATION_RE.finditer(corpus):
+        raw_n = m.group(1).lower()
+        if raw_n in ("a", "an"):
+            val = 1.0
+        elif raw_n.startswith("half"):
+            val = 0.5
+        elif raw_n.startswith("quarter"):
+            val = 0.25
+        elif raw_n in _NUM_WORDS:
+            val = _NUM_WORDS[raw_n]
+        else:
+            try:
+                val = float(raw_n)
+            except ValueError:
+                continue
+        unit = m.group(2).lower()
+        if unit.startswith(("hour", "hr")):
+            mins.append(val * 60.0)
+        elif unit.startswith(("min",)):
+            mins.append(val)
+        elif unit.startswith(("sec",)):
+            mins.append(val / 60.0)
+        elif unit.startswith("day"):
+            mins.append(val * 1440.0)
+        elif unit.startswith("week"):
+            mins.append(val * 10080.0)
+    return mins
+
+
+def _corpus_numbers(corpus: str) -> List[float]:
+    nums: List[float] = []
+    for tok in re.findall(r"\d+(?:\.\d+)?", corpus):
+        try:
+            nums.append(float(tok))
+        except ValueError:
+            pass
+    for tok in _norm_tokens(corpus):
+        if tok in _NUM_WORDS:
+            nums.append(_NUM_WORDS[tok])
+    return nums
+
+
+def _is_grounded_time(value: str, corpus: str) -> bool:
+    m = _TIME_VAL_RE.fullmatch((value or "").strip())
+    if not m:
+        return False
+    if m.group("h") is not None:
+        parsed = _to_24h(int(m.group("h")), int(m.group("m")), m.group("ap"))
+    elif m.group("h24") is not None:
+        parsed = _to_24h(int(m.group("h24")), 0, m.group("ap2"))
+    else:
+        parsed = _to_24h(int(m.group("hh")), int(m.group("hm") or 0), None)
+    if parsed is None:
+        return False
+    vh, vm, v_has_ap = parsed
+
+    ctimes: List[Tuple[int, int, bool]] = []
+    for cm in _CORPUS_COLON_TIME_RE.finditer(corpus):
+        t = _to_24h(int(cm.group(1)), int(cm.group(2)), cm.group(3))
+        if t:
+            ctimes.append(t)
+    for cm in _CORPUS_H_TIME_RE.finditer(corpus):
+        t = _to_24h(int(cm.group(1)), int(cm.group(2) or 0), None)
+        if t:
+            ctimes.append(t)
+    for cm in _CORPUS_AP_TIME_RE.finditer(corpus):
+        t = _to_24h(int(cm.group(1)), 0, cm.group(2))
+        if t:
+            ctimes.append(t)
+    if re.search(r"\bnoon\b", corpus, re.I):
+        ctimes.append((12, 0, True))
+    if re.search(r"\bmidnight\b", corpus, re.I):
+        ctimes.append((0, 0, True))
+
+    for ch, cm, c_has_ap in ctimes:
+        if ch == vh and cm == vm:
+            return True
+        if (not v_has_ap or not c_has_ap) and (ch % 12) == (vh % 12) and cm == vm:
+            return True
+
+    dur_mins = _extract_corpus_durations_mins(corpus)
+    for ch, cm, _ in ctimes:
+        base = ch * 60 + cm
+        for dm in dur_mins:
+            end_tot = int(round(base + dm)) % (24 * 60)
+            if end_tot // 60 == vh and end_tot % 60 == vm:
+                return True
+
+    # Timer duration formatted as HH:MM (e.g., "16 hours, 35 minutes" -> "16:35")
+    if re.search(r"\b(?:hours?|hrs?)\b", corpus, re.I) and re.search(r"\b(?:minutes?|mins?)\b", corpus, re.I):
+        cnums = _corpus_numbers(corpus)
+        if float(vh) in cnums and float(vm) in cnums:
+            return True
+    return False
+
+
+def _is_grounded_duration(value: str, corpus: str) -> bool:
+    m = _DURATION_VAL_RE.fullmatch((value or "").strip())
+    if not m:
+        return False
+    num = float(m.group("num"))
+    unit = (m.group("unit") or "").lower()
+    if num in _corpus_numbers(corpus):
+        return True
+    dur_mins = _extract_corpus_durations_mins(corpus)
+    if not dur_mins:
+        return False
+    target_mins = num
+    if unit.startswith(("hour", "hr")):
+        target_mins = num * 60.0
+    elif unit.startswith(("sec",)):
+        target_mins = num / 60.0
+    elif unit.startswith("day"):
+        target_mins = num * 1440.0
+    elif unit.startswith("week"):
+        target_mins = num * 10080.0
+    return any(abs(dm - target_mins) < 1e-6 for dm in dur_mins)
+
+
+def _is_grounded_currency(value: str, corpus: str) -> bool:
+    v_low = (value or "").strip().lower()
+    c_low = (corpus or "").lower()
+    if v_low in _CURRENCY_TRIGGERS:
+        for trig in _CURRENCY_TRIGGERS[v_low]:
+            if len(trig) == 1:
+                if trig in c_low:
+                    return True
+            elif re.search(rf"\b{re.escape(trig)}\b", c_low):
+                return True
+        return False
+    # Currency-prefixed number like "$45.00" or "USD 45"
+    m = re.fullmatch(r"([$€£¥₹])\s*(\d+(?:\.\d+)?)", (value or "").strip())
+    if m:
+        sym, amt = m.group(1), float(m.group(2))
+        return sym in corpus and amt in _corpus_numbers(corpus)
+    return False
+
+
+def _is_grounded_dropdown_or_bool(slot_key: str, value: str, corpus: str) -> bool:
+    v_low = (value or "").strip().lower()
+    c_low = _fold_accents(corpus or "").lower()
+    c_norm = " ".join(_norm_tokens(corpus))
+    if v_low in ("true", "false", "yes", "no"):
+        ktoks = [t for t in _clean_rid_tokens(slot_key) if t not in ("is", "has", "flag", "enabled")]
+        c_toks = set(_norm_tokens(corpus))
+        key_grounded = bool(ktoks and any(t in c_toks for t in ktoks))
+        if not key_grounded and "all" in ktoks and "day" in ktoks:
+            key_grounded = bool(re.search(r"\ball[\s\-]+day\b", c_low))
+        if not key_grounded and any(t in ("repeat", "recurring", "recurrence") for t in ktoks):
+            key_grounded = bool(re.search(r"\b(?:every|repeat|repeats|recurring|daily|weekly|monthly|yearly)\b", c_low))
+        if not key_grounded:
+            return False
+        if v_low in ("false", "no"):
+            return bool(_NEG_CUE_RE.search(c_low))
+        return True
+    if v_low in _DROPDOWN_TRIGGERS:
+        for trig in _DROPDOWN_TRIGGERS[v_low]:
+            if re.search(rf"\b{re.escape(trig)}\b", c_low) or trig in c_norm:
+                return True
+    return False
+
+
+def _is_grounded_value(
+    slot_key: str,
+    value: str,
+    goal: str,
+    context_hints: Optional[Dict[str, str]] = None,
+) -> bool:
+    """Verify `value` is verbatim in `goal`/`context_hints` OR cleanly derived from them."""
+    if not value:
+        return False
+    hints = {str(k): str(v) for k, v in (context_hints or {}).items() if v is not None and str(v).strip()}
+    sources = [goal] + list(hints.values())
+    v_norm = " ".join(_norm_tokens(value))
+    for src in sources:
+        if value in src:
+            return True
+        if v_norm and v_norm in " ".join(_norm_tokens(src)):
+            return True
+    corpus = " ".join(sources)
+    if _is_grounded_date(value, goal, hints):
+        return True
+    if _is_grounded_time(value, corpus):
+        return True
+    if _is_grounded_duration(value, corpus):
+        return True
+    if _is_grounded_currency(value, corpus):
+        return True
+    if _is_grounded_dropdown_or_bool(slot_key, value, corpus):
+        return True
+    return False
 
 
 class ParamExtractor:
@@ -313,11 +740,13 @@ class ParamExtractor:
         self.quantization = quantization
         self.max_tokens = int(max_tokens)
         self._goal: Optional[str] = None
+        self._goal_hints_key: Optional[Tuple[Tuple[str, str], ...]] = None
         self._goal_slots: Optional[Dict[str, str]] = None
-        self._field_cache: Dict[Tuple[str, ...], Dict[str, str]] = {}
+        self._field_cache: Dict[Tuple[Any, ...], Dict[str, str]] = {}
 
     def reset(self) -> None:
         self._goal = None
+        self._goal_hints_key = None
         self._goal_slots = None
         self._field_cache.clear()
 
@@ -359,37 +788,69 @@ class ParamExtractor:
             comp = _call()
         return getattr(comp, "text", str(comp))
 
+    @staticmethod
+    def _clean_hints(context_hints: Optional[Dict[str, str]]) -> Tuple[Dict[str, str], Tuple[Tuple[str, str], ...]]:
+        if not context_hints:
+            return {}, ()
+        clean = {
+            str(k).strip(): str(v).strip()
+            for k, v in context_hints.items()
+            if k is not None and v is not None and str(k).strip() and str(v).strip()
+        }
+        return clean, tuple(sorted(clean.items()))
+
     def ensure_goal_values(
         self,
         goal: str,
         *,
         request_id: str = "aw-run",
         step_index: int = 0,
+        context_hints: Optional[Dict[str, str]] = None,
     ) -> Dict[str, str]:
-        """Extract all literal text inputs from `goal` once per episode."""
-        if self._goal == goal and self._goal_slots is not None:
+        """Extract all form inputs from `goal` (and optional `context_hints`) once per episode."""
+        clean_hints, hints_key = self._clean_hints(context_hints)
+        if self._goal == goal and self._goal_hints_key == hints_key and self._goal_slots is not None:
             return dict(self._goal_slots)
         self._goal = goal
+        self._goal_hints_key = hints_key
         self._field_cache.clear()
+        user_lines = [f"Goal: {goal}"]
+        if clean_hints:
+            user_lines.append("Context:")
+            for hk, hv in sorted(clean_hints.items()):
+                user_lines.append(f"- {hk}: {hv}")
+        user_lines.append("JSON:")
         messages = [
             {"role": "system", "content": _SYSTEM_EXTRACT},
-            {"role": "user", "content": f"Goal: {goal}\nJSON:"},
+            {"role": "user", "content": "\n".join(user_lines)},
         ]
         try:
             raw = self._run_text_completion(messages, request_id, step_index)
             parsed = parse_json_object(raw)
-            # Only keep values whose normalized text actually appears in the goal
-            # (prevents hallucinated strings).
-            goal_norm = " ".join(_norm_tokens(goal))
-            verified: Dict[str, str] = {}
-            for k, v in parsed.items():
-                v_norm = " ".join(_norm_tokens(v))
-                if v in goal or (v_norm and v_norm in goal_norm):
-                    verified[k] = v
-            self._goal_slots = verified
+            self._goal_slots = {
+                k: v
+                for k, v in parsed.items()
+                if _is_grounded_value(k, v, goal, clean_hints)
+            }
         except Exception:
             self._goal_slots = {}
         return dict(self._goal_slots)
+
+    def extract(
+        self,
+        goal: str,
+        *,
+        request_id: str = "aw-run",
+        step_index: int = 0,
+        context_hints: Optional[Dict[str, str]] = None,
+    ) -> Dict[str, str]:
+        """Alias for `ensure_goal_values`."""
+        return self.ensure_goal_values(
+            goal,
+            request_id=request_id,
+            step_index=step_index,
+            context_hints=context_hints,
+        )
 
     def map_fields(
         self,
@@ -399,13 +860,20 @@ class ParamExtractor:
         *,
         request_id: str = "aw-run",
         step_index: int = 0,
+        context_hints: Optional[Dict[str, str]] = None,
     ) -> Dict[str, str]:
         """Resolve visible editable field labels against `goal` (cached per label tuple)."""
-        slots = self.ensure_goal_values(goal, request_id=request_id, step_index=step_index)
+        clean_hints, hints_key = self._clean_hints(context_hints)
+        slots = self.ensure_goal_values(
+            goal,
+            request_id=request_id,
+            step_index=step_index,
+            context_hints=clean_hints or None,
+        )
         clean_labels = [lab for lab in visible_labels if lab]
         if not clean_labels:
             return slots
-        key = tuple(clean_labels)
+        key = (hints_key, tuple(clean_labels))
         if key in self._field_cache:
             merged = dict(slots)
             merged.update(self._field_cache[key])
@@ -424,11 +892,13 @@ class ParamExtractor:
         ]
         if not unresolved or (slots and not [v for v in slots.values() if not is_value_used(v, used)]):
             return slots
-        payload = {
+        payload: Dict[str, Any] = {
             "goal": goal,
             "fields": clean_labels,
             "already_typed": sorted(str(u) for u in used),
         }
+        if clean_hints:
+            payload["context_hints"] = clean_hints
         if slots:
             payload["candidates"] = [v for v in slots.values() if not is_value_used(v, used)]
         messages = [
@@ -438,11 +908,10 @@ class ParamExtractor:
         try:
             raw = self._run_text_completion(messages, request_id, step_index)
             mapped = parse_json_object(raw)
-            goal_norm = " ".join(_norm_tokens(goal))
             verified = {
                 k: v
                 for k, v in mapped.items()
-                if v in goal or (" ".join(_norm_tokens(v)) in goal_norm)
+                if _is_grounded_value(k, v, goal, clean_hints)
             }
             self._field_cache[key] = verified
         except Exception:
@@ -458,7 +927,13 @@ class ParamExtractor:
         *,
         request_id: str = "aw-run",
         step_index: int = 0,
+        context_hints: Optional[Dict[str, str]] = None,
     ) -> List[str]:
         """Return extracted goal values that have not yet been typed."""
-        slots = self.ensure_goal_values(goal, request_id=request_id, step_index=step_index)
+        slots = self.ensure_goal_values(
+            goal,
+            request_id=request_id,
+            step_index=step_index,
+            context_hints=context_hints,
+        )
         return [v for v in slots.values() if not is_value_used(v, used)]

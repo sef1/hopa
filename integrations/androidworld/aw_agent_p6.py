@@ -43,7 +43,10 @@ class HopaAWAgentP6(p5.HopaAWAgentP5):
             b = e.bbox_pixels
             rec = (e.metadata or {}).get('rec') or []
             nodes[c['ref']].update(bounds=[b.x_min, b.y_min, b.x_max, b.y_max] if b else None,
-                                   cls=(e.class_name or '').split('.')[-1], uid=rec[6] if len(rec) > 6 else None)
+                                   cls=(e.class_name or '').split('.')[-1],
+                                   uid=rec[6] if len(rec) > 6 else None,
+                                   rid=getattr(e, 'resource_id', None),
+                                   pkg=getattr(e, 'package_name', None))
         rows = p5.rows_from_nodes(nodes)
         sigs = list(self.dev.sigs)
         sig = sigs[-1] if sigs else None
@@ -52,8 +55,17 @@ class HopaAWAgentP6(p5.HopaAWAgentP5):
         # 25f91b6e records scrolls as "swipe" in prior; count both so MAX_SCROLLS
         # and Tracker.scrolled_on keep working when scrolling does change screens.
         scrolls_used = sum(1 for a in self.dev.prior if a.get('action_type') in ('scroll', 'swipe'))
+        v0_dec = (self.rank_log[-1].get('skill_v0') if self.rank_log else None) or (
+            self.state.coverage[-1].get('skill_v0') if self.state.coverage else None)
+        if v0_dec and v0_dec.get('fallback_to_non_toggle'):
+            toggle_status = 'non_toggle'
+        elif v0_dec and v0_dec.get('status') == 'active':
+            toggle_status = 'ok'
+        else:
+            seq_status = st.parse_goal_sequence(req['goal'])['status']
+            toggle_status = 'ok' if seq_status == 'ok' else st.parse_goal(req['goal'])['status']
         scores, rec = hook.v1_hook(req['goal'], req, scores, rows, forest_ctx, self.tracker, sig, scrolls_used,
-                                   toggle_status=st.parse_goal(req['goal'])['status'],
+                                   toggle_status=toggle_status,
                                    foreground=self.dev.foreground())
         if self.state.coverage:
             self.state.coverage[-1]['skill_v1'] = rec

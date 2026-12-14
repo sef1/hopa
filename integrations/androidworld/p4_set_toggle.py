@@ -114,6 +114,97 @@ def parse_goal(goal):
     if len(hits) > 1: return dict(status='unsupported', reason='ambiguous_target', targets=sorted(hits))
     return dict(status='ok', target=hits.pop(), desired=desired)
 
+
+_CLAUSE_SPLIT_RE = re.compile(r'\s*(?:[,;.]|\band\s+then\b|\bthen\b|\band\b)\s*', re.I)
+_CLAUSE_FILLER = {'also', 'please', 'too', 'the', 'a', 'an', 'now', 'next', 'after', 'that', 'first', 'second'}
+
+
+def _parse_inherited_clause(clause, last_desired):
+    """Parse a follow-up clause without a toggle verb, e.g. 'bluetooth' or 'bluetooth on'
+    following 'Turn off WiFi, then ...'. Returns a parse dict or None if non-toggle."""
+    toks = _tokens(clause)
+    if not toks:
+        return dict(status='non_toggle')
+    spans = find_aliases(toks)
+    if not spans:
+        return dict(status='non_toggle')
+    masked = {i for _, a, b in spans for i in range(a, b)}
+    if any(t in COND_TOK for i, t in enumerate(toks) if i not in masked):
+        return dict(status='unsupported', reason='conditional')
+    if _negated(toks, masked):
+        return dict(status='unsupported', reason='negative_phrasing')
+    dirs = [t for i, t in enumerate(toks) if i not in masked and t in ('on', 'off')]
+    if len(set(dirs)) > 1:
+        return dict(status='unsupported', reason='conflicting_directions')
+    other = [t for i, t in enumerate(toks) if i not in masked and t not in ('on', 'off') and t not in _CLAUSE_FILLER]
+    if other:
+        # Contains unrecognized words (e.g. a non-toggle action like 'open' or 'check')
+        return dict(status='non_toggle')
+    targets = {c for c, _, _ in spans}
+    if len(targets) > 1:
+        return dict(status='unsupported', reason='multiple_targets', targets=sorted(targets))
+    desired = dirs[0] if dirs else last_desired
+    if desired is None:
+        return dict(status='non_toggle')
+    return dict(status='ok', target=targets.pop(), desired=desired)
+
+
+def parse_goal_sequence(goal):
+    """Parse single or composite toggle goals into ordered subgoals.
+
+    Keeps parse_goal(goal) unchanged for single-intent callers while supporting
+    composite intents like 'Turn off WiFi, then enable bluetooth' or 'Turn off X, then Y'.
+    Returns dict(status='ok'|'non_toggle'|'unsupported', subgoals=[...], has_non_toggle=bool, ...).
+    """
+    toks = _tokens(goal)
+    if not toks:
+        return dict(status='non_toggle', subgoals=[], has_non_toggle=False)
+    spans = find_aliases(toks)
+    masked = {i for _, a, b in spans for i in range(a, b)}
+    if any(t in COND_TOK for i, t in enumerate(toks) if i not in masked):
+        return dict(status='unsupported', reason='conditional', subgoals=[], has_non_toggle=False)
+    if _negated(toks, masked):
+        return dict(status='unsupported', reason='negative_phrasing', subgoals=[], has_non_toggle=False)
+
+    clauses = [c.strip() for c in _CLAUSE_SPLIT_RE.split(goal or '') if c and c.strip()]
+    if len(clauses) <= 1:
+        single = parse_goal(goal)
+        if single['status'] == 'ok':
+            return dict(status='ok', subgoals=[dict(target=single['target'], desired=single['desired'])],
+                        has_non_toggle=False)
+        if single['status'] == 'non_toggle':
+            return dict(status='non_toggle', subgoals=[], has_non_toggle=False)
+        return dict(single, subgoals=[], has_non_toggle=False)
+
+    subgoals = []
+    last_desired = None
+    has_non_toggle = False
+    for clause in clauses:
+        res = parse_goal(clause)
+        if res['status'] == 'non_toggle':
+            inh = _parse_inherited_clause(clause, last_desired)
+            if inh['status'] == 'ok':
+                subgoals.append(dict(target=inh['target'], desired=inh['desired']))
+                last_desired = inh['desired']
+            elif inh['status'] == 'unsupported':
+                return dict(inh, subgoals=[], has_non_toggle=has_non_toggle)
+            else:
+                ctoks = _tokens(clause)
+                if any(t not in _CLAUSE_FILLER for t in ctoks):
+                    has_non_toggle = True
+        elif res['status'] == 'ok':
+            subgoals.append(dict(target=res['target'], desired=res['desired']))
+            last_desired = res['desired']
+        else:
+            return dict(res, subgoals=[], has_non_toggle=has_non_toggle)
+
+    if not subgoals:
+        return dict(status='non_toggle', subgoals=[], has_non_toggle=False)
+    return dict(status='ok', subgoals=subgoals, has_non_toggle=has_non_toggle)
+
+
+parse_subgoals = parse_goal_sequence
+
 def row_binding(text):
     """The row's target iff its primary label IS an alias phrase (semantic-role scope)."""
     toks = _tokens(first_seg(text))
