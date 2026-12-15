@@ -230,9 +230,36 @@ class HopaAWAgentWithMaiFallback(p6.HopaAWAgentP6):
             self.mai_config.max_steps = int(self.max_steps)
 
     @staticmethod
-    def _sticky_vlm_enabled() -> bool:
-        raw = os.environ.get("HOPA_MAI_UI_STICKY_VLM", "0")
-        return raw.strip().lower() in ("1", "true", "yes", "on")
+    def _sticky_vlm_mode() -> str:
+        """Sticky-VLM latch mode: 'always' | 'trigger' | 'off'.
+
+        trigger (default, "0"): latch only after a *structural* fallback (stuck/ping-pong
+        via unresolved_action, or low_confidence on a non-form control screen), and let
+        mmbert/form_guard resume after a transient form handoff (low_confidence on a
+        screen with an editable field). This fixes mmbert hijacking the VLM mid-task on
+        control-heavy apps (ClockStopWatchRunning) without regressing SMS/form flows."""
+        raw = os.environ.get("HOPA_MAI_UI_STICKY_VLM", "0").strip().lower()
+        if raw in ("1", "true", "yes", "on", "always"):
+            return "always"
+        if raw in ("never", "off", "none", "disable"):
+            return "off"
+        return "trigger"
+
+    def _should_latch_sticky(self, req) -> bool:
+        mode = self._sticky_vlm_mode()
+        if mode == "off":
+            return False
+        if mode == "always":
+            return True
+        reason = (req.get("reason") or "").strip()
+        if reason == "unresolved_action":
+            return True  # stuck / ping-pong / empty-tree: mmbert has nothing to contribute
+        if reason == "low_confidence":
+            # Latch only on a non-form control screen (no editable field): on a form,
+            # mmbert/form_guard must resume to type the next field.
+            els = getattr(self.dev, "els", None) or ()
+            return not any(getattr(e, "is_editable", False) for e in els)
+        return False
 
     @staticmethod
     def _skill_v0_owns_flow(goal: str, v0_dec: Optional[dict] = None) -> bool:
@@ -336,7 +363,7 @@ class HopaAWAgentWithMaiFallback(p6.HopaAWAgentP6):
             act = res.get("action") or {}
             if act.get("action") == "type":
                 self.dev._pending_vlm_type_coord = act.get("pixel_coordinate")
-        if self._sticky_vlm_enabled() and not getattr(self, "vlm_only", False):
+        if not getattr(self, "vlm_only", False):
             last_log = self.rank_log[-1] if getattr(self, "rank_log", None) else {}
             v0_dec = last_log.get("skill_v0") or {}
             fg = last_log.get("form_guard") or {}
@@ -344,6 +371,7 @@ class HopaAWAgentWithMaiFallback(p6.HopaAWAgentP6):
                 not self._skill_v0_owns_flow(goal, v0_dec)
                 and not self._slider_owns_flow(goal)
                 and not self._form_guard_has_pending_fill(fg)
+                and self._should_latch_sticky(req)
             ):
                 self._vlm_sticky = True
                 raw_reason = req.get("reason")
@@ -593,7 +621,6 @@ class HopaAWAgentWithMaiFallback(p6.HopaAWAgentP6):
         # routing subsequent steps to VLM so mmbert cannot hijack mid-flow.
         if (
             getattr(self, "_vlm_sticky", False)
-            and self._sticky_vlm_enabled()
             and self.vlm_controller is not None
             and not self._skill_v0_owns_flow(req["goal"], v0_dec)
             and not self._slider_owns_flow(req["goal"])

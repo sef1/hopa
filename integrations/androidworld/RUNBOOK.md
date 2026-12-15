@@ -76,7 +76,7 @@ $env:HOPA_MAI_UI_HISTORY_IMAGES = "3"   # 1..3 screenshots in VLM sliding window
 $env:HOPA_MAI_UI_MAX_PIXELS = "524288"  # 512*32*32 navigation default (262144 fast, 786432 high-res)
 $env:HOPA_MAI_UI_QA_MAX_PIXELS = "786432"  # 768*32*32 QA/OCR default for answer_query
 $env:HOPA_MAI_UI_A11Y_IN_VLM = "1"      # 1 = append compact A11y summary to user turn, 0 = pure-vision A/B
-$env:HOPA_MAI_UI_STICKY_VLM = "0"       # 0 = per-step mmbert/VLM arbitration (default), 1 = sticky VLM after fallback
+$env:HOPA_MAI_UI_STICKY_VLM = "0"       # 0 = trigger-scoped sticky (default), 1 = always sticky, never = off
 $env:HOPA_TELEMETRY_LOG = "$REPO\integrations\androidworld\build\telemetry.jsonl"
 ```
 

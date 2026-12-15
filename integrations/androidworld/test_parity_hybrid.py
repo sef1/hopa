@@ -261,40 +261,54 @@ class MaxStepsSyncTests(unittest.TestCase):
 
 
 class StickyVlmHandoffTests(unittest.TestCase):
-    def test_sticky_vlm_off_by_default_and_opt_in_via_env(self):
-        els = [_Elem(text="Pause", bbox=[400, 1800, 680, 2000])]
+    def test_sticky_vlm_trigger_scoped_default(self):
         cands = [{"kind": "node", "ref": "i0"}, {"kind": "finish", "id": "finish"}]
 
-        def confident_rank(req):
-            agent.state.coverage.append({"step": req["step"]})
-            agent.rank_log.append({"step": req["step"], "form_guard": {}, "skill_v0": {}, "skill_v1": {}})
-            return [9.0, p3.NEG]
+        def build(els, goal):
+            holder = {}
 
-        agent = _make_stub_agent(els, "Run the stopwatch.", ["S0", "S1"], rank_fn=confident_rank)
+            def rank(req):
+                a = holder["a"]
+                a.state.coverage.append({"step": req["step"]})
+                a.rank_log.append({"step": req["step"], "form_guard": {}, "skill_v0": {}, "skill_v1": {}})
+                return [9.0, p3.NEG]
 
-        # Default (unset HOPA_MAI_UI_STICKY_VLM): sticky VLM is OFF so mmbert keeps control
-        # after a single VLM fallback step (prevents SimpleSmsReply/SimpleSmsSend regressions).
+            a = _make_stub_agent(els, goal, ["S0", "S1"], rank_fn=rank)
+            holder["a"] = a
+            return a
+
+        # Default (unset): trigger-scoped. low_confidence on a non-form control screen
+        # latches (ClockStopWatchRunning re-pause fix), but low_confidence on a form
+        # screen (EditText) does NOT (SimpleSmsSend/Reply keep mmbert arbitration).
         clean_env = {k: v for k, v in os.environ.items() if k != "HOPA_MAI_UI_STICKY_VLM"}
         with mock.patch.dict(os.environ, clean_env, clear=True):
-            self.assertFalse(agent._sticky_vlm_enabled())
-            self.assertEqual(
-                agent._timed_rank({"goal": "Run the stopwatch.", "step": 1, "candidates": cands}),
-                [9.0, p3.NEG],
-            )
+            agent = build([_Elem(text="Pause", bbox=[400, 1800, 680, 2000])], "Run the stopwatch.")
+            self.assertEqual(agent._sticky_vlm_mode(), "trigger")
             agent._vlm_decide({"goal": "Run the stopwatch.", "step": 2, "reason": "low_confidence"})
-            self.assertFalse(agent._vlm_sticky)
+            self.assertTrue(agent._vlm_sticky)
             self.assertEqual(
                 agent._timed_rank({"goal": "Run the stopwatch.", "step": 3, "candidates": cands}),
-                [9.0, p3.NEG],
+                {"fallback": True, "fallback_reason": "low_confidence"},
             )
 
-        # Explicit opt-in HOPA_MAI_UI_STICKY_VLM="1": VLM fallback sticks across subsequent steps.
+            agent_form = build(
+                [_Elem(hint="Message", cls="android.widget.EditText", editable=True)], "Send a text"
+            )
+            agent_form._vlm_decide({"goal": "Send a text", "step": 2, "reason": "low_confidence"})
+            self.assertFalse(agent_form._vlm_sticky)
+
+        # "always": latch on any VLM invocation, even a form low_confidence.
         with mock.patch.dict(os.environ, {"HOPA_MAI_UI_STICKY_VLM": "1"}):
-            self.assertTrue(agent._sticky_vlm_enabled())
-            agent._vlm_decide({"goal": "Run the stopwatch.", "step": 4, "reason": "low_confidence"})
-            self.assertTrue(agent._vlm_sticky)
-            res5 = agent._timed_rank({"goal": "Run the stopwatch.", "step": 5, "candidates": cands})
-            self.assertEqual(res5, {"fallback": True, "fallback_reason": "low_confidence"})
+            self.assertEqual(agent._sticky_vlm_mode(), "always")
+            agent_form._vlm_decide({"goal": "Send a text", "step": 3, "reason": "low_confidence"})
+            self.assertTrue(agent_form._vlm_sticky)
+
+        # "off": never latch, even on unresolved_action.
+        with mock.patch.dict(os.environ, {"HOPA_MAI_UI_STICKY_VLM": "never"}):
+            agent_off = build([_Elem(text="Pause", bbox=[400, 1800, 680, 2000])], "Run the stopwatch.")
+            self.assertEqual(agent_off._sticky_vlm_mode(), "off")
+            agent_off._vlm_decide({"goal": "Run the stopwatch.", "step": 2, "reason": "unresolved_action"})
+            self.assertFalse(agent_off._vlm_sticky)
 
     def test_step_resets_sticky_vlm_on_new_episode(self):
         env = types.SimpleNamespace(hide_automation_ui=lambda: None, execute_action=lambda a: None)
