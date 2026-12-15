@@ -8,6 +8,9 @@ from app_verification.verify_skills import Evidence, Verdict
 PKG = 'net.gsantner.markor'
 EDITOR = PKG + ':id/document__fragment__edit__highlighting_editor'
 SAVE = PKG + ':id/action_save'
+DIALOG_NAME = PKG + ':id/new_file_dialog__name'
+DIALOG_EXT = PKG + ':id/new_file_dialog__ext'
+POSITIVE_BUTTON = 'android:id/button1'
 PROMOTE = 5e7
 
 # The colon introduces literal body text. The quoted form also supports a short
@@ -42,27 +45,98 @@ def normalize_line_endings(text):
     return text.replace('\r\n', '\n')
 
 
-def bound_editor(goal, rows, foreground):
+def _unique(rows, rid, *, editable):
+    hits = [r for r in rows if r['pkg'] == PKG and r['rid'] == rid and
+            r['visible'] and r['enabled'] and r['editable'] == editable]
+    return hits[0] if len(hits) == 1 and isinstance(hits[0]['text'], str) else None
+
+
+def bound_editor(goal, rows, foreground, *, creation_bound=False):
     if not goal or foreground != PKG:
         return None
-    if not any(r['pkg'] == PKG and r['visible'] and not r['editable']
+    # Do not rebind while the creation dialog (or another overlay exposing its fields) is still present.
+    if creation_bound and any(r['pkg'] == PKG and r['visible'] and r['rid'] in (DIALOG_NAME, DIALOG_EXT) for r in rows):
+        return None
+    if not creation_bound and not any(r['pkg'] == PKG and r['visible'] and not r['editable']
                and r['cls'].endswith('TextView') and r['text'] == goal.name for r in rows):
         return None
-    editors = [r for r in rows if r['pkg'] == PKG and r['rid'] == EDITOR and
-               r['editable'] and r['visible'] and r['enabled']]
-    return editors[0] if len(editors) == 1 and isinstance(editors[0]['text'], str) else None
+    return _unique(rows, EDITOR, editable=True)
 
 
-def creation_ok_is_not_save(goal, rows, foreground, last_tap, prior):
+def _ok_label(text):
+    return (text or '').split(' | ', 1)[0].strip().casefold() == 'ok'
+
+
+def _hit(action, bounds):
+    if not bounds or action.get('action_type') != 'click':
+        return False
+    x, y = action.get('x'), action.get('y')
+    x0, y0, x1, y1 = bounds
+    return type(x) in (int, float) and type(y) in (int, float) and x0 <= x < x1 and y0 <= y < y1
+
+
+@dataclass(frozen=True)
+class _CreationFrame:
+    step: int
+    prior_len: int
+    goal: Goal
+    dialog_name: str | None
+    confirm: tuple | None
+    opened: bool
+
+
+class CreationTrack:
+    """Bind a titleless editor only via an adjacent, observed create-file transaction."""
+    def __init__(self):
+        self.last = None
+        self.bound = False
+        self.just_opened = False
+
+    def observe(self, goal, rows, foreground, prior, *, fresh, step):
+        old = self.last
+        valid = fresh and goal is not None and foreground == PKG
+        if valid and old is not None and (step, len(prior), goal) == (old.step, old.prior_len, old.goal):
+            return  # the pre-rank commit check and score pass use the same observation
+        self.bound = self.just_opened = False
+        self.last = None
+        if not valid:
+            return
+        adjacent = old is not None and step == old.step + 1 and len(prior) == old.prior_len + 1 and goal == old.goal
+        act = prior[-1] if adjacent else {}
+        name = _unique(rows, DIALOG_NAME, editable=True)
+        ext = _unique(rows, DIALOG_EXT, editable=True)
+        ok = _unique(rows, POSITIVE_BUTTON, editable=False)
+        confirm = None
+        in_creation_dialog = name is not None and ext is not None and ok is not None and _ok_label(ok['text'] or ok['desc'])
+        if in_creation_dialog:
+            name_text, ext_text = name['text'], ext['text']
+            # Markor 146 builds the filename from the visible name + extension controls.
+            # Reject unknown formats, mismatches, or an unchanged prefilled name.
+            exact = bool(name_text and name_text + ext_text == goal.name)
+            typed_name = exact and adjacent and old.dialog_name is not None and old.dialog_name != name_text and (
+                act.get('action_type') == 'input_text' and act.get('text') == name_text)
+            if typed_name:
+                confirm = ok['bounds']
+        editor = bound_editor(goal, rows, foreground, creation_bound=True)
+        if adjacent and editor is not None:
+            self.just_opened = editor['text'] == '' and _hit(act, old.confirm)
+            # Only carry this titleless binding over the intended immediate body entry.
+            self.bound = self.just_opened or (old.opened and act.get('action_type') == 'input_text'
+                                           and act.get('text') == goal.body)
+        self.last = _CreationFrame(step, len(prior), goal, name['text'] if in_creation_dialog else None,
+                                   confirm, self.just_opened)
+
+
+def creation_ok_is_not_save(goal, rows, foreground, last_tap, prior, *, creation_bound=False):
     # The baseline commit rule treats OK after typing as a terminal action.
     # Only relax that heuristic on the next settled screen after an OK click,
     # with the specific requested blank editor now visible.
-    e = bound_editor(goal, rows, foreground)
-    return bool(e and not e['text'] and (last_tap or '').split(' | ', 1)[0].strip().casefold() == 'ok'
+    e = bound_editor(goal, rows, foreground, creation_bound=creation_bound)
+    return bool(e and not e['text'] and _ok_label(last_tap)
                 and prior and prior[-1].get('action_type') == 'click')
 
 
-def decide(goal, candidates, rows, scores, *, foreground):
+def decide(goal, candidates, rows, scores, *, foreground, creation_bound=False):
     """Return adjusted scores, targeted text offers, and a privacy-safe status.
 
     Only a blank, precisely bound editor with a viable rank slot can get a
@@ -71,7 +145,7 @@ def decide(goal, candidates, rows, scores, *, foreground):
     original = list(scores)
     if not goal or foreground != PKG or len(scores) != len(candidates) or not scores or max(scores) >= 1e8:
         return original, {}, 'inactive'
-    editor = bound_editor(goal, rows, foreground)
+    editor = bound_editor(goal, rows, foreground, creation_bound=creation_bound)
     if editor is None:
         return original, {}, 'document_or_editor_not_bound'
     if normalize_line_endings(editor['text']) == normalize_line_endings(goal.body):

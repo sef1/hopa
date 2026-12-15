@@ -65,6 +65,28 @@ class ScorerPolicyTest {
     )
 
     @Test
+    fun cpu_only_files_hint_selects_a_ranked_document_via_long_press() = runBlocking {
+        val row = ObservationNode(ref = "i0", type = "TextView", id = "com.google.android.documentsui:id/item_root", clickable = true)
+        val obs = sampleObservation().copy(app = "com.google.android.documentsui", tree = ObservationNode(type = "root", children = listOf(row)))
+        val (rpc, _) = startMockRpc { method, _ ->
+            assertEquals("scorer.rank", method)
+            buildJsonObject {
+                put("long_press_ref", "i0")
+                put("scores", buildJsonArray {
+                    add(JsonPrimitive(50_000_000))
+                    repeat(8) { add(JsonPrimitive(-1e30)) }
+                })
+            }
+        }
+        val outcome = ScorerPolicy(rpc, fallbackEnabled = false).decide(
+            DecisionInput(context = TurnContext(goal = "Delete a single test file"), observation = obs, step = 0),
+        )
+        val action = (outcome.decision as Decision.Act).action
+        assertEquals("ui.longPress", action.kind)
+        assertEquals("i0", action.ref)
+    }
+
+    @Test
     fun malformed_scorer_count_routes_to_vlm_fallback_and_resolves_open_package_from_device_apps() = runBlocking {
         val methodsCalled = mutableListOf<String>()
         val (rpc, server) = startMockRpc { method, _ ->

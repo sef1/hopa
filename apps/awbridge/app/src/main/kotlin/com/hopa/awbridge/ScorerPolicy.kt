@@ -96,7 +96,7 @@ class ScorerPolicy(
     }
 
     /** Turn the ranked pick into an Action, or null with the reason when no source exists. */
-    private suspend fun resolve(goal: String, c: Cand): Pair<Decision?, String?> {
+    private suspend fun resolve(goal: String, c: Cand, longPressRef: String? = null): Pair<Decision?, String?> {
         when (c.kind) {
             "node" -> {
                 val n = c.node!!
@@ -107,6 +107,12 @@ class ScorerPolicy(
                     val t = r["text"]?.jsonPrimitive?.contentOrNull
                         ?: return null to "no text for editable ${n.ref}"
                     return Decision.Act(Action(kind = "ui.type", ref = n.ref, text = t)) to null
+                }
+                if (n.ref == longPressRef) {
+                    if (n.id !in setOf("com.google.android.documentsui:id/item_root", "com.android.documentsui:id/item_root")) {
+                        return null to "long press hint did not match a Files row"
+                    }
+                    return Decision.Act(Action(kind = "ui.longPress", ref = n.ref)) to null
                 }
                 return Decision.Act(Action(kind = "ui.tap", ref = n.ref)) to null
             }
@@ -188,10 +194,12 @@ class ScorerPolicy(
         }
 
         val order = cands.indices.sortedWith(compareByDescending<Int> { scores[it] }.thenBy { it })
+        // One optional gesture hint for an existing ranked node, only on the CPU path.
+        val longPressRef = if (fallbackEnabled) null else (reply["long_press_ref"] as? JsonPrimitive)?.contentOrNull
         val skipped = mutableListOf<String>()
         for (i in order) {
             if (scores[i] <= -1e29 || scores[i].isNaN()) continue
-            val (decision, why) = resolve(goal, cands[i])
+            val (decision, why) = resolve(goal, cands[i], longPressRef)
             if (decision == null) {
                 skipped += "${cands[i].id}: $why"
                 unresolvedTotal++

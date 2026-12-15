@@ -10,6 +10,7 @@ from typing import Any, Optional
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import answer_forward
+from app_skills import files_delete
 import aw_agent_p6 as p6
 import form_guard
 import goal_rules
@@ -458,22 +459,28 @@ class HopaAWAgentWithMaiFallback(p6.HopaAWAgentP6):
         # is an existing FallbackReason wire value.
         if query_goal.is_query_goal(req["goal"]) and int(req.get("step", 0)) >= 1:
             return {"fallback": True, "fallback_reason": "unresolved_action"}
-        # Stuck-scroll -> VLM: the previous action was a scroll (executed as a swipe)
-        # and the screen signature is unchanged since, i.e. the scroll had no effect
-        # (empty list / already at the edge). Route to the VLM before mmbert scrolls
-        # again or the p3 no-change tier hard-finishes. A scroll that reveals content
-        # changes the signature, so this never blocks a useful scroll.
+        # Do not skip CPU ranks for an unavailable VLM after a dead swipe.
         prior = self.dev.prior
-        if prior and prior[-1].get("action_type") == "swipe":
-            sigs = self.dev.sigs
-            if len(sigs) >= 2 and sigs[-1] == sigs[-2]:
-                return {"fallback": True, "fallback_reason": "unresolved_action"}
+        sigs = self.dev.sigs
+        stuck_scroll = bool(prior and prior[-1].get("action_type") == "swipe"
+                            and len(sigs) >= 2 and sigs[-1] == sigs[-2])
+        if stuck_scroll and self.vlm_controller is not None:
+            return {"fallback": True, "fallback_reason": "unresolved_action"}
         run_id = getattr(self, "_current_run_id", "aw-ep-0")
         step_idx = int(req.get("step", 0))
         if self.scorer is not None:
             self.scorer.set_context(run_id, step_idx)
         self._prepare_param_slots(req)
         scores = self._rank(req)
+        files = getattr(self, '_files_delete', None)
+        if files is not None:
+            # The scoped CPU-only skill already chose a bounded action or abstention.
+            # Do not replace it with generic fallback or unverified completion.
+            return {"scores": scores, **({"long_press_ref": files.long_press_ref} if files.long_press_ref else {})}
+        if stuck_scroll:
+            # CPU-only: keep policy stops and any narrowly supported scroll veto;
+            # later VLM heuristics must not replace these scores with no scores.
+            return scores
         cov = self.state.coverage[-1] if getattr(self.state, "coverage", None) else {}
         fin_idx = next((k for k, c in enumerate(req["candidates"]) if c["kind"] == "finish"), None)
         # Preserve valid rule-level finishes (cap, commit) and post-action completion
@@ -542,6 +549,9 @@ class HopaAWAgentWithMaiFallback(p6.HopaAWAgentP6):
         # step(), so replicate it here.
         self.tracker = p6.v1.Tracker()
         self._app_skills = p6.app_skills.AppSkills() if p6.app_skills.enabled() else None
+        target = files_delete.parse(goal) if self._app_skills is not None and self.vlm_controller is None else None
+        self._files_delete = (files_delete.FilesDelete(target, getattr(self, 'files_target_reader', None))
+                              if target is not None else None)
         if p6.hook.enabled():
             orig = goal_rules.app_for_goal
             try:
@@ -611,5 +621,6 @@ class HopaAWAgentWithMaiFallback(p6.HopaAWAgentP6):
                 "rc": r["rc"],
                 "telemetry": self.telemetry_logger.records,
                 **({"markor_verification": verdict} if verdict is not None else {}),
+                **({"files_delete_verification": self._files_delete.proof(self.dev.prior)} if self._files_delete is not None else {}),
             },
         )

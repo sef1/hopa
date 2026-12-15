@@ -49,7 +49,7 @@ class HopaAWAgentP6(p5.HopaAWAgentP5):
             fresh = latest.get('complete') and latest.get('fg_match') is True
             before_allow_commit = getattr(self, 'allow_commit', True)
             if skills.suppress_commit(req['goal'], app_rows, app_fg, self.dev.last_tap,
-                                      self.dev.prior, fresh=fresh):
+                                      self.dev.prior, fresh=fresh, step=req['step']):
                 self.allow_commit = False
             try:
                 scores = super()._rank(req)
@@ -169,6 +169,15 @@ class HopaAWAgentP6(p5.HopaAWAgentP5):
                 rows=app_rows, foreground=app_fg, prior=self.dev.prior, fresh=fresh,
                 settled_no_effect=(latest.get('guard') or {}).get('verdict') == 'no_effect',
             )
+            files = getattr(self, '_files_delete', None)
+            if files is not None:
+                cov = self.state.coverage[-1] if self.state.coverage else {}
+                # Keep safety/step caps. Legacy UI-only delete completion is not proof for this skill.
+                scores, phase = files.rank(candidates=req['candidates'], scores=scores, rows=app_rows,
+                    forest=forest, foreground=app_fg, fresh=bool(fresh), prior=self.dev.prior, step=req['step'],
+                    settled_no_effect=(latest.get('guard') or {}).get('verdict') == 'no_effect',
+                    hard_stop=cov.get('stop') in ('cap', 'observation_invalid', 'empty_tree'))
+                app_dec['files_delete'] = phase
             if self.state.coverage:
                 self.state.coverage[-1]['app_skills'] = app_dec
         return scores

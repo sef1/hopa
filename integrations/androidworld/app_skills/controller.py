@@ -32,15 +32,19 @@ class AppSkills:
         self.prior_len = None
         self.step = None
         self.offer = {}
+        self.markor_creation = markor_note.CreationTrack()
 
-    @staticmethod
-    def suppress_commit(goal, rows, foreground, last_tap, prior, *, fresh):
+    def suppress_commit(self, goal, rows, foreground, last_tap, prior, *, fresh, step=None):
+        parsed = markor_note.parse_create_goal(goal)
+        if step is not None:
+            self.markor_creation.observe(parsed, rows, foreground, prior, fresh=fresh, step=step)
         return fresh and markor_note.creation_ok_is_not_save(
-            markor_note.parse_create_goal(goal), rows, foreground, last_tap, prior)
+            parsed, rows, foreground, last_tap, prior, creation_bound=step is not None and self.markor_creation.just_opened)
 
     def rank(self, *, goal, step, candidates, scores, rows, foreground, prior, fresh, settled_no_effect):
         self.offer = {}
         parsed = markor_note.parse_create_goal(goal)
+        self.markor_creation.observe(parsed, rows, foreground, prior, fresh=fresh, step=step)
         current = scroll_recovery.signature(rows, foreground) if fresh else None
         previous = self.signature
         have_action = self.prior_len is not None and len(prior) == self.prior_len + 1
@@ -48,7 +52,8 @@ class AppSkills:
         self.prior_len, self.signature, self.step = len(prior), current, step
         if not fresh:
             return list(scores), {'status': 'invalid_observation'}
-        out, self.offer, status = markor_note.decide(parsed, candidates, rows, scores, foreground=foreground)
+        out, self.offer, status = markor_note.decide(parsed, candidates, rows, scores, foreground=foreground,
+                                                     creation_bound=self.markor_creation.bound)
         out, blocked = scroll_recovery.decide(candidates, out, previous, current,
                                              prior[-1] if have_action and consecutive else None,
                                              settled_no_effect=settled_no_effect)

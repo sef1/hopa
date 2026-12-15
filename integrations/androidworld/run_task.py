@@ -185,6 +185,7 @@ def build_arg_parser():
     ap.add_argument("--seed", type=int, default=30); ap.add_argument("--max-steps", type=int, default=None); ap.add_argument("--wall-s", type=int, default=600)
     ap.add_argument("--vlm-only", action="store_true", help="skip the mmbert scorer and route every step to MAI-UI-2B")
     ap.add_argument("--allow-mock-vlm", action="store_true", help="use the mock VLM when --vlm-only is set but no real MAI-UI-2B weights are configured")
+    ap.add_argument("--files-disposable-root", metavar="CONFIGURED_BENCHMARK_ROOT", help="enable the Files verifier only on a private disposable AVD, using the task's configured root name; independently checks the primary provider and UI title")
     ap.add_argument("--auto-approve", action="store_true", help="auto-approve destructive/commit MAI-UI-2B actions (benchmark mode)")
     return ap
 
@@ -220,6 +221,9 @@ def main(argv=None):
         )
     )
     agent.setting_reader = make_setting_transport(env.controller)   # independent Settings reader; without it the toggle probe fails closed
+    if a.files_disposable_root is not None:
+        from app_skills.files_emulator_reader import make_reader
+        agent.files_target_reader = make_reader(a.adb, a.console_port, a.files_disposable_root)
     bind_step_budget(agent, explicit_max_steps=a.max_steps, default_min=budget)
 
     def _timeout(*_): raise TimeoutError("wall cap %d s" % a.wall_s)

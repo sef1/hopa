@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Synthetic fixed-score comparisons and one unchanged recorded control."""
+import ast
 import json
 from pathlib import Path
 import sys
@@ -58,6 +59,24 @@ def rank(skills, candidates, scores, rows, fg, *, goal=GOAL, step=1, prior=(), f
 
 def pick(scores):
     return max(range(len(scores)), key=scores.__getitem__)
+
+
+def filename_dialog(name='', ext='.md', ok='OK'):
+    return controller.rows_from_elements([
+        el(markor.PKG, rid=markor.DIALOG_NAME, text=name, cls='android.widget.EditText', edit=True),
+        el(markor.PKG, rid=markor.DIALOG_EXT, text=ext, cls='android.widget.EditText', edit=True),
+        el(markor.PKG, rid=markor.POSITIVE_BUTTON, text=ok, cls='android.widget.Button'),
+    ])
+
+
+def real_timed_rank():
+    # Compile just the actual wrapper method so this replay needs no AndroidEnv.
+    source = ast.parse((HARNESS / 'aw_agent_mai_fallback.py').read_text())
+    cls = next(x for x in source.body if isinstance(x, ast.ClassDef) and x.name == 'HopaAWAgentWithMaiFallback')
+    fn = next(x for x in cls.body if isinstance(x, ast.FunctionDef) and x.name == '_timed_rank')
+    ns = {'query_goal': SimpleNamespace(is_query_goal=lambda _: False)}
+    exec(compile(ast.Module(body=[fn], type_ignores=[]), str(HARNESS / 'aw_agent_mai_fallback.py'), 'exec'), ns)
+    return ns['_timed_rank']
 
 
 def listings(pkg, *, clock='12:00', content='Folder A', scroll=True):
@@ -122,6 +141,94 @@ class Replay(unittest.TestCase):
         self.assertEqual(pick(rank(skills,FORM,on,rows,markor.PKG)[0]),0)
         capped = base(FORM, vals, st=st, allow_commit=False, max_steps=2)
         self.assertEqual((pick(rank(skills,FORM,capped,rows,markor.PKG)[0]), st.coverage[-1]['stop']), (3,'cap'))
+
+    def test_titleless_editor_from_fresh_exact_dialog_transition(self):
+        s = controller.AppSkills()
+        goal = f'Create a new note in Markor named {NAME}.md with the following text: {BODY}'
+        typed = {'action_type':'input_text', 'text':NAME}
+        ok = {'action_type':'click', 'x':10, 'y':10}
+        fixed = [0.1, 0.9, 0.3, NEG]
+        blank = markor_screen(title='')
+        rank(s, FORM, fixed, filename_dialog(), markor.PKG, goal=goal, step=1)
+        rank(s, FORM, fixed, filename_dialog(NAME), markor.PKG, goal=goal, step=2, prior=[typed])
+        self.assertTrue(s.suppress_commit(goal, blank, markor.PKG, 'OK', [typed, ok], fresh=True, step=3))
+        st = PolicyState()
+        st.last_tap_label, st.last_action_kind, st.typed_any = 'OK', 'tap', True
+        vals = {'i1':0.1,'i2':0.9,'i3':-0.5}
+        off = base(FORM, vals, step=3, st=st)
+        self.assertEqual((pick(off), st.coverage[-1]['stop']), (3, 'commit'))
+        on = base(FORM, vals, step=3, st=st, allow_commit=False)
+        scores, verdict = rank(s, FORM, on, blank, markor.PKG, goal=goal, step=3, prior=[typed, ok])
+        self.assertEqual((pick(scores), verdict['markor']), (0, 'fill_blank_editor'))
+        self.assertEqual(s.text('i1'), BODY)
+        self.assertIsNone(s.text('i1'))
+        body = {'action_type':'input_text', 'text':BODY}
+        after, verdict = rank(s, FORM, fixed, markor_screen(BODY, title=''), markor.PKG,
+                              goal=goal, step=4, prior=[typed, ok, body])
+        self.assertEqual((pick(after), verdict['markor']), (1, 'body_complete'))
+
+    def test_titleless_binding_requires_complete_transaction(self):
+        goal = f'Create a new note in Markor named {NAME}.md with the following text: {BODY}'
+        fixed = [0.1, 0.9, 0.3, NEG]
+        blank = markor_screen(title='')
+        typing = {'action_type':'input_text', 'text':NAME}
+        click = {'action_type':'click', 'x':10,'y':10}
+        for scenario in ('wrong_extension', 'unknown_extension', 'wrong_name', 'prefilled', 'no_pre_dialog',
+                         'invalid_dialog', 'skipped_observation', 'bad_tap', 'cancel_button', 'another_app',
+                         'nonblank', 'still_in_dialog', 'title_stem_alone', 'non_type_action', 'multiple_editors'):
+            with self.subTest(scenario=scenario):
+                s = controller.AppSkills()
+                if scenario != 'no_pre_dialog':
+                    rank(s, FORM, fixed, filename_dialog(NAME if scenario == 'prefilled' else ''), markor.PKG, goal=goal, step=1)
+                dlg = filename_dialog('Other' if scenario == 'wrong_name' else NAME,
+                                      '.txt' if scenario == 'wrong_extension' else '.md',
+                                      'Cancel' if scenario == 'cancel_button' else 'OK')
+                if scenario == 'unknown_extension':
+                    dlg = [r for r in dlg if r['rid'] != markor.DIALOG_EXT]
+                prior = [dict(typing) if scenario != 'non_type_action' else click]
+                rank(s, FORM, fixed, dlg, markor.PKG, goal=goal, step=2, prior=prior, fresh=scenario != 'invalid_dialog')
+                prior += [dict(click, x=500) if scenario == 'bad_tap' else click]
+                fg = 'other.app' if scenario == 'another_app' else markor.PKG
+                rows = (markor_screen('preexisting', title='') if scenario == 'nonblank' else
+                        blank + dlg if scenario == 'still_in_dialog' else
+                        markor_screen(title=NAME) if scenario == 'title_stem_alone' else
+                        blank+[blank[1]] if scenario == 'multiple_editors' else blank)
+                step = 4 if scenario == 'skipped_observation' else 3
+                if scenario == 'title_stem_alone':
+                    # No matching positive tap, even though the stem is visible instead of the full name.
+                    prior[-1] = dict(click, x=500)
+                self.assertFalse(s.suppress_commit(goal, rows, fg, 'OK', prior, fresh=True, step=step))
+                self.assertIsNone(s.text('i1'))
+                self.assertEqual(rank(s, FORM, fixed, rows, fg, goal=goal, step=step, prior=prior)[0], fixed)
+
+    def test_real_wrapper_cpu_dead_swipe_keeps_app_rank_scores(self):
+        run = real_timed_rank()
+        fixed = [0.72, 0.95, 0.10, NEG]
+        s = controller.AppSkills()
+        goal = 'Delete the requested file from the Android filesystem.'
+        rows = listings(FILES)
+        rank(s, LIST, fixed, rows, FILES, goal=goal, step=1)
+        calls = []
+        def score(req):
+            calls.append(req['step'])
+            return rank(s, LIST, fixed, rows, FILES, goal=goal, step=req['step'], prior=[SWIPE], no_effect=True)[0]
+        agent = SimpleNamespace(vlm_controller=None, vlm_only=False, scorer=None,
+                                dev=SimpleNamespace(prior=[SWIPE], sigs=['same','same']),
+                                _prepare_param_slots=lambda _: None, _rank=score)
+        req = {'goal':goal, 'step':2, 'candidates':LIST}
+        scores = run(agent, req)
+        self.assertEqual((calls, pick(scores), scores[1]), ([2], 0, NEG))
+        agent._rank = lambda _: fixed
+        self.assertEqual(run(agent, req), fixed)  # skills-off still has a viable CPU rank
+        agent._rank = lambda _: [NEG, NEG, NEG, 1e9]
+        self.assertEqual(pick(run(agent, req)), 3)  # preserve hard policy stop
+        agent.vlm_controller = object()
+        agent._rank = lambda _: self.fail('VLM-on dead-swipe routing changed')
+        self.assertEqual(run(agent, req), {'fallback':True, 'fallback_reason':'unresolved_action'})
+        agent.dev.sigs = ['before', 'changed']
+        agent.state = SimpleNamespace(coverage=[{'stop':'cap'}])
+        agent._rank = lambda _: [NEG, NEG, NEG, 1e9]
+        self.assertEqual(pick(run(agent, req)), 3)  # productive swipe never takes dead-swipe handoff
 
     def test_no_partial_or_vetoed_editor_overwrite(self):
         for current, first in [('Pack the',0.1), ('',NEG)]:
