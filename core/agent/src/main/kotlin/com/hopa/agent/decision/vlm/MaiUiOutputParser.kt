@@ -234,7 +234,9 @@ object MaiUiOutputParser {
                 return inner
             }
         }
-        if (obj.containsKey("action")) {
+        if (obj.containsKey("action") ||
+            (obj["status"] as? JsonPrimitive)?.contentOrNull?.isNotBlank() == true
+        ) {
             warnings += "parsed flat action object without mobile_use envelope"
             markRepaired()
             return obj
@@ -247,8 +249,17 @@ object MaiUiOutputParser {
         warnings: MutableList<String>,
         markRepaired: () -> Unit,
     ): MaiUiAction {
-        val actionRaw = obj["action"]?.jsonPrimitive?.contentOrNull
-            ?: throw IllegalArgumentException("tool_call arguments missing 'action'")
+        val statusVal = (obj["status"] as? JsonPrimitive)?.contentOrNull?.lowercase()
+        val rawAction = (obj["action"] as? JsonPrimitive)?.contentOrNull
+        val actionRaw = if (rawAction != null) {
+            rawAction
+        } else if (!statusVal.isNullOrBlank()) {
+            warnings += "inferred terminate action from status-only object"
+            markRepaired()
+            MaiUiActionType.TERMINATE.wire
+        } else {
+            throw IllegalArgumentException("tool_call arguments missing 'action'")
+        }
         val kind = MaiUiActionType.fromWire(actionRaw)
             ?: throw IllegalArgumentException("unsupported MAI-UI action: $actionRaw")
 
@@ -258,7 +269,6 @@ object MaiUiOutputParser {
         val textVal = obj["text"]?.jsonPrimitive?.contentOrNull
         var directionVal = obj["direction"]?.jsonPrimitive?.contentOrNull?.lowercase()
         val buttonVal = obj["button"]?.jsonPrimitive?.contentOrNull?.lowercase()
-        val statusVal = obj["status"]?.jsonPrimitive?.contentOrNull?.lowercase()
 
         if (kind == MaiUiActionType.SWIPE && directionVal !in setOf("up", "down", "left", "right")) {
             directionVal = inferSwipeDirection(coord ?: startCoord, endCoord)
@@ -322,8 +332,14 @@ object MaiUiOutputParser {
     }
 
     private fun regexFallback(text: String, warnings: MutableList<String>): MaiUiAction {
+        val statusVal = STATUS_REGEX.find(text)?.groupValues?.get(1)?.lowercase()
         val actionStr = ACTION_REGEX.find(text)?.groupValues?.get(1)
-            ?: throw IllegalArgumentException("could not extract MAI-UI action from response")
+            ?: if (!statusVal.isNullOrBlank()) {
+                warnings += "inferred terminate action from status-only output"
+                MaiUiActionType.TERMINATE.wire
+            } else {
+                throw IllegalArgumentException("could not extract MAI-UI action from response")
+            }
         val kind = MaiUiActionType.fromWire(actionStr)
             ?: throw IllegalArgumentException("unsupported MAI-UI action: $actionStr")
         warnings += "extracted action via regex fallback"
@@ -353,7 +369,6 @@ object MaiUiOutputParser {
             ?.replace("\\'", "'")
         var directionVal = DIR_REGEX.find(text)?.groupValues?.get(1)?.lowercase()
         val buttonVal = BUTTON_REGEX.find(text)?.groupValues?.get(1)?.lowercase()
-        val statusVal = STATUS_REGEX.find(text)?.groupValues?.get(1)?.lowercase()
 
         if (kind == MaiUiActionType.SWIPE && directionVal !in setOf("up", "down", "left", "right")) {
             directionVal = inferSwipeDirection(coord ?: startCoord, endCoord)

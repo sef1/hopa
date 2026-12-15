@@ -364,4 +364,26 @@ class MaiUiParserAndMapperTest {
         assertEquals(500, actWithCoord.x)
         assertEquals(500, actWithCoord.y)
     }
+
+    @Test
+    fun infers_terminate_action_when_status_omits_action() {
+        val toolWrapped = """<tool_call>{"name":"mobile_use","arguments":{"status":"success"}}</tool_call>"""
+        val parsedWrapped = MaiUiOutputParser.parse(toolWrapped)
+        assertTrue(parsedWrapped.repaired)
+        assertEquals(MaiUiActionType.TERMINATE, parsedWrapped.action.action)
+        assertEquals("success", parsedWrapped.action.status)
+
+        val rawStatusFail = """{"status":"fail"}"""
+        val parsedRawFail = MaiUiOutputParser.parse(rawStatusFail)
+        assertTrue(parsedRawFail.repaired)
+        assertEquals(MaiUiActionType.TERMINATE, parsedRawFail.action.action)
+        assertEquals("fail", parsedRawFail.action.status)
+
+        // Malformed status-only payload also recovers via regex fallback.
+        val regexStatus = """<tool_call>{status="success"</tool_call>"""
+        val parsedRegex = MaiUiOutputParser.parse(regexStatus)
+        assertTrue(parsedRegex.repaired)
+        assertEquals(MaiUiActionType.TERMINATE, parsedRegex.action.action)
+        assertEquals("success", parsedRegex.action.status)
+    }
 }
