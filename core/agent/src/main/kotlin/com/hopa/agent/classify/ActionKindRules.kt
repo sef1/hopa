@@ -58,6 +58,9 @@ object ActionKindRules {
         ActionKind.UI_STOP,
         -> if (action.app.isNullOrBlank()) "needs app" else null
 
+        ActionKind.UI_KEY ->
+            if (action.text.isNullOrBlank()) "needs key name in text" else null
+
         ActionKind.APP_FUNCTION ->
             when {
                 action.app.isNullOrBlank() -> "needs app"

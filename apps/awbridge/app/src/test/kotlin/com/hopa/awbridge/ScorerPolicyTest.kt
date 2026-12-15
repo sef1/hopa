@@ -235,4 +235,55 @@ class ScorerPolicyTest {
             (outcome.decision as Decision.Say).answer,
         )
     }
+
+    @Test
+    fun vlm_system_button_enter_and_menu_route_to_ui_key_actions() = runBlocking {
+        for (button in listOf("enter", "menu")) {
+            val (rpc, server) = startMockRpc { method, _ ->
+                when (method) {
+                    "scorer.rank" -> buildJsonObject {
+                        put("fallback", JsonPrimitive(true))
+                        put("fallback_reason", JsonPrimitive("scorer_unavailable"))
+                    }
+                    "vlm.decide" -> buildJsonObject {
+                        put(
+                            "raw_response",
+                            "<thinking>Press $button</thinking>" +
+                                """<tool_call>{"name":"mobile_use","arguments":{"action":"system_button","button":"$button"}}</tool_call>""",
+                        )
+                    }
+                    "device.apps" -> buildJsonObject { put("apps", buildJsonArray {}) }
+                    else -> JsonObject(emptyMap())
+                }
+            }
+            val policy = ScorerPolicy(rpc = rpc, fallbackEnabled = true)
+            val outcome = policy.decide(
+                DecisionInput(
+                    context = TurnContext(goal = "Submit or open menu"),
+                    observation = sampleObservation(),
+                    step = 0,
+                ),
+            )
+            server.join(200)
+            assertTrue(outcome.decision is Decision.Act, "expected Act for $button, got ${outcome.decision}")
+            val action = (outcome.decision as Decision.Act).action
+            assertEquals("ui.key", action.kind)
+            assertEquals(button, action.text)
+        }
+    }
+
+    @Test
+    fun rpc_device_press_key_sends_device_key_rpc_for_enter_and_menu() = runBlocking {
+        val sent = mutableListOf<Pair<String, String?>>()
+        val (rpc, server) = startMockRpc { method, params ->
+            sent += method to params["key"]?.jsonPrimitive?.content
+            JsonObject(emptyMap())
+        }
+        val device = RpcDevice(rpc)
+        device.pressKey("enter")
+        device.pressKey("menu")
+        server.join(200)
+
+        assertEquals(listOf("device.key" to "enter", "device.key" to "menu"), sent)
+    }
 }

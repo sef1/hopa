@@ -15,6 +15,7 @@ class FakeDevice(
     var taps = 0
     var doubleTaps = 0
     var longPresses = 0
+    val pressedKeys = mutableListOf<String>()
     var launchError: Exception? = null
 
     override suspend fun observe(): Observation = observation
@@ -39,6 +40,10 @@ class FakeDevice(
     override suspend fun pressBack() = Unit
 
     override suspend fun pressHome() = Unit
+
+    override suspend fun pressKey(key: String) {
+        pressedKeys += key
+    }
 
     override suspend fun launch(packageName: String) {
         launches += 1

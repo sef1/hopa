@@ -25,6 +25,15 @@ interface DevicePort {
 
     suspend fun pressHome()
 
+    /** Press a named system key (e.g. "back", "home", "menu", "enter"). */
+    suspend fun pressKey(key: String) {
+        when (key.lowercase()) {
+            "back" -> pressBack()
+            "home" -> pressHome()
+            else -> throw UnsupportedOperationException("key '$key' is not supported by this device")
+        }
+    }
+
     suspend fun launch(packageName: String)
 
     suspend fun stop(packageName: String)

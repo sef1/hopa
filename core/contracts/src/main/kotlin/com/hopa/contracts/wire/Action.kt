@@ -31,6 +31,7 @@ enum class ActionKind(val wire: String) {
     UI_SCROLL("ui.scroll"),
     UI_BACK("ui.back"),
     UI_HOME("ui.home"),
+    UI_KEY("ui.key"),
     UI_LAUNCH("ui.launch"),
     UI_STOP("ui.stop"),
     UI_WAIT("ui.wait"),

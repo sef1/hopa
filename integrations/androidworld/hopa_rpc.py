@@ -11,8 +11,9 @@ class Device:
     """Interface the harness implements (AndroidWorld env wrapper or a fake)."""
     def observe(self): raise NotImplementedError   # {width,height,app,text,tree}
     def tap(self, ref, x, y): raise NotImplementedError
-    def double_tap(self, ref, x, y): self.tap(ref, x, y)
-    def long_press(self, ref, x, y): self.tap(ref, x, y)
+    def double_tap(self, ref, x, y): raise NotImplementedError
+    def long_press(self, ref, x, y): raise NotImplementedError
+    def press_key(self, key): raise NotImplementedError
     def type(self, text, ref): raise NotImplementedError
     def swipe(self, x1, y1, x2, y2): raise NotImplementedError
     def back(self): raise NotImplementedError
@@ -79,6 +80,7 @@ def _dispatch(m, prm, d, scorer, text_source, answer_source, app_source, vlm_sou
     if m == "device.swipe": d.swipe(prm["x1"], prm["y1"], prm["x2"], prm["y2"]); return {}
     if m == "device.back": d.back(); return {}
     if m == "device.home": d.home(); return {}
+    if m == "device.key": d.press_key(prm["key"]); return {}
     if m == "device.launch": d.launch(prm["app"]); return {}
     if m == "device.stop": d.stop(prm["app"]); return {}
     if m == "device.foreground": return {"app": d.foreground()}

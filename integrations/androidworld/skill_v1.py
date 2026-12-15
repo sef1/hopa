@@ -24,7 +24,7 @@ import re
 NEG = -1e30
 SCROLL_PROMOTE = 5e7     # above checkpoint scores, below open_app 1e8 and all p3 finish tiers
 FINISH_PROMOTE = 5e8     # same as skill_v0.FINISH_PROMOTE_SCORE; below p3 forced finish 1e9
-MAX_SCROLLS = 3
+MAX_SCROLLS = 10
 REPEAT_WINDOW = 5
 REPEAT_TAPS = 2          # a third tap of the same label on the same screen is vetoed
 
@@ -34,6 +34,32 @@ DELETE_VERBS = ("delete", "remove", "erase", "clear")
 CREATE_VERBS = ("create", "add", "save", "new", "record", "make")
 CONFIRM_LABELS = ("delete", "remove", "ok", "yes", "confirm", "continue", "clear", "erase", "allow")
 CANCEL_LABELS = ("cancel", "no", "discard", "dismiss", "not now", "don't allow", "deny")
+
+_DND_PHRASE_RE = re.compile(r"\bdo\s+not\s+disturb\b", re.I)
+_NEG_CLAUSE_RE = re.compile(r"\b(?:do\s+not|don['’]t|never)\b([^.?!;\n]*)", re.I)
+_COMMIT_ACTION_VERBS = ("save", "submit", "start", "send", "confirm")
+_NEG_VERB_RE = re.compile(r"\b(" + "|".join(_COMMIT_ACTION_VERBS) + r")\b", re.I)
+_NEG_LABEL_PREFIX_RE = re.compile(r"^(?:do\s+not|don['’]t|never|cancel|discard)\b", re.I)
+
+
+def prohibited_commit_verbs(goal):
+    """Return lowercase commit/action verbs prohibited by a negative clause in `goal`."""
+    cleaned = _DND_PHRASE_RE.sub(" ", goal or "")
+    verbs = set()
+    for m in _NEG_CLAUSE_RE.finditer(cleaned):
+        for vm in _NEG_VERB_RE.finditer(m.group(1)):
+            verbs.add(vm.group(1).lower())
+    return verbs
+
+
+def matches_prohibited_commit(text, verbs):
+    """True if a control's label matches one of `verbs` and is not itself a negative/cancel label."""
+    if not verbs:
+        return False
+    lab = _norm(first_seg(text))
+    if not lab or _NEG_LABEL_PREFIX_RE.search(lab):
+        return False
+    return any(re.search(rf"\b{re.escape(v)}\b", lab) for v in verbs)
 
 
 def _norm(s):
@@ -77,7 +103,8 @@ def dialog_policy(goal, dialog_texts, rows, candidates):
     if not dialog_texts:
         return ov, why, dict(status="no_dialog")
     verb = goal_verb(goal)
-    if verb == "other":
+    neg_verbs = prohibited_commit_verbs(goal)
+    if verb == "other" and not neg_verbs:
         return ov, why, dict(status="abstain:goal_verb_other")
     dtext = _norm(" ".join(dialog_texts))
     gtok = set(goal_tokens(goal))
@@ -94,12 +121,15 @@ def dialog_policy(goal, dialog_texts, rows, candidates):
         if not r:
             continue
         t = r.get("text")
+        if neg_verbs and "edittext" not in (r.get("cls") or "").lower() and matches_prohibited_commit(t, neg_verbs):
+            ov[k] = NEG; why[k] = "negative-commit guard: prohibited control vetoed in dialog"
+            continue
         if verb == "delete":
             if wrong_target and _label_is(t, CONFIRM_LABELS):
                 ov[k] = NEG; why[k] = "dialog about an unrelated destructive target: confirm vetoed"
             elif not wrong_target and _label_is(t, CANCEL_LABELS):
                 ov[k] = NEG; why[k] = "delete goal: cancel vetoed in the confirm dialog"
-        elif verb == "create" and _label_is(t, CANCEL_LABELS):
+        elif verb == "create" and not neg_verbs and _label_is(t, CANCEL_LABELS):
             ov[k] = NEG; why[k] = "create goal: cancel/discard vetoed in dialog"
     return ov, why, dict(status="active", verb=verb, wrong_target=wrong_target)
 
@@ -196,6 +226,16 @@ def decide_v1(goal, candidates, rows, dialog_texts, tracker, sig, scrolls_used=0
     ov, why = {}, {}
     d_ov, d_why, d_info = dialog_policy(goal, dialog_texts, rows, candidates)
     ov.update(d_ov); why.update(d_why)
+    neg_verbs = prohibited_commit_verbs(goal)
+    if neg_verbs:
+        by_ref = {r.get("ref"): r for r in rows}
+        for k, c in enumerate(candidates):
+            if c["kind"] != "node":
+                continue
+            r = by_ref.get(c.get("ref"))
+            if r and "edittext" not in (r.get("cls") or "").lower() and matches_prohibited_commit(r.get("text"), neg_verbs):
+                ov[k] = NEG
+                why.setdefault(k, "negative-commit guard: prohibited %s control vetoed" % "/".join(sorted(neg_verbs)))
     b_ov, b_why = loop_breaker(tracker, sig, rows, candidates)
     for k, v in b_ov.items():
         ov[k] = v; why.setdefault(k, b_why[k])

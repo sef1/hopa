@@ -83,6 +83,14 @@ class DecisionRulesTest {
     }
 
     @Test
+    fun a_key_action_needs_a_key_name() {
+        assertEquals(ErrorCodes.SCHEMA, error(Action(kind = "ui.key")))
+        assertEquals(ErrorCodes.SCHEMA, error(Action(kind = "ui.key", text = "   ")))
+        assertNull(error(Action(kind = "ui.key", text = "enter")))
+        assertNull(error(Action(kind = "ui.key", text = "menu")))
+    }
+
+    @Test
     fun an_unknown_kind_is_named_in_the_failure() {
         val result = DecisionRules.validate(step(Action(kind = "ui.teleport")))
         assertEquals(ErrorCodes.SCHEMA, result.errorCode)
