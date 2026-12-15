@@ -524,6 +524,44 @@ class HopaAWAgentWithMaiFallback(p6.HopaAWAgentP6):
                         selector_texts.append(str(val).strip().lower())
         return " | ".join(selector_texts) if selector_texts else visible_blob
 
+    def _category_chip_location_hint(self, els: Any) -> str:
+        """Return normalized ' around [x, y]' for a visible category chip/row, or ''."""
+        screen = getattr(self.dev, "screen", None) or (1080, 2400)
+        sw = int(screen[0]) if len(screen) >= 2 and screen[0] else 1080
+        sh = int(screen[1]) if len(screen) >= 2 and screen[1] else 2400
+        known_chips = {"food", "income", "housing", "social", "entertainment"}
+        rid_hit: Optional[tuple[int, int, int, int]] = None
+        text_hit: Optional[tuple[int, int, int, int]] = None
+        for e in (els or ()):
+            vis = (e.get("visible", True) is not False) if isinstance(e, dict) else (getattr(e, "is_visible", True) is not False)
+            is_ed = bool(e.get("editable", False)) if isinstance(e, dict) else bool(getattr(e, "is_editable", False))
+            if not vis or is_ed:
+                continue
+            bb = _el_bbox_tuple(e)
+            if bb is None or bb[2] <= bb[0] or bb[3] <= bb[1]:
+                continue
+            rid = (
+                (e.get("resource_id") or e.get("rid") or "")
+                if isinstance(e, dict)
+                else (getattr(e, "resource_id", None) or "")
+            ).lower()
+            if "category" in rid:
+                rid_hit = bb
+                break
+            txt = (
+                (e.get("text") or e.get("description") or e.get("content_description") or "")
+                if isinstance(e, dict)
+                else (getattr(e, "text", None) or getattr(e, "content_description", None) or "")
+            ).strip().lower()
+            if text_hit is None and txt in known_chips:
+                text_hit = bb
+        bb = rid_hit or text_hit
+        if bb is None:
+            return ""
+        nx = max(0, min(999, int(round(((bb[0] + bb[2]) / 2.0) * 999.0 / sw))))
+        ny = max(0, min(999, int(round(((bb[1] + bb[3]) / 2.0) * 999.0 / sh))))
+        return f" around [{nx}, {ny}]"
+
     @staticmethod
     def _visible_text_blob(els: Any) -> str:
         visible_texts: list[str] = []
@@ -639,9 +677,11 @@ class HopaAWAgentWithMaiFallback(p6.HopaAWAgentP6):
             ]
             for cat in pending_cats:
                 if not re.search(rf"\b{re.escape(cat.lower())}\b", visible_blob):
+                    chip_loc = self._category_chip_location_hint(els)
                     focus_hints.append(
-                        f"Category '{cat}' is NOT selected yet (not visible on screen — tap the "
-                        f"current category chip to open the list, select '{cat}', and only then tap Save)."
+                        f"Category '{cat}' is NOT selected yet (scrolled off-screen — swipe left "
+                        f"horizontally on the category chip row{chip_loc} to reveal '{cat}', select it, "
+                        f"and only then tap Save)."
                     )
                     break
                 pending_sel.append(cat)

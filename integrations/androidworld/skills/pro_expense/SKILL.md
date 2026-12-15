@@ -15,7 +15,7 @@ suppress_early_commit: true
 ---
 
 ## Card
-Tap `+` (or `Logs` -> `+`) -> enter Name, Amount, Note -> tap matching Category chip/option (e.g. Health Care, Social, Others) -> `SAVE`. If goal lists multiple expenses, repeat `+` -> fill -> Category -> `SAVE` for EVERY expense before terminating.
+Tap `+` (or `Logs` -> `+`) -> enter Name, Amount, Note -> select matching Category chip (if not visible, swipe left horizontally on category chip row to scroll `Health Care`/`Others` into view, then tap it) -> `SAVE`. If goal lists multiple expenses, repeat `+` -> fill -> Category -> `SAVE` for EVERY expense before terminating.
 
 ## Pitfalls
 - Leaving the default Category when the goal specifies Health Care, Social, Others, etc. fails evaluation.

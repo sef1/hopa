@@ -969,10 +969,16 @@ class Phase1AppSkillHybridHooksTests(unittest.TestCase):
         agent_s._prepare_param_slots({"goal": goal_single, "step": 4, "candidates": cands})
         self.assertFalse(agent_s.allow_commit)
 
-        # VLM on form screen sees strong Category NOT-selected hint when "Health Care" is off-screen.
-        agent_s.dev.els = [_Elem(text="Coffee", hint="Name", editable=True), _Elem(text="SAVE")]
+        # VLM on form screen sees strong Category NOT-selected hint + chip coords when "Health Care" is off-screen.
+        agent_s.dev.els = [
+            _Elem(text="Coffee", hint="Name", editable=True),
+            _Elem(text="Food", rid="com.arduia.expense:id/cd_category", bbox=(450, 750, 630, 850)),
+            _Elem(text="SAVE"),
+        ]
         agent_s._vlm_decide({"goal": goal_single, "step": 4, "reason": "unresolved_action", "screen_hash": "H1"})
-        self.assertIn("Category 'Health Care' is NOT selected yet", agent_s.vlm_client.calls[-1]["messages"][-1]["content"])
+        vlm_prompt = agent_s.vlm_client.calls[-1]["messages"][-1]["content"]
+        self.assertIn("Category 'Health Care' is NOT selected yet", vlm_prompt)
+        self.assertIn("swipe left horizontally on the category chip row around [500, 333]", vlm_prompt)
 
         agent_s.dev.els = [_Elem(text="Coffee", editable=False)]
         agent_s.dev.prior_labels = {2: "Health Care", 3: "SAVE"}
