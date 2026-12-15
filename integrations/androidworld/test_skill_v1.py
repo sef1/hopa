@@ -112,11 +112,13 @@ class Synthetic(unittest.TestCase):
     def test_delete_verify(self):
         gone, present = syn(["Ideas"]), syn(["Budget", "Ideas"])
         self.assertEqual(s.delete_verify("Budget", present, [])["state"], "not_holds")
-        self.assertEqual(s.delete_verify("Budget", gone, [])["state"], "holds")
-        self.assertEqual(s.delete_verify("Budget", gone, ["Delete?"])["state"], "unknown")
-        self.assertEqual(s.delete_verify("Budget", [], [])["state"], "unknown")
-        self.assertEqual(s.delete_verify("", gone, [])["state"], "unknown")
-        self.assertEqual(s.delete_verify("Budget", gone, [], list_screen_ok=False)["state"], "unknown")
+        self.assertEqual(s.delete_verify("Budget", gone, [], delete_triggered=True)["state"], "holds")
+        self.assertEqual(s.delete_verify("Budget", gone, ["Delete?"], delete_triggered=True)["state"], "unknown")
+        self.assertEqual(s.delete_verify("Budget", [], [], delete_triggered=True)["state"], "unknown")
+        self.assertEqual(s.delete_verify("", gone, [], delete_triggered=True)["state"], "unknown")
+        self.assertEqual(s.delete_verify("Budget", gone, [], list_screen_ok=False, delete_triggered=True)["state"], "unknown")
+        # Without a delete/confirm tap, "holds" must never fire (the bug fix).
+        self.assertEqual(s.delete_verify("Budget", gone, [])["state"], "unknown")
 
     def test_delete_finish_promoted_only_when_verified_and_never_vetoed(self):
         c = syn_cands(2, with_scroll=False)
@@ -126,8 +128,13 @@ class Synthetic(unittest.TestCase):
         # Target never seen on screen -> no false "holds" -> no finish promotion.
         d0 = s.decide_v1("Delete the note named Budget", c, syn(["Ideas", "Todo"]), [], s.Tracker(), "S")
         self.assertIsNone(d0["promote"])
-        # Target seen then absent -> holds -> finish promoted.
-        t = s.Tracker(); t.mark_seen(["Budget"])
+        # Target seen then absent, but no delete tap -> still no "holds".
+        t0 = s.Tracker(); t0.mark_seen(["Budget"])
+        d0b = s.decide_v1("Delete the note named Budget", c, syn(["Ideas", "Todo"]), [], t0, "S")
+        self.assertIsNone(d0b["promote"])
+        self.assertEqual(d0b["delete_probe"]["state"], "unknown")
+        # Target seen then absent AND a delete tap fired on a different screen -> holds -> finish promoted.
+        t = s.Tracker(); t.mark_seen(["Budget"]); t.note("PREV", "tap", "Delete")
         d2 = s.decide_v1("Delete the note named Budget", c, syn(["Ideas", "Todo"]), [], t, "S")
         self.assertEqual(d2["promote"]["index"], fin)
         sc = [-5.0, -6.0, -7.0, s.NEG]
@@ -135,7 +142,7 @@ class Synthetic(unittest.TestCase):
 
     def test_finish_promote_when_p3_made_finish_available(self):
         c = syn_cands(2, with_scroll=False); fin = len(c) - 1
-        t = s.Tracker(); t.mark_seen(["Budget"])
+        t = s.Tracker(); t.mark_seen(["Budget"]); t.note("PREV", "tap", "Delete")
         d = s.decide_v1("Delete the note named Budget", c, syn(["Ideas"]), [], t, "S")
         out = s.apply_v1([-5.0, -6.0, -7.0, 2e9], d)
         self.assertEqual(out[fin], 2e9)                     # max(): never lowers a forced tier
@@ -143,7 +150,25 @@ class Synthetic(unittest.TestCase):
     def test_delete_verify_target_not_seen(self):
         gone = syn(["Ideas"])
         self.assertEqual(s.delete_verify("Budget", gone, [], target_seen=False)["state"], "unknown")
-        self.assertEqual(s.delete_verify("Budget", gone, [], target_seen=True)["state"], "holds")
+        self.assertEqual(s.delete_verify("Budget", gone, [], target_seen=True, delete_triggered=True)["state"], "holds")
+
+    def test_tracker_delete_triggered(self):
+        t = s.Tracker()
+        self.assertFalse(t.delete_triggered("S1"))
+        t.note("S0", "tap", "Delete")
+        self.assertTrue(t.delete_triggered("S1"))    # delete tap + screen changed
+        self.assertFalse(t.delete_triggered("S0"))   # same screen -> not changed
+        t2 = s.Tracker(); t2.note("S0", "tap", "File bold_king_edited")
+        self.assertFalse(t2.delete_triggered("S1"))  # non-delete tap
+
+    def test_delete_verify_no_delete_tap_on_detail_screen(self):
+        # Navigating into a detail screen (tap on the note name) must NOT declare
+        # "holds" even though the target is absent from the now-detail tree.
+        c = syn_cands(1, with_scroll=False); fin = len(c) - 1
+        t = s.Tracker(); t.mark_seen(["Budget"]); t.note("PREV", "tap", "File bold_king_edited")
+        d = s.decide_v1("Delete the note named Budget", c, syn(["Ideas"]), [], t, "S")
+        self.assertIsNone(d["promote"])
+        self.assertEqual(d["delete_probe"]["state"], "unknown")
 
     def test_scroll_not_promoted_twice_on_same_sig(self):
         c = syn_cands(1)

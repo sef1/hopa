@@ -221,7 +221,7 @@ def scroll_to_find(goal, rows, candidates, scrolls_used, foreground=None, sig_sc
     return {}, dict(index=down[0], score=SCROLL_PROMOTE), dict(status="promote_scroll_down", scrolls_used=scrolls_used)
 
 
-def delete_verify(target_text, rows, dialog_texts, list_screen_ok=True, target_seen=True):
+def delete_verify(target_text, rows, dialog_texts, list_screen_ok=True, target_seen=True, delete_triggered=False):
     if not target_text:
         return dict(state="unknown", note="no target text")
     if not target_seen:
@@ -235,6 +235,8 @@ def delete_verify(target_text, rows, dialog_texts, list_screen_ok=True, target_s
         return dict(state="not_holds", note="target still visible")
     if not list_screen_ok:
         return dict(state="unknown", note="not on the list screen")
+    if not delete_triggered:
+        return dict(state="unknown", note="no delete/confirm tap observed (deletion not triggered)")
     return dict(state="holds", note="target absent from fresh tree")
 
 
@@ -263,6 +265,18 @@ class Tracker:
         Scrolls are recorded as "swipe" since 25f91b6e; accept both so the gate
         fires again when a scroll genuinely changes the screen."""
         return any(s == sig and kind in ("scroll", "swipe") for s, kind, _ in self.hist[-REPEAT_WINDOW:])
+
+    def delete_triggered(self, sig):
+        """True when a delete/confirm tap fired recently and the screen changed since
+        (we left the confirmation/delete view for the list). Prevents delete_verify from
+        declaring "holds" just because navigating into a detail screen changed the tree
+        while the last action was not an actual delete/confirm."""
+        for s, kind, lab in reversed(self.hist[-REPEAT_WINDOW:]):
+            if kind != "tap" or not lab:
+                continue
+            if any(re.search(rf"\b{re.escape(w)}\b", lab) for w in CONFIRM_LABELS):
+                return s != sig
+        return False
 
     def repeated_labels(self, sig):
         counts = {}
@@ -320,7 +334,9 @@ def decide_v1(goal, candidates, rows, dialog_texts, tracker, sig, scrolls_used=0
     fin = next((k for k, c in enumerate(candidates) if c["kind"] == "finish"), None)
     if goal_verb(goal) == "delete" and fin is not None:
         tt = target_text if target_text is not None else named_target(goal)
-        probe = delete_verify(tt, rows, dialog_texts, list_screen_ok, target_seen=tracker.target_seen(tt))
+        probe = delete_verify(tt, rows, dialog_texts, list_screen_ok,
+                              target_seen=tracker.target_seen(tt),
+                              delete_triggered=tracker.delete_triggered(sig))
         if probe["state"] == "holds":
             promote = dict(index=fin, score=FINISH_PROMOTE)
     if promote and promote["index"] in ov:
