@@ -20,6 +20,7 @@ import java.io.PrintStream
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonObject
@@ -39,6 +40,20 @@ class DenyGateway(private val rpc: RpcChannel) : ApprovalGateway {
     }
 }
 
+/** Benchmark-only auto-approval gateway enabled explicitly via `"auto_approve": true` in the RPC `"run"` command. */
+class AutoApproveGateway(private val rpc: RpcChannel) : ApprovalGateway {
+    override suspend fun approve(request: ApprovalRequest): Boolean {
+        rpc.notify("approval_approved", buildJsonObject { put("title", request.title) })
+        return true
+    }
+}
+
+internal fun parseAutoApprove(cmd: JsonObject): Boolean =
+    cmd["auto_approve"]?.jsonPrimitive?.booleanOrNull == true
+
+internal fun approvalGatewayFor(autoApprove: Boolean, rpc: RpcChannel): ApprovalGateway =
+    if (autoApprove) AutoApproveGateway(rpc) else DenyGateway(rpc)
+
 class SystemClock : Clock {
     override fun nowMillis(): Long = System.currentTimeMillis()
     override suspend fun sleep(millis: Long) { if (millis > 0) delay(millis) }
@@ -57,6 +72,7 @@ fun main() {
     val runId = cmd["run_id"]?.jsonPrimitive?.content ?: "aw-run"
     val fallbackEnabled = cmd["vlm_fallback"]?.jsonPrimitive?.booleanOrNull
         ?: (System.getenv("HOPA_MAI_UI_FALLBACK") == "1")
+    val autoApprove = parseAutoApprove(cmd)
     val baseConfig = MaiUiConfig.fromEnvAndProperties()
     val config = baseConfig.copy(
         primaryConfidenceThreshold = cmd["confidence_threshold"]?.jsonPrimitive?.doubleOrNull
@@ -82,7 +98,7 @@ fun main() {
         val executor = ActionExecutor(
             device = device, browser = null, system = null, sandbox = null,
             policy = { ApprovalPolicy(autonomous = true) },
-            approval = DenyGateway(rpc),
+            approval = approvalGatewayFor(autoApprove, rpc),
             recorder = recorder, factory = RunRecordFactory(clock), clock = clock,
         )
         val knowledge = CatalogSnapshot("aw", emptyList(), emptyList(), ApprovalPolicyData, emptyList())

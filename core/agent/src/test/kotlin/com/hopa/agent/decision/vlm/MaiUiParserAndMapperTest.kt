@@ -1,8 +1,10 @@
 package com.hopa.agent.decision.vlm
 
+import com.hopa.agent.action.ScrollGeometry
 import com.hopa.agent.decision.Decision
 import com.hopa.contracts.ports.InstalledApp
 import com.hopa.contracts.wire.ActionKind
+import com.hopa.contracts.wire.ScreenSize
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertTrue
@@ -230,5 +232,54 @@ class MaiUiParserAndMapperTest {
         assertEquals("com.android.settings", MaiUiActionAdapter.resolvePackageName("com.android.settings", apps))
         assertEquals("net.gsantner.markor", MaiUiActionAdapter.resolvePackageName("markor notes", apps))
         assertEquals("UnknownApp", MaiUiActionAdapter.resolvePackageName("UnknownApp", apps))
+    }
+
+    @Test
+    fun coordinateless_swipe_aligns_scroll_geometry_finger_direction_with_coordinate_swipe() {
+        val geometry = DisplayGeometry(width = 1080, height = 2400)
+        val screen = ScreenSize(width = 1080, height = 2400)
+        val scroll = ScrollGeometry()
+
+        val cases = listOf(
+            "up" to "down",
+            "down" to "up",
+            "left" to "left",
+            "right" to "right",
+        )
+        for ((fingerDir, expectedScrollDir) in cases) {
+            val noCoord = MaiUiActionAdapter.toDecision(
+                MaiUiParsedResponse(
+                    "swipe $fingerDir",
+                    MaiUiAction(MaiUiActionType.SWIPE, direction = fingerDir),
+                ),
+                geometry,
+            )
+            val scrollAct = (noCoord.decision as Decision.Act).action
+            assertEquals(ActionKind.UI_SCROLL.wire, scrollAct.kind)
+            assertEquals(expectedScrollDir, scrollAct.direction, "dir=$fingerDir")
+
+            val scrollPts = scroll.swipe(screen, scrollAct.direction!!)
+            val withCoord = MaiUiActionAdapter.toDecision(
+                MaiUiParsedResponse(
+                    "swipe $fingerDir",
+                    MaiUiAction(
+                        MaiUiActionType.SWIPE,
+                        coordinate = NormalizedPoint(500, 500),
+                        direction = fingerDir,
+                    ),
+                ),
+                geometry,
+            )
+            val swipeAct = (withCoord.decision as Decision.Act).action
+            assertEquals(ActionKind.UI_SWIPE.wire, swipeAct.kind)
+
+            // Both branches must move the finger in the exact same direction.
+            val scrollDx = scrollPts[2] - scrollPts[0]
+            val scrollDy = scrollPts[3] - scrollPts[1]
+            val swipeDx = swipeAct.toX!! - swipeAct.x!!
+            val swipeDy = swipeAct.toY!! - swipeAct.y!!
+            assertEquals(swipeDx.compareTo(0), scrollDx.compareTo(0), "dx sign for $fingerDir")
+            assertEquals(swipeDy.compareTo(0), scrollDy.compareTo(0), "dy sign for $fingerDir")
+        }
     }
 }

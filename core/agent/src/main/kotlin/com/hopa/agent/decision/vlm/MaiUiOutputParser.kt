@@ -93,6 +93,22 @@ object MaiUiOutputParser {
         )
     }
 
+    /**
+     * Parses a pre-decoded structured `action` JSON object (such as `reply["action"]`
+     * returned by the Python VLM bridge) into a validated [MaiUiParsedResponse].
+     */
+    fun parseActionObject(actionObj: JsonObject, thinking: String = ""): MaiUiParsedResponse {
+        val warnings = mutableListOf<String>()
+        var repaired = false
+        val action = decodeActionObject(actionObj, warnings) { repaired = true }
+        return MaiUiParsedResponse(
+            thinking = thinking,
+            action = action,
+            repaired = repaired,
+            warnings = warnings,
+        )
+    }
+
     private fun extractThinking(text: String): String {
         THINKING_BLOCK.find(text)?.let { return it.groupValues[1].trim() }
         if (text.contains("</think>") && !text.contains("<think")) {

@@ -19,6 +19,7 @@
         "ui.scroll",
         "ui.back",
         "ui.home",
+        "ui.key",
         "ui.launch",
         "ui.stop",
         "ui.wait",

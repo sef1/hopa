@@ -269,9 +269,34 @@ class AgentLoop(
                 }
             }
 
+            val signature = "${action.kind}|${action.ref}|${action.text}|${action.app}|${action.x},${action.y}"
+            val screenPair = "$signature|${currentScreenHash.orEmpty()}"
+
+            fun recordAndCheckRepeat(): TurnResult? {
+                if (action.kindOrNull() !in ActionKindRules.READ_ONLY) {
+                    steps += signature
+                    if (!currentScreenHash.isNullOrBlank()) {
+                        actionScreenHashes += screenPair
+                    }
+                }
+                if ((currentScreenHash.isNullOrBlank() && steps.count { it == signature } >= 3) ||
+                    (!currentScreenHash.isNullOrBlank() && actionScreenHashes.count { it == screenPair } >= 3)
+                ) {
+                    // Tapping the same field forever is a failure, not progress.
+                    return finish(
+                        answer = "I kept repeating the same step, so I stopped. " +
+                            "The screen did not react the way I expected.",
+                        error = HopaError(ErrorCodes.BLOCKED, "repeated action: ${action.kind}"),
+                    )
+                }
+                return null
+            }
+
             if (action.kind == "ui.launch") {
                 val app = action.app.orEmpty()
-                if (app.isNotEmpty() && !launched.add(app)) {
+                val fgApp = observation?.app.orEmpty()
+                val sameOrUnknownForeground = fgApp.isBlank() || fgApp.equals(app, ignoreCase = true)
+                if (app.isNotEmpty() && sameOrUnknownForeground && !launched.add(app)) {
                     // The command already put this app in front: its answer is the
                     // turn, not a reason to ask again until the step limit.
                     if (then != null) {
@@ -282,28 +307,14 @@ class AgentLoop(
                         "The app $app is already in the foreground. Do not launch it again; " +
                             "read SCREEN TREE and continue.",
                     )
+                    previousExecutionFailed = true
+                    previousFailureReason = "already_launched:$app"
+                    recordAndCheckRepeat()?.let { return it }
                     return@repeat
                 }
             }
 
-            val signature = "${action.kind}|${action.ref}|${action.text}|${action.app}|${action.x},${action.y}"
-            val screenPair = "$signature|${currentScreenHash.orEmpty()}"
-            if (action.kindOrNull() !in ActionKindRules.READ_ONLY) {
-                steps += signature
-                if (!currentScreenHash.isNullOrBlank()) {
-                    actionScreenHashes += screenPair
-                }
-            }
-            if ((currentScreenHash.isNullOrBlank() && steps.count { it == signature } >= 3) ||
-                (!currentScreenHash.isNullOrBlank() && actionScreenHashes.count { it == screenPair } >= 3)
-            ) {
-                // Tapping the same field forever is a failure, not progress.
-                return finish(
-                    answer = "I kept repeating the same step, so I stopped. " +
-                        "The screen did not react the way I expected.",
-                    error = HopaError(ErrorCodes.BLOCKED, "repeated action: ${action.kind}"),
-                )
-            }
+            recordAndCheckRepeat()?.let { return it }
             if (isCancelled()) {
                 return finish("Stopped.")
             }
@@ -355,6 +366,9 @@ class AgentLoop(
                 )
             }
             if (action.kind == "ui.launch") {
+                if (!result.record.executed) {
+                    action.app?.takeIf { it.isNotBlank() }?.let { launched.remove(it) }
+                }
                 val handoff = Handoff.of(screenRenderer.render(before))
                 if (!handoff.empty) {
                     notes += ModelMessage(

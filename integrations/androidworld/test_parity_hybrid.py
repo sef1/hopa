@@ -1,0 +1,493 @@
+"""Unit tests for H2-H3 parity fixes and MarkorCreateNote dialog-OK suppression."""
+from __future__ import annotations
+
+import io
+import json
+import os
+import sys
+import types
+import unittest
+from unittest import mock
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+import aw_agent_mai_fallback as amf
+import aw_policy_p3 as p3
+import hopa_rpc
+import run_task
+import skill_v1
+from mai_ui_client import MaiUiCompletion
+from mai_ui_fallback import MaiUiConfig, MaiUiFallbackController
+
+
+class _BBox:
+    def __init__(self, x_min, y_min, x_max, y_max):
+        self.x_min = x_min
+        self.y_min = y_min
+        self.x_max = x_max
+        self.y_max = y_max
+
+    @property
+    def center(self):
+        return ((self.x_min + self.x_max) // 2, (self.y_min + self.y_max) // 2)
+
+
+class _Elem:
+    def __init__(
+        self,
+        text=None,
+        desc=None,
+        hint=None,
+        rid=None,
+        cls="android.widget.TextView",
+        bbox=None,
+        editable=False,
+        visible=True,
+        enabled=True,
+    ):
+        self.text = text
+        self.content_description = desc
+        self.hint_text = hint
+        self.tooltip = None
+        self.resource_id = rid
+        self.class_name = cls
+        self.bbox_pixels = _BBox(*bbox) if bbox is not None else None
+        self.is_editable = editable
+        self.is_visible = visible
+        self.is_enabled = enabled
+        self.is_clickable = True
+        self.is_long_clickable = False
+        self.is_scrollable = False
+        self.is_checked = False
+        self.is_focused = False
+        self.package_name = "com.example.app"
+
+
+class _StubVlm:
+    def __init__(self, replies=None):
+        self.replies = list(replies or [])
+        self.calls = []
+
+    def complete(self, messages, images_b64, max_tokens=512, temperature=0.0, top_p=0.8, top_k=20):
+        self.calls.append({"messages": messages, "images_b64": list(images_b64)})
+        txt = (
+            self.replies.pop(0)
+            if self.replies
+            else '<thinking>tap</thinking><tool_call>{"name":"mobile_use","arguments":{"action":"click","coordinate":[500,500]}}</tool_call>'
+        )
+        return MaiUiCompletion(text=txt)
+
+
+class _FakeParamExtractor:
+    def __init__(self, slots):
+        self.slots = dict(slots)
+
+    def reset(self):
+        pass
+
+    def ensure_goal_values(self, goal, **kw):
+        return dict(self.slots)
+
+    def map_fields(self, goal, visible_labels, used, **kw):
+        return dict(self.slots)
+
+    def pending_values(self, goal, used, **kw):
+        from param_extractor import is_value_used
+
+        return [v for v in self.slots.values() if not is_value_used(v, used)]
+
+
+def _make_stub_agent(
+    els,
+    goal,
+    sigs,
+    prior=None,
+    last_tap="",
+    vlm_replies=None,
+    rank_fn=None,
+    param_extractor=None,
+    max_steps=15,
+):
+    agent = amf.HopaAWAgentWithMaiFallback.__new__(amf.HopaAWAgentWithMaiFallback)
+    agent.env = types.SimpleNamespace(hide_automation_ui=lambda: None)
+    agent.bin = "unused"
+    agent.max_steps = max_steps
+    agent._max_steps = max_steps
+    agent.auto_approve = False
+    agent.scorer = None
+    agent.mai_config = MaiUiConfig(confidence_threshold=0.30, min_margin=0.10, max_steps=max_steps)
+    agent.telemetry_logger = None
+    agent.vlm_only = False
+    agent.vlm_client = _StubVlm(vlm_replies)
+    agent.vlm_controller = MaiUiFallbackController(agent.vlm_client, config=agent.mai_config)
+    agent.param_extractor = param_extractor
+    agent._extracted_params = None
+    agent.allow_commit = True
+    agent._clipboard_text = ""
+    agent._clipboard_loaded = False
+    agent._tap_trace = []
+    agent._tap_trace_prior_len = 0
+    agent._last_step_was_vlm = False
+    agent._vlm_sticky = False
+    agent._vlm_sticky_reason = "unresolved_action"
+    agent._current_run_id = "test-parity-hybrid"
+    agent.state = p3.PolicyState()
+    agent.state.allow_stuck_finish = False
+    agent.tracker = skill_v1.Tracker()
+    agent.rank_log = []
+    agent.used = set()
+    agent.unsupported = []
+    agent.app = "example"
+
+    dev = types.SimpleNamespace()
+    dev.els = els
+    dev.sigs = list(sigs)
+    dev.prior = list(prior or [])
+    dev.last_tap = last_tap
+    dev.screen = (1080, 2400)
+    dev._pending_vlm_type_coord = None
+    dev.slider_target = None
+    dev.screenshot = lambda: b"\x89PNG\r\n\x1a\n"
+    dev.foreground = lambda: "com.example.app"
+    dev.CAND_MODE = "raw"
+    agent.dev = dev
+
+    if rank_fn is not None:
+        agent._rank = rank_fn
+    return agent
+
+
+class _CaptureStdin:
+    def __init__(self):
+        self.lines = []
+
+    def write(self, s):
+        self.lines.append(s)
+
+    def flush(self):
+        pass
+
+    def close(self):
+        pass
+
+
+class AutoApproveRpcTests(unittest.TestCase):
+    def test_hopa_rpc_run_sends_auto_approve_flag(self):
+        for flag in (False, True):
+            stdin_buf = _CaptureStdin()
+            stdout_buf = io.StringIO(json.dumps({"event": "done", "body": {"answer": ""}}) + "\n")
+            fake_proc = types.SimpleNamespace(
+                stdin=stdin_buf,
+                stdout=stdout_buf,
+                stderr=io.StringIO(""),
+                returncode=0,
+                wait=lambda timeout=30: 0,
+            )
+            with mock.patch("hopa_rpc.subprocess.Popen", return_value=fake_proc):
+                hopa_rpc.run(
+                    "awbridge",
+                    "Add expense",
+                    device=object(),
+                    scorer=lambda req: [],
+                    text_source=lambda g, r: None,
+                    answer_source=lambda g: "",
+                    auto_approve=flag,
+                )
+            cmd = json.loads("".join(stdin_buf.lines).splitlines()[0])
+            self.assertEqual(cmd["cmd"], "run")
+            self.assertIn("auto_approve", cmd)
+            self.assertIs(cmd["auto_approve"], flag)
+
+    def test_agent_step_propagates_auto_approve_to_hopa_rpc(self):
+        env = types.SimpleNamespace(hide_automation_ui=lambda: None, execute_action=lambda a: None)
+        for flag in (False, True):
+            agent = amf.HopaAWAgentWithMaiFallback(
+                env,
+                "awbridge",
+                vlm_only=True,
+                allow_mock_vlm=True,
+                auto_approve=flag,
+            )
+            self.assertIs(agent.auto_approve, flag)
+            with mock.patch("hopa_rpc.run", return_value={"done": {}, "events": [], "rc": 0}) as m_run:
+                agent.step("Add expense")
+            self.assertIs(m_run.call_args.kwargs["auto_approve"], flag)
+
+
+class MaxStepsSyncTests(unittest.TestCase):
+    def test_init_and_set_max_steps_sync_mai_config(self):
+        env = types.SimpleNamespace(hide_automation_ui=lambda: None)
+        agent = amf.HopaAWAgentWithMaiFallback(
+            env,
+            "awbridge",
+            max_steps=25,
+            vlm_only=True,
+            allow_mock_vlm=True,
+        )
+        self.assertEqual(agent.max_steps, 25)
+        self.assertEqual(agent.mai_config.max_steps, 25)
+
+        agent.set_max_steps(42)
+        self.assertEqual(agent.max_steps, 42)
+        self.assertEqual(agent._max_steps, 42)
+        self.assertEqual(agent.mai_config.max_steps, 42)
+
+        run_task.bind_step_budget(agent, explicit_max_steps=None, default_min=15)
+        agent.set_max_steps(60)
+        self.assertEqual(agent.max_steps, 60)
+        self.assertEqual(agent.mai_config.max_steps, 60)
+
+        # VLM controller honors synced max_steps (does not cap at 15).
+        dec_20 = agent.vlm_controller.decide(
+            request_id="r1",
+            goal="Create a timer",
+            step=20,
+            screenshot_bytes=b"\x89PNG\r\n\x1a\n",
+            screen_width=1080,
+            screen_height=2400,
+        )
+        self.assertFalse(dec_20.get("stop"))
+
+        dec_60 = agent.vlm_controller.decide(
+            request_id="r1",
+            goal="Create a timer",
+            step=60,
+            screenshot_bytes=b"\x89PNG\r\n\x1a\n",
+            screen_width=1080,
+            screen_height=2400,
+        )
+        self.assertTrue(dec_60.get("stop"))
+        self.assertEqual(dec_60.get("reason"), "max_steps_reached")
+
+
+class StickyVlmHandoffTests(unittest.TestCase):
+    def test_sticky_vlm_off_by_default_and_opt_in_via_env(self):
+        els = [_Elem(text="Pause", bbox=[400, 1800, 680, 2000])]
+        cands = [{"kind": "node", "ref": "i0"}, {"kind": "finish", "id": "finish"}]
+
+        def confident_rank(req):
+            agent.state.coverage.append({"step": req["step"]})
+            agent.rank_log.append({"step": req["step"], "form_guard": {}, "skill_v0": {}, "skill_v1": {}})
+            return [9.0, p3.NEG]
+
+        agent = _make_stub_agent(els, "Run the stopwatch.", ["S0", "S1"], rank_fn=confident_rank)
+
+        # Default (unset HOPA_MAI_UI_STICKY_VLM): sticky VLM is OFF so mmbert keeps control
+        # after a single VLM fallback step (prevents SimpleSmsReply/SimpleSmsSend regressions).
+        clean_env = {k: v for k, v in os.environ.items() if k != "HOPA_MAI_UI_STICKY_VLM"}
+        with mock.patch.dict(os.environ, clean_env, clear=True):
+            self.assertFalse(agent._sticky_vlm_enabled())
+            self.assertEqual(
+                agent._timed_rank({"goal": "Run the stopwatch.", "step": 1, "candidates": cands}),
+                [9.0, p3.NEG],
+            )
+            agent._vlm_decide({"goal": "Run the stopwatch.", "step": 2, "reason": "low_confidence"})
+            self.assertFalse(agent._vlm_sticky)
+            self.assertEqual(
+                agent._timed_rank({"goal": "Run the stopwatch.", "step": 3, "candidates": cands}),
+                [9.0, p3.NEG],
+            )
+
+        # Explicit opt-in HOPA_MAI_UI_STICKY_VLM="1": VLM fallback sticks across subsequent steps.
+        with mock.patch.dict(os.environ, {"HOPA_MAI_UI_STICKY_VLM": "1"}):
+            self.assertTrue(agent._sticky_vlm_enabled())
+            agent._vlm_decide({"goal": "Run the stopwatch.", "step": 4, "reason": "low_confidence"})
+            self.assertTrue(agent._vlm_sticky)
+            res5 = agent._timed_rank({"goal": "Run the stopwatch.", "step": 5, "candidates": cands})
+            self.assertEqual(res5, {"fallback": True, "fallback_reason": "low_confidence"})
+
+    def test_step_resets_sticky_vlm_on_new_episode(self):
+        env = types.SimpleNamespace(hide_automation_ui=lambda: None, execute_action=lambda a: None)
+        agent = amf.HopaAWAgentWithMaiFallback(env, "awbridge", vlm_only=True, allow_mock_vlm=True)
+        agent._vlm_sticky = True
+        with mock.patch("hopa_rpc.run", return_value={"done": {}, "events": [], "rc": 0}):
+            agent.step("Run the stopwatch.")
+        self.assertFalse(agent._vlm_sticky)
+
+    def test_sticky_vlm_preserves_skill_v0_slider_and_form_guard_pending_fills(self):
+        cands = [{"kind": "node", "ref": "i0"}, {"kind": "finish", "id": "finish"}]
+
+        with mock.patch.dict(os.environ, {"HOPA_MAI_UI_STICKY_VLM": "1"}):
+            # 1. skill_v0 Settings toggle: _vlm_decide does not stick and _timed_rank yields to skill_v0.
+            def rank_v0(req):
+                agent_v0.state.coverage.append({"step": req["step"]})
+                agent_v0.rank_log.append({
+                    "step": req["step"],
+                    "skill_v0": {"status": "active", "target": "bluetooth"},
+                    "form_guard": {},
+                    "skill_v1": {},
+                })
+                return [8.0, p3.NEG]
+
+            agent_v0 = _make_stub_agent([_Elem(text="Bluetooth")], "Turn on Bluetooth.", ["S0"], rank_fn=rank_v0)
+            agent_v0._timed_rank({"goal": "Turn on Bluetooth.", "step": 1, "candidates": cands})
+            agent_v0._vlm_decide({"goal": "Turn on Bluetooth.", "step": 1, "reason": "low_confidence"})
+            self.assertFalse(agent_v0._vlm_sticky)
+            agent_v0._vlm_sticky = True  # even if set earlier (e.g. on launcher), active skill_v0 takes over
+            self.assertEqual(agent_v0._timed_rank({"goal": "Turn on Bluetooth.", "step": 2, "candidates": cands}), [8.0, p3.NEG])
+
+            # 2. slider_rule: while no SeekBar on screen, VLM stays sticky; once SeekBar appears, slider_rule takes over.
+            seek = _Elem(cls="android.widget.SeekBar", bbox=[100, 400, 900, 500])
+
+            def rank_slider(req):
+                agent_sl.state.coverage.append({"step": req["step"]})
+                agent_sl.rank_log.append({"step": req["step"], "skill_v0": {}, "form_guard": {}, "skill_v1": {}})
+                return [1e6, p3.NEG]
+
+            agent_sl = _make_stub_agent([_Elem(text="Display")], "Set brightness to min.", ["S0"], rank_fn=rank_slider)
+            agent_sl._vlm_decide({"goal": "Set brightness to min.", "step": 1, "reason": "unresolved_action"})
+            self.assertTrue(agent_sl._vlm_sticky)
+            self.assertEqual(
+                agent_sl._timed_rank({"goal": "Set brightness to min.", "step": 2, "candidates": cands}),
+                {"fallback": True, "fallback_reason": "unresolved_action"},
+            )
+            agent_sl.dev.els = [seek]
+            agent_sl.dev.slider_target = {"ref": "i0", "level": 0.0}
+            self.assertEqual(agent_sl._timed_rank({"goal": "Set brightness to min.", "step": 3, "candidates": cands}), [1e6, p3.NEG])
+
+            # 3. form_guard pending deterministic fill: yields when promote is non-empty, resumes sticky once filled.
+            promote_map = {0: "Quarterly review"}
+
+            def rank_fg(req):
+                agent_fg.state.coverage.append({"step": req["step"]})
+                agent_fg.rank_log.append({
+                    "step": req["step"],
+                    "skill_v0": {},
+                    "form_guard": {"promote": dict(promote_map)},
+                    "skill_v1": {},
+                })
+                return [1e6 if promote_map else 4.0, p3.NEG]
+
+            agent_fg = _make_stub_agent(
+                [_Elem(hint="Description", cls="android.widget.EditText", editable=True)],
+                "Create event 'Team Sync' with description 'Quarterly review'.",
+                ["S0"],
+                rank_fn=rank_fg,
+            )
+            agent_fg._vlm_sticky = True
+            self.assertEqual(
+                agent_fg._timed_rank({"goal": "Create event 'Team Sync' with description 'Quarterly review'.", "step": 5, "candidates": cands}),
+                [1e6, p3.NEG],
+            )
+            promote_map.clear()
+            self.assertEqual(
+                agent_fg._timed_rank({"goal": "Create event 'Team Sync' with description 'Quarterly review'.", "step": 6, "candidates": cands}),
+                {"fallback": True, "fallback_reason": "unresolved_action"},
+            )
+
+    def test_sticky_vlm_preserves_cap_and_delete_verify_finish_gates(self):
+        cands = [{"kind": "node", "ref": "i0"}, {"kind": "finish", "id": "finish"}]
+
+        with mock.patch.dict(os.environ, {"HOPA_MAI_UI_STICKY_VLM": "1"}):
+            # cap finish gate intact
+            def rank_cap(req):
+                agent.state.coverage.append({"step": req["step"], "stop": "cap"})
+                agent.rank_log.append({"step": req["step"], "skill_v0": {}, "form_guard": {}, "skill_v1": {}})
+                return [p3.NEG, 1e9]
+
+            agent = _make_stub_agent([_Elem(text="1")], "Create a timer", ["S0"], rank_fn=rank_cap, max_steps=20)
+            agent._vlm_sticky = True
+            self.assertEqual(agent._timed_rank({"goal": "Create a timer", "step": 19, "candidates": cands}), [p3.NEG, 1e9])
+
+            # delete_verify finish gate intact (both score>=1e6 and delete_probe holds)
+            def rank_del(req):
+                agent.state.coverage.append({"step": req["step"]})
+                agent.rank_log.append({
+                    "step": req["step"],
+                    "skill_v0": {},
+                    "form_guard": {},
+                    "skill_v1": {"delete_probe": {"state": "holds"}},
+                })
+                return [1.0, 2.0]
+
+            agent._rank = rank_del
+            out_del = agent._timed_rank({"goal": "Delete the note foo.md", "step": 6, "candidates": cands})
+            self.assertEqual(out_del[1], skill_v1.FINISH_PROMOTE)
+
+
+class MarkorCreateNoteDialogOkTests(unittest.TestCase):
+    def test_prepare_param_slots_suppresses_ok_commit_until_body_typed(self):
+        goal = "Create a new note in Markor named 2023_01_26_wise_yacht.md with the following text: Ignorance is bliss."
+        cands = [{"kind": "node", "ref": "i0"}, {"kind": "finish", "id": "finish"}]
+        pe = _FakeParamExtractor({"filename": "2023_01_26_wise_yacht.md", "body": "Ignorance is bliss."})
+
+        # Case 1: Filename typed, tapped OK, editor EditText visible -> allow_commit suppressed.
+        editor = _Elem(rid="net.gsantner.markor:id/document__fragment__edit__content_editor__highlighting_editor", editable=True)
+        agent = _make_stub_agent(
+            [editor],
+            goal,
+            ["S1", "S2"],
+            prior=[
+                {"action_type": "input_text", "text": "2023_01_26_wise_yacht.md"},
+                {"action_type": "click", "x": 800, "y": 1400},
+            ],
+            last_tap="OK",
+            param_extractor=pe,
+        )
+        agent.used = {"2023_01_26_wise_yacht.md"}
+        agent._prepare_param_slots({"goal": goal, "step": 4, "candidates": cands})
+        self.assertFalse(agent.allow_commit)
+
+        # Case 2: Filename typed, tapped OK, editables temporarily empty -> STILL suppressed.
+        agent.dev.els = [_Elem(text="Markor", editable=False)]
+        agent._prepare_param_slots({"goal": goal, "step": 4, "candidates": cands})
+        self.assertFalse(agent.allow_commit)
+
+        # Case 3: Even without ParamExtractor (fallback goal trailing body), OK still suppressed before body typed.
+        agent_no_pe = _make_stub_agent(
+            [],
+            goal,
+            ["S1", "S2"],
+            prior=[
+                {"action_type": "input_text", "text": "2023_01_26_wise_yacht.md"},
+                {"action_type": "click", "x": 800, "y": 1400},
+            ],
+            last_tap="OK",
+            param_extractor=None,
+        )
+        agent_no_pe.used = {"2023_01_26_wise_yacht.md"}
+        agent_no_pe._prepare_param_slots({"goal": goal, "step": 4, "candidates": cands})
+        self.assertFalse(agent_no_pe.allow_commit)
+
+        # Case 4: Once body IS typed, allow_commit is restored and commit finishes cleanly.
+        agent.dev.prior.append({"action_type": "input_text", "text": "Ignorance is bliss."})
+        agent.dev.prior.append({"action_type": "click", "x": 900, "y": 120})
+        agent.dev.last_tap = "Save"
+        agent.used.add("Ignorance is bliss.")
+        agent._prepare_param_slots({"goal": goal, "step": 6, "candidates": cands})
+        self.assertTrue(agent.allow_commit)
+
+    def test_aw_policy_p3_blocks_ok_commit_when_markor_editor_visible(self):
+        cands = [{"kind": "node", "ref": "i0"}, {"kind": "finish"}]
+        ranker = lambda cs: {"node": [-1.0], "fixed": [p3.NEG] * 7}
+
+        st = p3.PolicyState()
+        st.typed_any = True
+        st.last_action_kind = "tap"
+        st.last_tap_label = "OK"
+
+        # Markor editor node present -> OK is a dialog confirm, NOT a final commit.
+        sc_editor = p3.rank_scores(
+            {"candidates": cands, "step": 5},
+            st,
+            {"i0": {"node_text": "document__fragment__edit__content_editor__highlighting_editor", "tap_ok": True}},
+            ranker,
+            15,
+            "markor",
+        )
+        self.assertEqual(sc_editor[1], p3.NEG)
+
+        # Markor folder creation (list screen, no editor/Save) -> OK still commits.
+        sc_folder = p3.rank_scores(
+            {"candidates": cands, "step": 5},
+            st,
+            {"i0": {"node_text": "my_folder", "tap_ok": True}},
+            ranker,
+            15,
+            "markor",
+        )
+        self.assertEqual(sc_folder[1], 1e9)
+
+
+if __name__ == "__main__":
+    unittest.main()

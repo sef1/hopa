@@ -19,6 +19,10 @@ _PICKER_RID_RE = re.compile(
     re.I,
 )
 _SAVE_OR_FORM_COMMIT_RE = re.compile(r"^(save|submit|create|done)\b", re.I)
+_SUBDIALOG_EDITOR_RE = re.compile(
+    r"(?:content_editor|note_editor|highlighting_editor|document__fragment__edit)",
+    re.I,
+)
 
 
 def _is_picker_or_subdialog_ok(st, nodes):
@@ -30,8 +34,11 @@ def _is_picker_or_subdialog_ok(st, nodes):
     label = (getattr(st, "last_tap_label", "") or "").strip().lower()
     if label == "ok":
         for info in (nodes or {}).values():
-            nt = (info.get("node_text") or "").split(" | ")[0].strip()
+            full_nt = info.get("node_text") or ""
+            nt = full_nt.split(" | ")[0].strip()
             if nt and _SAVE_OR_FORM_COMMIT_RE.match(nt):
+                return True
+            if full_nt and _SUBDIALOG_EDITOR_RE.search(full_nt):
                 return True
     return False
 

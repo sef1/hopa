@@ -115,7 +115,15 @@ object MaiUiActionAdapter {
                         direction = dir,
                     )
                 } else {
-                    Action(kind = ActionKind.UI_SCROLL.wire, direction = dir)
+                    // MAI-UI `swipe.direction` is finger movement, whereas ScrollGeometry treats
+                    // vertical `ui.scroll` directions ("up"/"down") as content scroll (opposite
+                    // of finger movement) and horizontal ("left"/"right") as finger movement.
+                    val scrollDir = when (dir) {
+                        "up" -> "down"
+                        "down" -> "up"
+                        else -> dir
+                    }
+                    Action(kind = ActionKind.UI_SCROLL.wire, direction = scrollDir)
                 }
                 AdaptedDecision(decision = Decision.Act(hopaAction))
             }

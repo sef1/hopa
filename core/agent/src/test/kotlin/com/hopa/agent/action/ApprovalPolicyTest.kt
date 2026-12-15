@@ -1,7 +1,9 @@
 package com.hopa.agent.action
 
+import com.hopa.agent.classify.ActionClassifier
 import com.hopa.contracts.approval.RiskLevel
 import com.hopa.contracts.wire.Action
+import com.hopa.contracts.wire.ActionKind
 import com.hopa.contracts.wire.Observation
 import com.hopa.contracts.wire.ObservationNode
 import com.hopa.contracts.wire.ScreenSize
@@ -120,5 +122,22 @@ class ApprovalPolicyTest {
         )
         assertEquals("\$4.50", context.amount)
         assertEquals("Blue Cafe", context.merchant)
+    }
+
+    @Test
+    fun ui_key_is_payment_on_payment_screen_and_sensitive_otherwise() {
+        val action = Action(kind = ActionKind.UI_KEY.wire, text = "enter")
+        val paymentScreen = screen("Checkout\nTotal ¥19.99\nPay now")
+        val normalScreen = screen("Settings\nWi-Fi")
+
+        val classifier = ActionClassifier()
+        assertEquals(RiskLevel.PAYMENT, classifier.classify(action, paymentScreen))
+        assertEquals(RiskLevel.SENSITIVE, classifier.classify(action, normalScreen))
+
+        val autonomous = ApprovalPolicy(autonomous = true)
+        assertEquals(RiskLevel.PAYMENT, autonomous.classify(action, paymentScreen))
+        assertTrue(autonomous.requiresApproval(action, paymentScreen))
+        assertFalse(autonomous.requiresApproval(action, normalScreen))
+        assertTrue(policy.requiresApproval(action, normalScreen))
     }
 }

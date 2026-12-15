@@ -491,12 +491,14 @@ class HopaAWAgent(base_agent.EnvironmentInteractingAgent):
     unsupported cases are recorded in result data, never silently dropped."""
     def __init__(self, env, bin_path, server=None, gguf=None, max_steps=10, name="hopa_loop_gguf_nodes"):
         super().__init__(env, name)
-        self.bin, self.max_steps = bin_path, max_steps
+        self.bin, self.max_steps = bin_path, int(max_steps)
+        super().set_max_steps(self.max_steps)
         # server/gguf are optional so the VLM-only path does not spawn the
         # scorer_server child process at all.
         self.scorer = Scorer(server, gguf, 4) if server and gguf else None
         self.dev = None
     def set_max_steps(self, n):
+        n = int(n)
         super().set_max_steps(n); self.max_steps = n
     def _label(self, i):
         e = self.dev.els[i]

@@ -41,6 +41,7 @@ export const INTERACTIVE_KINDS: string[] = [
   "ui.type",
   "ui.swipe",
   "ui.scroll",
+  "ui.key",
   "web.click",
   "web.type",
 ];

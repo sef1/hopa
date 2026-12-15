@@ -1,6 +1,6 @@
 # AndroidWorld Runbook (`mmbert` Primary + `MAI-UI-2B` Fallback)
 
-Instructions for booting the Android 13 (API 33) emulator and running `SystemWifiTurnOff` on Windows with the patched `scorer_server` (`c1_last_f32.gguf`) and Vulkan-accelerated `mai_ui_server` (`MAI-UI-2B.Q4_K_M.gguf` + `mmproj-Q8_0`).
+Instructions for booting the Android 13 (API 33) emulator and running `SystemWifiTurnOff` on Windows with the patched `scorer_server` (`c1_last_f32.gguf`) and Vulkan-accelerated `mai_ui_server` (`MAI-UI-2B.Q8_0.gguf` + `mmproj-Q8_0`, recommended per H5 `Q4_K_M` 0/8 vs `Q8_0` 4/8 benchmark).
 
 ---
 
@@ -14,7 +14,7 @@ Instructions for booting the Android 13 (API 33) emulator and running `SystemWif
   - `scorer_server\build\scorer_server.exe` (built statically with `DROIDFLOW_MMBERT_PACKED`; see `scorer_server/BUILD.md`).
   - `build\models\mmbert\c1_last_f32.gguf` (`577,439,712` bytes, SHA-256 `c87096534709889f4a6a1a1bd206694dbd4160b7e4bffd3a1afd17bcfc53db6d` from `sef1/android-ui-action-scorer-mmbert-small-v2-repaired`).
   - `mai_ui_server\build\mai_ui_server.exe` (Vulkan build with `C:\VulkanSDK\1.4.363.0` when `HOPA_MAI_UI_GPU_LAYERS > 0`).
-  - `build\models\mai-ui-2b\MAI-UI-2B.Q4_K_M.gguf` and `MAI-UI-2B.mmproj-Q8_0.gguf`.
+  - `build\models\mai-ui-2b\MAI-UI-2B.Q8_0.gguf` (recommended per verified H5 `Q4_K_M` 0/8 vs `Q8_0` 4/8 benchmark; `MAI-UI-2B.Q4_K_M.gguf` optional for lower memory/higher tok/s) and `MAI-UI-2B.mmproj-Q8_0.gguf`.
 
 > **Note:** Run these commands from a standard Windows PowerShell window (not a proxy-restricted shell without `no_proxy` for `127.0.0.1`, which blocks the emulator's internal loopback gRPC startup).
 
@@ -64,16 +64,19 @@ $env:VULKAN_SDK = "C:\VulkanSDK\1.4.363.0"
 # Primary rule layer + MAI-UI-2B fallback configuration
 $env:HOPA_SKILLS_V1 = "1"
 $env:HOPA_MAI_UI_SERVER = "$REPO\integrations\androidworld\mai_ui_server\build\mai_ui_server.exe"
-$env:HOPA_MAI_UI_LLM_GGUF = "$REPO\integrations\androidworld\build\models\mai-ui-2b\MAI-UI-2B.Q4_K_M.gguf"
+$env:HOPA_MAI_UI_LLM_GGUF = "$REPO\integrations\androidworld\build\models\mai-ui-2b\MAI-UI-2B.Q8_0.gguf"
 $env:HOPA_MAI_UI_MMPROJ_GGUF = "$REPO\integrations\androidworld\build\models\mai-ui-2b\MAI-UI-2B.mmproj-Q8_0.gguf"
+$env:HOPA_MAI_UI_QUANTIZATION = "Q8_0"   # inferred automatically from *q8_0*.gguf when unset
 
 # Optional speed / window / telemetry knobs (defaults shown)
 $env:HOPA_MAI_UI_GPU_LAYERS = "99"      # 0 = CPU, 99 = full Vulkan offload
-$env:HOPA_MAI_UI_CTX = "6144"           # context window tokens (default: 6144)
-$env:HOPA_MAI_UI_MAX_TOKENS = "512"     # max decode tokens per VLM call (default: 512)
-$env:HOPA_MAI_UI_HISTORY_IMAGES = "1"   # 1..3 screenshots in VLM sliding window (default: 1)
+$env:HOPA_MAI_UI_CTX = "8192"           # context window tokens (default: 8192)
+$env:HOPA_MAI_UI_MAX_TOKENS = "1024"    # max decode tokens per VLM call (default: 1024)
+$env:HOPA_MAI_UI_HISTORY_IMAGES = "3"   # 1..3 screenshots in VLM sliding window (default: 3)
 $env:HOPA_MAI_UI_MAX_PIXELS = "524288"  # 512*32*32 navigation default (262144 fast, 786432 high-res)
 $env:HOPA_MAI_UI_QA_MAX_PIXELS = "786432"  # 768*32*32 QA/OCR default for answer_query
+$env:HOPA_MAI_UI_A11Y_IN_VLM = "1"      # 1 = append compact A11y summary to user turn, 0 = pure-vision A/B
+$env:HOPA_MAI_UI_STICKY_VLM = "0"       # 0 = per-step mmbert/VLM arbitration (default), 1 = sticky VLM after fallback
 $env:HOPA_TELEMETRY_LOG = "$REPO\integrations\androidworld\build\telemetry.jsonl"
 ```
 

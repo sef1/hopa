@@ -2,6 +2,10 @@ package com.hopa.agent.loop
 
 import com.hopa.agent.action.ActionExecutor
 import com.hopa.agent.action.ApprovalPolicy
+import com.hopa.agent.decision.Decision
+import com.hopa.agent.decision.DecisionInput
+import com.hopa.agent.decision.DecisionOutcome
+import com.hopa.agent.decision.DecisionPolicy
 import com.hopa.agent.decision.DecisionRuntime
 import com.hopa.agent.decision.command.CommandDecisionPolicy
 import com.hopa.agent.decision.model.ModelDecisionPolicy
@@ -222,6 +226,74 @@ class AgentLoopTest {
         assertEquals(1, harness.device.launches)
         assertEquals(1, result.records.size)
         assertEquals("Done.", result.answer)
+    }
+
+    @Test
+    fun relaunch_is_allowed_when_foreground_app_changed_away() {
+        val device = FakeDevice(
+            observation = FakeDevice.sample(text = "Launcher").copy(app = "com.android.launcher"),
+        )
+        val harness = Harness(replies = listOf(LAUNCH, LAUNCH, "Done."), device = device)
+        val result = runBlocking {
+            harness.loop.run("run-relaunch", "trace-relaunch", TurnContext("open app")) { false }
+        }
+
+        assertEquals(2, device.launches)
+        assertEquals(2, result.records.size)
+        assertEquals("Done.", result.answer)
+    }
+
+    @Test
+    fun blocked_duplicate_launch_sets_failure_reason_and_stops_after_three_repeats() {
+        val seenInputs = mutableListOf<DecisionInput>()
+        val device = FakeDevice(
+            observation = FakeDevice.sample(text = "App").copy(app = "com.example.app"),
+        )
+        val clock = FakeClock()
+        val recorder = InMemoryRunRecorder()
+        val policy = object : DecisionPolicy {
+            override val name = "always-launch"
+            override suspend fun decide(input: DecisionInput): DecisionOutcome {
+                seenInputs += input
+                return DecisionOutcome(
+                    Decision.Act(
+                        com.hopa.contracts.wire.Action(kind = "ui.launch", app = "com.example.app"),
+                    ),
+                    policy = name,
+                )
+            }
+        }
+        val loop = AgentLoop(
+            policy = policy,
+            device = device,
+            executor = ActionExecutor(
+                device = device,
+                browser = null,
+                system = null,
+                sandbox = null,
+                policy = { ApprovalPolicy() },
+                approval = FakeApproval(),
+                recorder = recorder,
+                factory = RunRecordFactory(clock),
+                clock = clock,
+            ),
+            recorder = recorder,
+            clock = clock,
+            knowledge = TestCatalog.value,
+        )
+
+        val result = runBlocking {
+            loop.run("run-dup-loop", "trace-dup-loop", TurnContext("open app")) { false }
+        }
+
+        assertEquals(1, device.launches)
+        assertEquals(ErrorCodes.BLOCKED, result.error?.code)
+        assertEquals(3, seenInputs.size)
+        assertFalse(seenInputs[0].previousExecutionFailed)
+        assertEquals("launch_unverified", seenInputs[1].previousFailureReason)
+        assertTrue(seenInputs[2].previousExecutionFailed)
+        assertEquals("already_launched:com.example.app", seenInputs[2].previousFailureReason)
+        assertTrue(seenInputs[2].notes.any { it.content.contains("already in the foreground") })
     }
 
     @Test

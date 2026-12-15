@@ -45,14 +45,14 @@ class MaiUiConfig:
     model_name: str = "MAI-UI-2B"
     quantization: str = "Q4_K_M"
     threads: int = 4
-    context_size: int = 6144
+    context_size: int = 8192
     gpu_layers: int = 0
     temperature: float = 0.0
     top_p: float = 0.8
     top_k: int = 20
-    max_tokens: int = 512
+    max_tokens: int = 1024
     preload: bool = False
-    max_history_images: int = 1
+    max_history_images: int = 3
     min_image_pixels: int = 256 * 32 * 32
     max_image_pixels: int = 512 * 32 * 32
     qa_max_image_pixels: int = 768 * 32 * 32
@@ -63,32 +63,42 @@ class MaiUiConfig:
     max_steps: int = 15
     loop_repeat_threshold: int = 3
     redact_logs: bool = False
+    a11y_in_vlm: bool = True
 
     @classmethod
     def from_env(cls) -> "MaiUiConfig":
         env = os.environ
+        llm_gguf_path = env.get("HOPA_MAI_UI_LLM_GGUF", "")
+        raw_quant = env.get("HOPA_MAI_UI_QUANTIZATION", "").strip()
+        if raw_quant:
+            quantization = raw_quant
+        elif "q8_0" in os.path.basename(llm_gguf_path).lower():
+            quantization = "Q8_0"
+        else:
+            quantization = "Q4_K_M"
         return cls(
-            llm_gguf_path=env.get("HOPA_MAI_UI_LLM_GGUF", ""),
+            llm_gguf_path=llm_gguf_path,
             mmproj_gguf_path=env.get("HOPA_MAI_UI_MMPROJ_GGUF", ""),
             server_bin=env.get("HOPA_MAI_UI_SERVER", ""),
             openai_base_url=env.get("HOPA_MAI_UI_OPENAI_URL", ""),
             model_name=env.get("HOPA_MAI_UI_MODEL_NAME", "MAI-UI-2B"),
-            quantization=env.get("HOPA_MAI_UI_QUANTIZATION", "Q4_K_M"),
+            quantization=quantization,
             threads=int(env.get("HOPA_MAI_UI_THREADS", "4")),
-            context_size=int(env.get("HOPA_MAI_UI_CTX", "6144")),
+            context_size=int(env.get("HOPA_MAI_UI_CTX", "8192")),
             gpu_layers=int(env.get("HOPA_MAI_UI_GPU_LAYERS", "0")),
             temperature=float(env.get("HOPA_MAI_UI_TEMPERATURE", "0.0")),
             top_p=float(env.get("HOPA_MAI_UI_TOP_P", "0.8")),
             top_k=int(env.get("HOPA_MAI_UI_TOP_K", "20")),
-            max_tokens=int(env.get("HOPA_MAI_UI_MAX_TOKENS", "512")),
+            max_tokens=int(env.get("HOPA_MAI_UI_MAX_TOKENS", "1024")),
             preload=env.get("HOPA_MAI_UI_PRELOAD", "0") == "1",
-            max_history_images=max(1, min(3, int(env.get("HOPA_MAI_UI_HISTORY_IMAGES", "1")))),
+            max_history_images=max(1, min(3, int(env.get("HOPA_MAI_UI_HISTORY_IMAGES", "3")))),
             max_image_pixels=int(env.get("HOPA_MAI_UI_MAX_PIXELS", str(512 * 32 * 32))),
             qa_max_image_pixels=int(env.get("HOPA_MAI_UI_QA_MAX_PIXELS", str(768 * 32 * 32))),
             confidence_threshold=float(env.get("HOPA_MAI_UI_CONFIDENCE_THRESHOLD", "0.30")),
             min_margin=float(env.get("HOPA_MAI_UI_MIN_MARGIN", "0.10")),
             max_steps=int(env.get("HOPA_MAI_UI_MAX_STEPS", "15")),
             redact_logs=env.get("HOPA_MAI_UI_REDACT_LOGS", "0") == "1",
+            a11y_in_vlm=env.get("HOPA_MAI_UI_A11Y_IN_VLM", "1").strip().lower() not in ("0", "false", "no", "off", ""),
         )
 
 
@@ -131,13 +141,10 @@ def build_system_prompt(available_apps: Optional[List[str]] = None) -> str:
 
 
 def build_query_system_prompt(available_apps: Optional[List[str]] = None) -> str:
-    return (
-        "You are answering a question about a mobile app. You are shown the current screen; "
-        "navigate (click, swipe, back, open) only when the answer to the question is NOT yet "
-        "visible. As soon as the answer is visible in the screenshot, respond with the "
-        "\"answer\" action giving the exact, concise answer (no prose). Do NOT tap an item to "
-        "\"confirm\" it once you already know the answer — answer immediately.\n\n"
-    ) + _action_space(available_apps)
+    return build_system_prompt(available_apps) + (
+        "\n- Only emit `answer` once the requested app, folder, filter, tab, or date is open on screen "
+        "and the answer is visible; navigate first if not."
+    )
 
 
 QA_SYSTEM_PROMPT = (
@@ -681,6 +688,30 @@ class _TrajectoryItem:
     screenshot_b64: Optional[str] = None
 
 
+def _format_compressed_trajectory(items: List[_TrajectoryItem], max_chars: int = 800) -> str:
+    """Summarize trajectory steps whose screenshots dropped out of the sliding window."""
+    if not items:
+        return ""
+    lines = [
+        f"- step {item.step_index}: {json.dumps(item.action, separators=(',', ':'), ensure_ascii=False)}"
+        for item in items
+    ]
+    kept_rev: List[str] = []
+    total = 0
+    for line in reversed(lines):
+        sep = 1 if kept_rev else 0
+        if total + sep + len(line) > max_chars:
+            if not kept_rev:
+                kept_rev.append(line[:max_chars])
+            break
+        kept_rev.append(line)
+        total += sep + len(line)
+    kept_rev.reverse()
+    omitted = len(lines) - len(kept_rev)
+    header = f"Earlier steps ({omitted} older omitted):" if omitted > 0 else "Earlier steps:"
+    return header + "\n" + "\n".join(kept_rev)
+
+
 class MaiUiFallbackController:
     """Coordinates primary scorer thresholds + MAI-UI-2B multimodal fallback."""
 
@@ -724,19 +755,18 @@ class MaiUiFallbackController:
             self.config,
             max_pixels=self.config.qa_max_image_pixels,
         )
+        user_parts: List[str] = [goal]
+        if shot_b64:
+            user_parts.append("<__media__>")
+        if prior_actions_text:
+            user_parts.append(f"Recent actions:\n{prior_actions_text}")
+        if qa_screen_text and self.config.a11y_in_vlm:
+            user_parts.append(f"Visible UI elements:\n{qa_screen_text}")
         messages = [
             {"role": "system", "content": QA_SYSTEM_PROMPT},
-            {"role": "user", "content": goal},
-            {"role": "user", "content": "<__media__>"},
+            {"role": "user", "content": "\n\n".join(user_parts)},
         ]
-        ctx_parts: List[str] = []
-        if prior_actions_text:
-            ctx_parts.append(f"Recent actions:\n{prior_actions_text}")
-        if qa_screen_text:
-            ctx_parts.append(f"Visible UI elements:\n{qa_screen_text}")
-        if ctx_parts:
-            messages.append({"role": "user", "content": "\n\n".join(ctx_parts)})
-        images = [shot_b64]
+        images = [shot_b64] if shot_b64 else []
 
         def _invoke():
             return self.vlm_client.complete(
@@ -812,28 +842,21 @@ class MaiUiFallbackController:
         fallback_reason: str = "",
         clipboard_text: str = "",
     ) -> Tuple[List[Dict[str, str]], List[str]]:
+        """Build canonical alternating system/user/assistant messages for Qwen3-VL / MAI-UI."""
         window = max(1, min(3, self.config.max_history_images))
         prior_imgs = window - 1
         start_img_idx = max(0, len(self.trajectory) - prior_imgs)
 
-        system = build_query_system_prompt(available_apps) if query else build_system_prompt(available_apps)
-        messages: List[Dict[str, str]] = [
-            {"role": "system", "content": system},
-            {"role": "user", "content": goal},
-        ]
-        images: List[str] = []
-        for idx, item in enumerate(self.trajectory):
-            if idx >= start_img_idx and item.screenshot_b64:
-                images.append(item.screenshot_b64)
-                messages.append({"role": "user", "content": "<__media__>"})
-            tc = json.dumps({"name": "mobile_use", "arguments": item.action}, separators=(",", ":"))
-            messages.append({
-                "role": "assistant",
-                "content": f"<thinking>\n{item.thinking}\n</thinking>\n<tool_call>\n{tc}\n</tool_call>",
-            })
-        if current_b64:
-            images.append(current_b64)
-            messages.append({"role": "user", "content": "<__media__>"})
+        # Compress any prefix steps without kept screenshots into text so we never
+        # emit consecutive `assistant` turns or empty-image `user` turns.
+        first_kept_idx = len(self.trajectory)
+        for idx in range(start_img_idx, len(self.trajectory)):
+            if self.trajectory[idx].screenshot_b64:
+                first_kept_idx = idx
+                break
+        earlier_text = _format_compressed_trajectory(self.trajectory[:first_kept_idx])
+        kept = self.trajectory[first_kept_idx:]
+
         ctx_parts: List[str] = []
         if fallback_reason:
             ctx_parts.append(f"Fallback reason: {fallback_reason}")
@@ -841,10 +864,47 @@ class MaiUiFallbackController:
             ctx_parts.append(f"Clipboard content: {clipboard_text}")
         if prior_actions_text:
             ctx_parts.append(f"Prior actions:\n{prior_actions_text}")
-        if screen_text:
+        if screen_text and self.config.a11y_in_vlm:
             ctx_parts.append(f"Visible UI elements (0-999 normalized):\n{screen_text}")
-        if ctx_parts:
-            messages.append({"role": "user", "content": "\n\n".join(ctx_parts)})
+
+        system = build_query_system_prompt(available_apps) if query else build_system_prompt(available_apps)
+        messages: List[Dict[str, str]] = [{"role": "system", "content": system}]
+        images: List[str] = []
+
+        turn0_prefix: List[str] = [goal]
+        if earlier_text:
+            turn0_prefix.append(earlier_text)
+
+        if not kept:
+            if current_b64:
+                images.append(current_b64)
+                turn0_prefix.append("<__media__>")
+            turn0_prefix.extend(ctx_parts)
+            messages.append({"role": "user", "content": "\n\n".join(turn0_prefix)})
+            return messages, images
+
+        for k_idx, item in enumerate(kept):
+            user_parts: List[str] = list(turn0_prefix) if k_idx == 0 else []
+            if item.screenshot_b64:
+                images.append(item.screenshot_b64)
+                user_parts.append("<__media__>")
+            else:
+                user_parts.append("(screen unavailable)")
+            messages.append({"role": "user", "content": "\n\n".join(user_parts)})
+            tc = json.dumps({"name": "mobile_use", "arguments": item.action}, separators=(",", ":"))
+            messages.append({
+                "role": "assistant",
+                "content": f"<thinking>\n{item.thinking}\n</thinking>\n<tool_call>\n{tc}\n</tool_call>",
+            })
+
+        cur_parts: List[str] = []
+        if current_b64:
+            images.append(current_b64)
+            cur_parts.append("<__media__>")
+        cur_parts.extend(ctx_parts)
+        if not cur_parts:
+            cur_parts.append("(screen unavailable)")
+        messages.append({"role": "user", "content": "\n\n".join(cur_parts)})
         return messages, images
 
     def decide(
@@ -876,9 +936,11 @@ class MaiUiFallbackController:
                 "action": {"action": "terminate", "status": "fail"},
             }
 
-        a11y_text = screen_text or (
-            format_a11y_tree(elements, screen_width, screen_height) if elements is not None else ""
-        )
+        a11y_text = ""
+        if self.config.a11y_in_vlm:
+            a11y_text = screen_text or (
+                format_a11y_tree(elements, screen_width, screen_height) if elements is not None else ""
+            )
         prior_text = prior_actions_text or (
             format_prior_actions(prior_actions, last_tap=last_tap) if prior_actions else ""
         )

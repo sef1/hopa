@@ -42,7 +42,7 @@ class MaiUiServerClient:
         llm_gguf_path: str,
         mmproj_gguf_path: str,
         threads: int = 4,
-        context_size: int = 4096,
+        context_size: int = 8192,
         gpu_layers: int = 0,
         preload: bool = False,
     ) -> None:
@@ -89,7 +89,7 @@ class MaiUiServerClient:
         self,
         messages: List[Dict[str, str]],
         images_b64: List[str],
-        max_tokens: int = 384,
+        max_tokens: int = 1024,
         temperature: float = 0.0,
         top_p: float = 0.8,
         top_k: int = 20,
@@ -156,7 +156,7 @@ class MaiUiOpenAiClient:
         self,
         messages: List[Dict[str, str]],
         images_b64: List[str],
-        max_tokens: int = 384,
+        max_tokens: int = 1024,
         temperature: float = 0.0,
         top_p: float = 0.8,
         top_k: int = 20,
@@ -166,16 +166,21 @@ class MaiUiOpenAiClient:
         for msg in messages:
             content_str = msg["content"]
             if "<__media__>" in content_str and img_idx < len(images_b64):
-                b64 = images_b64[img_idx]
-                img_idx += 1
-                mime = "image/jpeg" if b64.startswith("/9j/") else "image/png"
-                api_messages.append({
-                    "role": msg["role"],
-                    "content": [{
-                        "type": "image_url",
-                        "image_url": {"url": f"data:{mime};base64,{b64}"},
-                    }],
-                })
+                parts: List[Dict[str, Any]] = []
+                segments = content_str.split("<__media__>")
+                for seg_idx, seg in enumerate(segments):
+                    text_seg = seg.strip("\n")
+                    if text_seg:
+                        parts.append({"type": "text", "text": text_seg})
+                    if seg_idx < len(segments) - 1 and img_idx < len(images_b64):
+                        b64 = images_b64[img_idx]
+                        img_idx += 1
+                        mime = "image/jpeg" if b64.startswith("/9j/") else "image/png"
+                        parts.append({
+                            "type": "image_url",
+                            "image_url": {"url": f"data:{mime};base64,{b64}"},
+                        })
+                api_messages.append({"role": msg["role"], "content": parts})
             else:
                 api_messages.append({"role": msg["role"], "content": content_str})
 

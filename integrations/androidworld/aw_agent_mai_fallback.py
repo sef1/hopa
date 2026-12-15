@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import io
 import os
+import re
 import sys
 from typing import Any, Optional
 
@@ -14,8 +15,11 @@ import aw_agent_p6 as p6
 import form_guard
 import goal_rules
 import hopa_rpc
+import p4_set_toggle
 import query_goal
+import skill_v0
 import skill_v1
+import slider_rule
 from mai_ui_client import MaiUiCompletion, MaiUiOpenAiClient, MaiUiServerClient
 from mai_ui_fallback import (
     MaiUiConfig,
@@ -142,7 +146,9 @@ class HopaAWAgentWithMaiFallback(p6.HopaAWAgentP6):
             None if vlm_only else gguf,
             max_steps=max_steps,
         )
+        self.auto_approve = bool(auto_approve)
         self.mai_config = mai_ui_config or MaiUiConfig.from_env()
+        self.mai_config.max_steps = int(self.max_steps)
         self.telemetry_logger = telemetry_logger or ModelRuntimeLogger(
             log_path=os.environ.get("HOPA_TELEMETRY_LOG") or None,
             redact_sensitive=self.mai_config.redact_logs,
@@ -204,6 +210,56 @@ class HopaAWAgentWithMaiFallback(p6.HopaAWAgentP6):
         self._tap_trace: list[tuple[str, str]] = []
         self._tap_trace_prior_len = 0
         self._last_step_was_vlm = False
+        self._vlm_sticky = False
+        self._vlm_sticky_reason = "unresolved_action"
+
+    _CONTENT_SLOT_KEYS = frozenset({
+        "body", "message", "content", "note", "notes", "text",
+        "note_text", "note_body", "body_text", "message_body", "sms_body",
+        "clipboard_content",
+    })
+    _DIALOG_OK_OR_CREATE_RE = re.compile(r"^(ok|confirm|add|create)\b", re.I)
+    _GOAL_TRAILING_BODY_RE = re.compile(
+        r"\bwith\s+(?:the\s+)?(?:following\s+)?(?:text|body|content|message|note)\s*[:\-]\s*(.+?)\s*$",
+        re.I,
+    )
+
+    def set_max_steps(self, n: int) -> None:
+        super().set_max_steps(n)
+        if getattr(self, "mai_config", None) is not None:
+            self.mai_config.max_steps = int(self.max_steps)
+
+    @staticmethod
+    def _sticky_vlm_enabled() -> bool:
+        raw = os.environ.get("HOPA_MAI_UI_STICKY_VLM", "0")
+        return raw.strip().lower() in ("1", "true", "yes", "on")
+
+    @staticmethod
+    def _skill_v0_owns_flow(goal: str, v0_dec: Optional[dict] = None) -> bool:
+        if v0_dec:
+            return v0_dec.get("status") == "active"
+        seq = p4_set_toggle.parse_goal_sequence(goal or "")
+        targets = [s.get("target") for s in (seq.get("subgoals") or ())]
+        return (
+            seq.get("status") == "ok"
+            and not seq.get("has_non_toggle")
+            and bool(targets)
+            and all(t in skill_v0.LANDMARKS for t in targets)
+        )
+
+    def _slider_owns_flow(self, goal: str) -> bool:
+        if getattr(self.dev, "slider_target", None) is not None:
+            return True
+        if slider_rule.parse_target(goal or "") is None:
+            return False
+        return any(
+            slider_rule.is_slider(getattr(e, "class_name", None))
+            for e in (getattr(self.dev, "els", None) or ())
+        )
+
+    @staticmethod
+    def _form_guard_has_pending_fill(fg: Optional[dict] = None) -> bool:
+        return bool((fg or {}).get("promote"))
 
     def _sync_tap_trace(self) -> list[tuple[str, str]]:
         if not hasattr(self, "_tap_trace"):
@@ -280,6 +336,22 @@ class HopaAWAgentWithMaiFallback(p6.HopaAWAgentP6):
             act = res.get("action") or {}
             if act.get("action") == "type":
                 self.dev._pending_vlm_type_coord = act.get("pixel_coordinate")
+        if self._sticky_vlm_enabled() and not getattr(self, "vlm_only", False):
+            last_log = self.rank_log[-1] if getattr(self, "rank_log", None) else {}
+            v0_dec = last_log.get("skill_v0") or {}
+            fg = last_log.get("form_guard") or {}
+            if (
+                not self._skill_v0_owns_flow(goal, v0_dec)
+                and not self._slider_owns_flow(goal)
+                and not self._form_guard_has_pending_fill(fg)
+            ):
+                self._vlm_sticky = True
+                raw_reason = req.get("reason")
+                self._vlm_sticky_reason = (
+                    raw_reason
+                    if raw_reason in ("low_confidence", "unresolved_action")
+                    else "unresolved_action"
+                )
         return res
 
     def _text(self, goal: str, ref: str):
@@ -347,8 +419,6 @@ class HopaAWAgentWithMaiFallback(p6.HopaAWAgentP6):
         if query_goal.is_query_goal(goal):
             return
         clipboard_text = self._ensure_clipboard(goal)
-        if self.param_extractor is None and not clipboard_text:
-            return
         run_id = getattr(self, "_current_run_id", "aw-ep-0")
         step_idx = int(req.get("step", 0))
         editables = [
@@ -390,24 +460,43 @@ class HopaAWAgentWithMaiFallback(p6.HopaAWAgentP6):
             merged = dict(self._extracted_params or {})
             merged.setdefault("clipboard_content", clipboard_text)
             self._extracted_params = merged
-        if would_commit and self._extracted_params:
-            pending = (
-                self.param_extractor.pending_values(
+        if would_commit:
+            if self.param_extractor is not None and self._extracted_params:
+                pending = self.param_extractor.pending_values(
                     goal,
                     typed_used,
                     request_id=run_id,
                     step_index=step_idx,
                 )
-                if self.param_extractor is not None
-                else []
-            )
-            if clipboard_text and not is_value_used(clipboard_text, typed_used):
+            elif self._extracted_params:
+                pending = [
+                    str(v)
+                    for v in self._extracted_params.values()
+                    if v is not None and str(v).strip() and not is_value_used(str(v), typed_used)
+                ]
+            else:
+                pending = []
+            if clipboard_text and not is_value_used(clipboard_text, typed_used) and clipboard_text not in pending:
                 pending.append(clipboard_text)
-            # Suppress COMMIT only when the resulting screen still presents editable
-            # inputs (e.g. Markor OK opening the note body editor) and goal text
-            # remains untyped; if no EditText is on screen (e.g. Save -> view),
-            # non-typed slots like date/time pickers shouldn't block completion.
-            if pending and editables:
+            untyped_content = []
+            if self._extracted_params:
+                for sk, sv in self._extracted_params.items():
+                    if sv is None or not str(sv).strip():
+                        continue
+                    if str(sk).strip().lower() in self._CONTENT_SLOT_KEYS and not is_value_used(str(sv), typed_used):
+                        untyped_content.append(str(sv))
+            if not untyped_content:
+                m_body = self._GOAL_TRAILING_BODY_RE.search(goal or "")
+                if m_body:
+                    body_val = m_body.group(1).strip()
+                    if body_val and not is_value_used(body_val, typed_used):
+                        untyped_content.append(body_val)
+            is_dialog_ok = bool(self._DIALOG_OK_OR_CREATE_RE.match((self.dev.last_tap or "").strip()))
+            # Suppress COMMIT when editable inputs remain on screen with pending values,
+            # OR when a dialog OK/Create was tapped while pending values remain, OR
+            # whenever a body/message/content/note value is still untyped (e.g. Markor
+            # New File dialog OK before typing note body).
+            if (pending and editables) or untyped_content or (is_dialog_ok and pending):
                 self.allow_commit = False
 
     def _is_negative_commit_draft_satisfied(self, goal: str, fg: dict, step_idx: int = 0) -> bool:
@@ -486,7 +575,8 @@ class HopaAWAgentWithMaiFallback(p6.HopaAWAgentP6):
             return scores
         last_log = self.rank_log[-1] if self.rank_log else {}
         fg = last_log.get("form_guard", {}) or {}
-        v0_overrides = (last_log.get("skill_v0") or {}).get("overrides") or {}
+        v0_dec = last_log.get("skill_v0") or {}
+        v0_overrides = v0_dec.get("overrides") or {}
         fg_overrides = fg.get("overrides") or {}
         fin_vetoed = fin_idx is None or fin_idx in v0_overrides or fin_idx in fg_overrides
         # Negative-commit draft satisfied (e.g. ContactsNewContactDraft with all
@@ -494,6 +584,25 @@ class HopaAWAgentWithMaiFallback(p6.HopaAWAgentP6):
         if not fin_vetoed and self._is_negative_commit_draft_satisfied(req["goal"], fg, step_idx=step_idx):
             scores[fin_idx] = max(scores[fin_idx], p6.v1.FINISH_PROMOTE)
             return scores
+        del_holds = ((last_log.get("skill_v1") or {}).get("delete_probe") or {}).get("state") == "holds"
+        if del_holds and not fin_vetoed:
+            scores[fin_idx] = max(scores[fin_idx], p6.v1.FINISH_PROMOTE)
+            return scores
+        # Sticky VLM handoff: once MAI-UI-2B activates on a non-Settings-toggle task
+        # (and neither slider_rule nor form_guard pending fill owns this step), keep
+        # routing subsequent steps to VLM so mmbert cannot hijack mid-flow.
+        if (
+            getattr(self, "_vlm_sticky", False)
+            and self._sticky_vlm_enabled()
+            and self.vlm_controller is not None
+            and not self._skill_v0_owns_flow(req["goal"], v0_dec)
+            and not self._slider_owns_flow(req["goal"])
+            and not self._form_guard_has_pending_fill(fg)
+        ):
+            return {
+                "fallback": True,
+                "fallback_reason": getattr(self, "_vlm_sticky_reason", None) or "unresolved_action",
+            }
         # Stuck (3 identical sigs / no_change) or 2-state A-B-A-B ping-pong oscillation
         # (signature alternation OR alternating Start <-> Pause tap labels even when live
         # timer digits mutate sig every step): route to VLM before looping until step cap,
@@ -503,10 +612,6 @@ class HopaAWAgentWithMaiFallback(p6.HopaAWAgentP6):
         is_stuck = bool(cov.get("stuck") or cov.get("stop") == "no_change")
         is_ping_pong = _is_ping_pong_sigs(sigs) or _is_ping_pong_taps(tap_trace)
         if is_stuck or is_ping_pong:
-            del_holds = ((last_log.get("skill_v1") or {}).get("delete_probe") or {}).get("state") == "holds"
-            if del_holds and not fin_vetoed:
-                scores[fin_idx] = max(scores[fin_idx], p6.v1.FINISH_PROMOTE)
-                return scores
             if self.vlm_controller is not None:
                 return {"fallback": True, "fallback_reason": "unresolved_action"}
             return scores
@@ -558,6 +663,10 @@ class HopaAWAgentWithMaiFallback(p6.HopaAWAgentP6):
         self._tap_trace = []
         self._tap_trace_prior_len = 0
         self._last_step_was_vlm = False
+        self._vlm_sticky = False
+        self._vlm_sticky_reason = "unresolved_action"
+        if getattr(self, "mai_config", None) is not None:
+            self.mai_config.max_steps = int(self.max_steps)
         self._ensure_clipboard(goal)
 
         r = hopa_rpc.run(
@@ -574,6 +683,7 @@ class HopaAWAgentWithMaiFallback(p6.HopaAWAgentP6):
             vlm_fallback=self.vlm_controller is not None,
             confidence_threshold=self.mai_config.confidence_threshold,
             min_margin=self.mai_config.min_margin,
+            auto_approve=bool(getattr(self, "auto_approve", False)),
         )
         # Forward the final answer into the env's interaction_cache: AndroidWorld's
         # information-retrieval / QA graders read env.interaction_cache, which is only

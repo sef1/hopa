@@ -28,12 +28,13 @@ class Device:
 def run(bin_path, goal, device, scorer, text_source, answer_source, app_source=lambda g: None,
         max_steps=14, settle_ms=0, run_id="aw-run", log=None,
         vlm_source=None, vlm_fallback=False, confidence_threshold=None,
-        min_margin=None, telemetry_log=None):
+        min_margin=None, telemetry_log=None, auto_approve=False):
     """scorer(req)->list[float]; text_source(goal,ref)->str|None; app_source(goal)->package|None; answer_source(goal)->str|None."""
     p = subprocess.Popen([bin_path], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                          stderr=subprocess.PIPE, text=True, bufsize=1)
     cmd = {"cmd": "run", "goal": goal, "max_steps": max_steps,
-           "settle_ms": settle_ms, "run_id": run_id, "vlm_fallback": bool(vlm_fallback)}
+           "settle_ms": settle_ms, "run_id": run_id, "vlm_fallback": bool(vlm_fallback),
+           "auto_approve": bool(auto_approve)}
     if confidence_threshold is not None:
         cmd["confidence_threshold"] = confidence_threshold
     if min_margin is not None:

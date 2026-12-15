@@ -10,10 +10,12 @@ import com.hopa.agent.decision.vlm.FallbackReason
 import com.hopa.agent.decision.vlm.MaiUiActionAdapter
 import com.hopa.agent.decision.vlm.MaiUiConfig
 import com.hopa.agent.decision.vlm.MaiUiOutputParser
+import com.hopa.agent.decision.vlm.MaiUiParsedResponse
 import com.hopa.contracts.ports.InstalledApp
 import com.hopa.contracts.telemetry.ModelRole
 import com.hopa.contracts.telemetry.ModelTelemetryContext
 import com.hopa.contracts.wire.Action
+import com.hopa.contracts.wire.ActionKind
 import com.hopa.contracts.wire.Observation
 import com.hopa.contracts.wire.ObservationNode
 import com.hopa.runlog.telemetry.ModelCallTimer
@@ -236,6 +238,16 @@ class ScorerPolicy(
                 put("rotation", obs.rotation)
                 put("screen_hash", input.screenHash ?: "")
                 put("screenshot_b64", input.screenshot ?: "")
+                input.previousFailureReason?.let { put("previous_failure_reason", it) }
+                if (input.launchedApps.isNotEmpty()) {
+                    put("launched_apps", JsonArray(input.launchedApps.map { JsonPrimitive(it) }))
+                }
+                val lastUserNote = input.notes.lastOrNull { it.role == "user" }?.content
+                if (input.previousFailureReason?.startsWith("already_launched:") == true &&
+                    !lastUserNote.isNullOrBlank()
+                ) {
+                    put("note", lastUserNote)
+                }
             })
         }.getOrElse { err ->
             return DecisionOutcome(
@@ -288,11 +300,26 @@ class ScorerPolicy(
             }
             return DecisionOutcome(Decision.Say(answer = msg), raw = rawText, policy = "mai-ui-2b")
         }
-        if (rawText.isBlank()) {
-            return DecisionOutcome(Decision.NoPath, policy = name)
+        val actionObj = reply["action"] as? JsonObject
+        val thinking = reply["thinking"]?.jsonPrimitive?.contentOrNull.orEmpty()
+        val parsed = actionObj?.let { obj ->
+            runCatching { MaiUiOutputParser.parseActionObject(obj, thinking = thinking) }.getOrNull()
+        } ?: rawText.takeIf { it.isNotBlank() }?.let { raw ->
+            runCatching { MaiUiOutputParser.parse(raw) }.getOrNull()
         }
-        val parsed = runCatching { MaiUiOutputParser.parse(rawText) }.getOrNull()
-            ?: return DecisionOutcome(Decision.NoPath, raw = rawText, policy = name)
+
+        if (parsed == null) {
+            val direct = directPixelDecision(actionObj)
+                ?: return DecisionOutcome(Decision.NoPath, raw = rawText.ifBlank { null }, policy = name)
+            rpc.notify("policy", buildJsonObject {
+                put("step", input.step)
+                put("picked", "mai-ui-2b:${direct.second}")
+                put("fallback", true)
+                put("fallback_reason", reason.wire)
+            })
+            return DecisionOutcome(direct.first, raw = rawText.ifBlank { null }, policy = "mai-ui-2b")
+        }
+
         val geometry = input.displayGeometry ?: DisplayGeometry(
             width = obs.screenSize.width.takeIf { it > 0 } ?: 1080,
             height = obs.screenSize.height.takeIf { it > 0 } ?: 2400,
@@ -313,12 +340,61 @@ class ScorerPolicy(
             screenText = obs.text,
             deferConfirmationToExecutor = true,
         )
+        val finalDecision = applyStructuredOverrides(adapted.decision, actionObj)
         rpc.notify("policy", buildJsonObject {
             put("step", input.step)
             put("picked", "mai-ui-2b:${parsed.action.action.wire}")
             put("fallback", true)
             put("fallback_reason", reason.wire)
         })
-        return DecisionOutcome(adapted.decision, raw = rawText, policy = "mai-ui-2b")
+        return DecisionOutcome(finalDecision, raw = rawText.ifBlank { null }, policy = "mai-ui-2b")
+    }
+
+    private fun parseIntPair(element: kotlinx.serialization.json.JsonElement?): Pair<Int, Int>? {
+        val arr = element as? JsonArray ?: return null
+        if (arr.size != 2) return null
+        val x = arr[0].jsonPrimitive.intOrNull ?: arr[0].jsonPrimitive.doubleOrNull?.toInt() ?: return null
+        val y = arr[1].jsonPrimitive.intOrNull ?: arr[1].jsonPrimitive.doubleOrNull?.toInt() ?: return null
+        return x to y
+    }
+
+    private fun applyStructuredOverrides(decision: Decision, actionObj: JsonObject?): Decision {
+        if (decision !is Decision.Act || actionObj == null) return decision
+        var act = decision.action
+        val refOverride = actionObj["ref"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
+        if (act.ref.isNullOrBlank() && refOverride != null) {
+            act = act.copy(ref = refOverride)
+        }
+        val pxCoord = parseIntPair(actionObj["pixel_coordinate"])
+        val pxStart = parseIntPair(actionObj["pixel_start_coordinate"])
+        val pxEnd = parseIntPair(actionObj["pixel_end_coordinate"])
+        act = when (act.kind) {
+            ActionKind.UI_TAP.wire, ActionKind.UI_LONG_PRESS.wire ->
+                if (pxCoord != null) act.copy(x = pxCoord.first, y = pxCoord.second) else act
+            ActionKind.UI_SWIPE.wire -> {
+                val start = pxStart ?: pxCoord
+                act.copy(
+                    x = start?.first ?: act.x,
+                    y = start?.second ?: act.y,
+                    toX = pxEnd?.first ?: act.toX,
+                    toY = pxEnd?.second ?: act.toY,
+                )
+            }
+            else -> act
+        }
+        return decision.copy(action = act)
+    }
+
+    private fun directPixelDecision(actionObj: JsonObject?): Pair<Decision, String>? {
+        if (actionObj == null) return null
+        val wire = actionObj["action"]?.jsonPrimitive?.contentOrNull?.lowercase()?.trim() ?: return null
+        val kind = when (wire) {
+            "click" -> ActionKind.UI_TAP.wire
+            "long_press" -> ActionKind.UI_LONG_PRESS.wire
+            else -> return null
+        }
+        val px = parseIntPair(actionObj["pixel_coordinate"]) ?: return null
+        val ref = actionObj["ref"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
+        return Decision.Act(Action(kind = kind, ref = ref, x = px.first, y = px.second)) to wire
     }
 }

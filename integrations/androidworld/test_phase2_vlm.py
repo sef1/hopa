@@ -149,11 +149,12 @@ class Phase2ConfigAndResolutionTests(unittest.TestCase):
     def test_phase2_config_defaults_and_env_overrides(self):
         with mock.patch.dict(os.environ, {}, clear=True):
             cfg = MaiUiConfig.from_env()
-        self.assertEqual(cfg.max_history_images, 1)
+        self.assertEqual(cfg.max_history_images, 3)
         self.assertEqual(cfg.max_image_pixels, 512 * 32 * 32)
         self.assertEqual(cfg.qa_max_image_pixels, 768 * 32 * 32)
-        self.assertEqual(cfg.max_tokens, 512)
-        self.assertEqual(cfg.context_size, 6144)
+        self.assertEqual(cfg.max_tokens, 1024)
+        self.assertEqual(cfg.context_size, 8192)
+        self.assertTrue(cfg.a11y_in_vlm)
 
         overrides = {
             "HOPA_MAI_UI_HISTORY_IMAGES": "2",
@@ -196,9 +197,9 @@ class Phase2ConfigAndResolutionTests(unittest.TestCase):
             screen_height=3120,
             screen_hash="h1",
         )
-        # Default max_history_images=1 keeps only current frame in decide.
-        self.assertEqual(len(vlm.calls[1]["images_b64"]), 1)
-        self.assertEqual(vlm.calls[1]["max_tokens"], 512)
+        # Default max_history_images=3 keeps step 0 + current frame (2 images) on step 1.
+        self.assertEqual(len(vlm.calls[1]["images_b64"]), 2)
+        self.assertEqual(vlm.calls[1]["max_tokens"], 1024)
         nav_w, nav_h = _decoded_image_size(vlm.calls[0]["images_b64"][0])
         self.assertLessEqual(nav_w * nav_h, 512 * 32 * 32)
 
@@ -283,9 +284,11 @@ class Phase2ContextInjectionTests(unittest.TestCase):
         self.assertFalse(res["stop"])
         msgs = vlm.calls[0]["messages"]
         self.assertEqual(msgs[0], {"role": "system", "content": build_system_prompt()})
-        self.assertIn({"role": "user", "content": "<__media__>"}, msgs)
-        ctx_msg = msgs[-1]["content"]
-        self.assertNotIn("<__media__>", ctx_msg)
+        self.assertEqual(len(msgs), 2)
+        self.assertEqual(msgs[1]["role"], "user")
+        ctx_msg = msgs[1]["content"]
+        self.assertIn("Delete note? No, open Notifications", ctx_msg)
+        self.assertIn("<__media__>", ctx_msg)
         self.assertIn("Fallback reason: low_confidence", ctx_msg)
         self.assertIn("Clipboard content: clip-val", ctx_msg)
         self.assertIn("open_app('Files')", ctx_msg)
@@ -302,9 +305,12 @@ class Phase2ContextInjectionTests(unittest.TestCase):
         self.assertEqual(ans, "7")
         qa_msgs = vlm.calls[1]["messages"]
         self.assertEqual(qa_msgs[0], {"role": "system", "content": QA_SYSTEM_PROMPT})
-        self.assertEqual(qa_msgs[2], {"role": "user", "content": "<__media__>"})
-        self.assertIn("[i0] (500,500) TextView: 7 files", qa_msgs[3]["content"])
-        self.assertIn("1. open_app('Files')", qa_msgs[3]["content"])
+        self.assertEqual(len(qa_msgs), 2)
+        self.assertEqual(qa_msgs[1]["role"], "user")
+        self.assertIn("How many files?", qa_msgs[1]["content"])
+        self.assertIn("<__media__>", qa_msgs[1]["content"])
+        self.assertIn("[i0] (500,500) TextView: 7 files", qa_msgs[1]["content"])
+        self.assertIn("1. open_app('Files')", qa_msgs[1]["content"])
 
     def test_agent_passes_els_prior_and_last_tap_on_vlm_decide_and_qa(self):
         els = [_Elem(text="Total: 15", bbox=[100, 300, 600, 420])]
