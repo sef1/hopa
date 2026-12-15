@@ -270,6 +270,11 @@ _CURLY_QUOTES = str.maketrans({
 # (duplicate key). Rename the second to end_coordinate so the pair survives
 # JSON parsing and the direction can be inferred.
 _DUP_COORD_RE = re.compile(r'(["\']coordinate["\']\s*:\s*\[[^\]]*\])\s*,\s*["\']coordinate["\']\s*:\s*(\[[^\]]*\])')
+# Q8_0 occasionally writes a stray quote+space before the "arguments" key,
+# e.g. `" "arguments": {...}` instead of `"arguments": {...}`.
+_STRAY_ARGS_QUOTE_RE = re.compile(r'["\']\s+(["\'][Aa]rguments["\'])')
+# Q8_0 occasionally appends a trailing `//}` (or `//...`) after the closing braces.
+_TRAILING_SLASH_COMMENT_RE = re.compile(r'//[^\n]*$')
 
 
 def _collapse_point(raw_vals: Any, warnings: List[str]) -> Tuple[int, int]:
@@ -321,6 +326,8 @@ def parse_mai_ui_output(raw_text: str) -> Dict[str, Any]:
 
     payload = re.sub(r"^```(?:json)?\s*|\s*```$", "", payload.strip(), flags=re.I)
     payload = _DUP_COORD_RE.sub(r'\1, "end_coordinate": \2', payload)
+    payload = _STRAY_ARGS_QUOTE_RE.sub(r"\1", payload)
+    payload = _TRAILING_SLASH_COMMENT_RE.sub("", payload).strip()
 
     obj: Optional[Dict[str, Any]] = None
     try:

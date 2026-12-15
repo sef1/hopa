@@ -37,6 +37,10 @@ object MaiUiOutputParser {
         """(["']coordinate["']\s*:\s*\[[^\]]*\])\s*,\s*""" +
             """["']coordinate["']\s*:\s*(\[[^\]]*\])""",
     )
+    // Q8_0 occasionally writes a stray quote+space before the "arguments" key.
+    private val STRAY_ARGS_QUOTE = Regex("""["']\s+(["'][Aa]rguments["'])""")
+    // Q8_0 occasionally appends a trailing `//}` after the closing braces.
+    private val TRAILING_SLASH_COMMENT = Regex("""//[^\n]*$""")
 
     private val ACTION_REGEX = Regex("""["']?action["']?\s*[:=]\s*["']([a-zA-Z_]+)["']""")
     private val COORD_REGEX = Regex("""["']?coordinate["']?\s*[:=]\s*\[([^\]]+)\]""")
@@ -138,7 +142,11 @@ object MaiUiOutputParser {
         markRepaired: () -> Unit,
     ): JsonObject? {
         if (payload.isBlank()) return null
-        val direct = runCatching { HopaJson.element.parseToJsonElement(payload) as? JsonObject }.getOrNull()
+        val cleaned = payload
+            .let { STRAY_ARGS_QUOTE.replace(it, "$1") }
+            .let { TRAILING_SLASH_COMMENT.replace(it, "") }
+            .trim()
+        val direct = runCatching { HopaJson.element.parseToJsonElement(cleaned) as? JsonObject }.getOrNull()
         if (direct != null) return direct
 
         var candidate = payload.trim()

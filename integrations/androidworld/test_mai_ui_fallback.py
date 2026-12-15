@@ -61,6 +61,19 @@ class MaiUiFallbackTests(unittest.TestCase):
         self.assertEqual(r3["action"]["action"], "type")
         self.assertEqual(r3["action"]["text"], "hello")
 
+    def test_parse_q8_0_stray_arguments_quote_and_trailing_slash(self):
+        # Q8_0 stray quote+space before the "arguments" key.
+        stray = '<tool_call>{"name":"mobile_use", " "arguments":{"action":"click","coordinate":[250,500]}}</tool_call>'
+        r = parse_mai_ui_output(stray)
+        self.assertEqual(r["action"]["action"], "click")
+        self.assertEqual(r["action"]["coordinate"], [250, 500])
+
+        # Q8_0 trailing `//}` after the closing braces.
+        slash = '<tool_call>{"name":"mobile_use","arguments":{"action":"type","text":"hello"}}//}</tool_call>'
+        r2 = parse_mai_ui_output(slash)
+        self.assertEqual(r2["action"]["action"], "type")
+        self.assertEqual(r2["action"]["text"], "hello")
+
     def test_parse_smart_quotes_and_infer_swipe_direction(self):
         # Curly/smart quotes + direction-less swipe with a coordinate pair.
         curly = ('<thinking>open quick settings</thinking>'
