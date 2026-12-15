@@ -215,7 +215,8 @@ class ParamExtractorTests(unittest.TestCase):
         llm = _FakeLlm(['{"name": ["Coffee", "Lunch", "Flight"], "amount_dollars": ["67.41", "10.14", "118.93"]}'])
         ex = ParamExtractor(llm)
         slots = ex.ensure_goal_values(goal)
-        self.assertEqual(slots["amount_dollars"], "67.41, 10.14, 118.93")
+        self.assertEqual(slots["name"], "Coffee")
+        self.assertEqual(slots["amount_dollars"], "67.41")
         self.assertEqual(ex._multi_item_count, 3)
         self.assertTrue(ex.has_unfilled_multi_items(goal, {"Coffee", "67.41"}))
         self.assertEqual(ex.pending_multi_count(goal, {"Coffee", "67.41"}), 2)
@@ -224,8 +225,74 @@ class ParamExtractorTests(unittest.TestCase):
         # Single-field comma-joined list (e.g. Recipe ingredients) is satisfied once typed as a whole.
         goal_r = "Create recipe Pasta with 200g flour and 2 eggs."
         ex_r = ParamExtractor(_FakeLlm(['{"title": "Pasta", "ingredients": ["200g flour", "2 eggs"]}']))
-        ex_r.ensure_goal_values(goal_r)
+        slots_r = ex_r.ensure_goal_values(goal_r)
+        self.assertEqual(slots_r["ingredients"], "200g flour, 2 eggs")
         self.assertFalse(ex_r.has_unfilled_multi_items(goal_r, {"200g flour, 2 eggs"}))
+
+    def test_expense_add_multiple_stores_first_item_and_counts_remaining_accurately(self):
+        goal = (
+            "Add the following expenses: "
+            "1) Housing $67.41 note Monthly recurring; "
+            "2) Food $10.14 note Monthly recurring; "
+            "3) Entertainment $118.93 note Remember to transfer funds."
+        )
+        llm = _FakeLlm([
+            '{"category": ["Housing", "Food", "Entertainment"], '
+            '"amount_dollars": ["67.41", "10.14", "118.93"], '
+            '"note": ["Monthly recurring", "Monthly recurring", "Remember to transfer funds"]}'
+        ])
+        ex = ParamExtractor(llm)
+        slots = ex.ensure_goal_values(goal)
+        # Multi-item submission keys NOT in _LIST_JOIN_KEYS store item #1, never comma-joined.
+        self.assertEqual(slots["category"], "Housing")
+        self.assertEqual(slots["amount_dollars"], "67.41")
+        self.assertEqual(slots["note"], "Monthly recurring")
+        self.assertEqual(ex._multi_item_count, 3)
+        self.assertEqual(ex.pending_multi_count(goal, set()), 3)
+
+        # After Expense #1 is filled, slots["amount_dollars"] ("67.41") is in `used`,
+        # yet pending_multi_count MUST NOT skip the multi-slot via is_value_used(slots[k], used).
+        used_1 = {"Housing", "67.41", "Monthly recurring"}
+        self.assertEqual(ex.pending_multi_count(goal, used_1), 2)
+        self.assertTrue(ex.has_unfilled_multi_items(goal, used_1))
+        self.assertEqual(
+            ex.next_multi_slot_values(used_1),
+            {
+                "category": "Food",
+                "amount_dollars": "10.14",
+                "note": "Remember to transfer funds",
+            },
+        )
+
+        # After Expense #2 is filled, 1 item remains.
+        used_2 = used_1 | {"Food", "10.14"}
+        self.assertEqual(ex.pending_multi_count(goal, used_2), 1)
+        self.assertEqual(
+            ex.next_multi_slot_values(used_2),
+            {
+                "category": "Entertainment",
+                "amount_dollars": "118.93",
+                "note": "Remember to transfer funds",
+            },
+        )
+
+        # After Expense #3 is filled, 0 items remain.
+        used_3 = used_2 | {"Entertainment", "118.93", "Remember to transfer funds"}
+        self.assertEqual(ex.pending_multi_count(goal, used_3), 0)
+        self.assertFalse(ex.has_unfilled_multi_items(goal, used_3))
+        self.assertEqual(ex.next_multi_slot_values(used_3), {})
+
+    def test_list_join_keys_remain_comma_joined_in_slots_and_excluded_from_next_multi(self):
+        goal = "Create recipe Soup with directions: Boil water, Add salt; tags: quick, easy."
+        llm = _FakeLlm([
+            '{"title": "Soup", "directions": ["Boil water", "Add salt"], "tags": ["quick", "easy"]}'
+        ])
+        ex = ParamExtractor(llm)
+        slots = ex.ensure_goal_values(goal)
+        self.assertEqual(slots["directions"], "Boil water, Add salt")
+        self.assertEqual(slots["tags"], "quick, easy")
+        self.assertEqual(ex.next_multi_slot_values(set()), {})
+        self.assertFalse(ex.has_unfilled_multi_items(goal, {"Boil water, Add salt", "quick, easy"}))
 
     def test_map_fields_cache_does_not_bust_when_edit_text_changes(self):
         goal = "Add expense Coffee $10.14, Lunch $20.00"

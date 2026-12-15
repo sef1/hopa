@@ -28,6 +28,10 @@ _QUOTED_SPAN_RE = re.compile(r"""["“'‘][^"”’\n]{1,200}?["”’'](?![a-z
 _PICKER_EXACT_TOKENS = frozenset(("numberpicker", "timepicker", "datepicker"))
 _PICKER_QUALIFIERS = frozenset(("date", "time", "number", "hour", "minute", "day", "month", "year"))
 _MATERIAL_PICKER_TOKENS = frozenset(("hour", "minute", "timepicker", "datepicker"))
+_DROPDOWN_OPTION_TEXTS = frozenset(("mobile", "home", "work", "other", "custom", "food", "personal"))
+_FREE_TEXT_LABEL_TOKENS = frozenset((
+    "first", "last", "middle", "given", "family", "title", "note", "body", "email", "address",
+))
 _CAMEL_RE = re.compile(r"([a-z0-9])([A-Z])")
 
 
@@ -70,6 +74,24 @@ def is_picker_input(element):
     return False
 
 
+def is_dropdown_field(element):
+    """True when `element` is an editable dropdown/spinner selector (never `ui.type` into it)."""
+    if element is None or not getattr(element, "is_editable", False):
+        return False
+    cls_low = (getattr(element, "class_name", None) or "").lower()
+    rid_low = (getattr(element, "resource_id", None) or "").lower()
+    if "spinner" in cls_low or "dropdown" in rid_low:
+        return True
+    toks = _label_tokens(_field_label(element))
+    is_selector_label = ("label" in toks) or ("category" in toks) or ("phone_type" in rid_low)
+    if not is_selector_label:
+        return False
+    if toks & _FREE_TEXT_LABEL_TOKENS:
+        return False
+    text_low = (getattr(element, "text", None) or "").strip().lower()
+    return text_low in _DROPDOWN_OPTION_TEXTS
+
+
 def _is_active_editable(goal, element):
     return (
         element is not None
@@ -78,6 +100,7 @@ def _is_active_editable(goal, element):
         and bool(getattr(element, "is_enabled", True))
         and not is_unrelated_search_field(goal, element)
         and not is_picker_input(element)
+        and not is_dropdown_field(element)
     )
 
 

@@ -948,6 +948,108 @@ class Phase1AppSkillHybridHooksTests(unittest.TestCase):
         agent_c.dev.els = [fn, ln, ph, _Elem(text="Work", editable=False)]
         self.assertTrue(agent_c._is_negative_commit_draft_satisfied(goal_c, {}))
 
+    def test_round2_category_name_multi_save_clock_stopwatch_contacts_and_files_hints(self):
+        import form_guard
+        cands = [{"kind": "node", "ref": "i0"}, {"kind": "finish", "id": "finish"}]
+
+        # 1. "category_name" blocks commit until tapped in prior_labels (ExpenseAddSingle).
+        goal_single = "Add an expense Coffee for $12.50 under Health Care in Pro Expense."
+        agent_s = _make_stub_agent(
+            [],
+            goal_single,
+            ["S1", "S2"],
+            prior=[{"action_type": "input_text", "text": "Coffee"}, {"action_type": "input_text", "text": "12.50"}, {"action_type": "click", "x": 500, "y": 900}],
+            last_tap="SAVE",
+            param_extractor=_FakeParamExtractor({"name": "Coffee", "amount": "12.50", "category_name": "Health Care"}),
+        )
+        agent_s.app = "pro expense"
+        agent_s.dev.foreground = lambda: "com.arduia.expense"
+        agent_s.dev.prior_labels = {2: "SAVE"}
+        agent_s.used = {"Coffee", "12.50"}
+        agent_s._prepare_param_slots({"goal": goal_single, "step": 4, "candidates": cands})
+        self.assertFalse(agent_s.allow_commit)
+
+        # VLM on form screen sees Pending selection hint for "Health Care".
+        agent_s.dev.els = [_Elem(text="Coffee", hint="Name", editable=True), _Elem(text="SAVE")]
+        agent_s._vlm_decide({"goal": goal_single, "step": 4, "reason": "unresolved_action", "screen_hash": "H1"})
+        self.assertIn("Pending selection: tap/select 'Health Care'", agent_s.vlm_client.calls[-1]["messages"][-1]["content"])
+
+        agent_s.dev.els = [_Elem(text="Coffee", editable=False)]
+        agent_s.dev.prior_labels = {2: "Health Care", 3: "SAVE"}
+        agent_s._prepare_param_slots({"goal": goal_single, "step": 5, "candidates": cands})
+        self.assertTrue(agent_s.allow_commit)
+
+        # 2. Multi-save guard: even when items are in used, < multi_count SAVE clicks keeps allow_commit=False.
+        goal_multi = "Add expenses: Coffee $67.41, Lunch $10.14, Flight $118.93 in Pro Expense."
+        pe_multi = _FakeParamExtractor({"name": "Coffee", "amount": "67.41"})
+        pe_multi._multi_item_count = 3
+        agent_m = _make_stub_agent(
+            [],
+            goal_multi,
+            ["S1", "S2"],
+            prior=[
+                {"action_type": "input_text", "text": "Coffee"},
+                {"action_type": "click", "x": 500, "y": 900},
+                {"action_type": "input_text", "text": "Lunch"},
+                {"action_type": "click", "x": 500, "y": 900},
+            ],
+            last_tap="SAVE",
+            param_extractor=pe_multi,
+        )
+        agent_m.app = "pro expense"
+        agent_m.dev.foreground = lambda: "com.arduia.expense"
+        agent_m.used = {"Coffee", "67.41"}
+        agent_m.dev.prior_labels = {1: "SAVE", 3: "SAVE"}  # only 2 saves < 3
+        agent_m._prepare_param_slots({"goal": goal_multi, "step": 6, "candidates": cands})
+        self.assertFalse(agent_m.allow_commit)
+
+        agent_m.dev.prior.append({"action_type": "click", "x": 500, "y": 900})
+        agent_m.dev.prior_labels[4] = "SAVE"  # 3 saves == 3
+        agent_m._prepare_param_slots({"goal": goal_multi, "step": 8, "candidates": cands})
+        self.assertTrue(agent_m.allow_commit)
+
+        # 3. Clock Stopwatch focus_hint: Pause (running) vs Start (paused).
+        goal_sw = "Run the stopwatch."
+        agent_sw = _make_stub_agent([_Elem(text="Pause", bbox=[400, 1800, 680, 2000])], goal_sw, ["S0", "S1"])
+        agent_sw.dev.foreground = lambda: "com.google.android.deskclock"
+        agent_sw._vlm_decide({"goal": goal_sw, "step": 2, "reason": "unresolved_action", "screen_hash": "H_SW1"})
+        sw_msg_running = agent_sw.vlm_client.calls[-1]["messages"][-1]["content"]
+        self.assertIn("Stopwatch button currently reads 'Pause', meaning it IS RUNNING right now", sw_msg_running)
+
+        agent_sw.dev.els = [_Elem(text="Start", bbox=[400, 1800, 680, 2000])]
+        agent_sw._vlm_decide({"goal": goal_sw, "step": 3, "reason": "unresolved_action", "screen_hash": "H_SW2"})
+        sw_msg_paused = agent_sw.vlm_client.calls[-1]["messages"][-1]["content"]
+        self.assertIn("Stopwatch button currently reads 'Start' (PAUSED)", sw_msg_paused)
+
+        # 4. Contacts dropdown field excluded from sticky check + Pending selection hint for Work.
+        goal_c = "Create a new contact for Hugo Pereira. Work phone +13920741751. Do NOT hit save."
+        dropdown = _Elem(
+            text="Mobile",
+            hint="Mobile Phone Label",
+            cls="android.widget.Spinner",
+            editable=True,
+        )
+        agent_dd = _make_stub_agent([dropdown], goal_c, ["S0", "S1"])
+        agent_dd._extracted_params = {"phone_label": "Work"}
+        self.assertTrue(agent_dd._should_latch_sticky({"goal": goal_c, "reason": "low_confidence"}))
+        agent_dd._vlm_decide({"goal": goal_c, "step": 3, "reason": "low_confidence", "screen_hash": "H_DD"})
+        self.assertIn("Pending selection: tap/select 'Work'", agent_dd.vlm_client.calls[-1]["messages"][-1]["content"])
+
+        # 5. FilesDeleteFile prefix disambiguation hint when both exact & edited_<target> appear.
+        goal_del = "Delete the file q2a8_fancy_banana.mp3 from Files"
+        agent_del = _make_stub_agent(
+            [
+                _Elem(text="edited_q2a8_fancy_banana.mp3", bbox=[50, 400, 900, 500]),
+                _Elem(text="q2a8_fancy_banana.mp3", bbox=[50, 520, 900, 620]),
+            ],
+            goal_del,
+            ["S0", "S1"],
+        )
+        agent_del._vlm_decide({"goal": goal_del, "step": 4, "reason": "unresolved_action", "screen_hash": "H_DEL"})
+        del_msg = agent_del.vlm_client.calls[-1]["messages"][-1]["content"]
+        self.assertIn("Important: tap ONLY the exact target 'q2a8_fancy_banana.mp3'", del_msg)
+        self.assertIn("edited_q2a8_fancy_banana.mp3", del_msg)
+
 
 if __name__ == "__main__":
     unittest.main()

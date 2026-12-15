@@ -368,16 +368,18 @@ class HopaAWAgentWithMaiFallback(p6.HopaAWAgentP6):
             return True  # stuck / ping-pong / empty-tree: mmbert has nothing to contribute
         if reason in ("low_confidence", "low_margin"):
             # Latch only on a non-form control screen (no real form editable field):
-            # ignore unrelated search bars and date/time picker inputs so mmbert does
-            # not hijack navigation/delete flows like SimpleCalendarDeleteOneEvent.
+            # ignore unrelated search bars, date/time picker inputs, and dropdown/spinner
+            # fields so mmbert does not hijack navigation/delete/draft flows.
             goal = req.get("goal", "")
             els = getattr(self.dev, "els", None) or ()
             from aw_policy_p3 import _PICKER_RID_RE
+            is_dd_fn = getattr(form_guard, "is_dropdown_field", None)
             has_form_editable = any(
                 getattr(e, "is_editable", False)
                 and not form_guard.is_unrelated_search_field(goal, e)
                 and not form_guard.is_picker_input(e)
                 and not _PICKER_RID_RE.search(getattr(e, "resource_id", None) or "")
+                and not (callable(is_dd_fn) and is_dd_fn(e))
                 for e in els
             )
             return not has_form_editable
@@ -490,10 +492,50 @@ class HopaAWAgentWithMaiFallback(p6.HopaAWAgentP6):
             self._clipboard_loaded = True
         return getattr(self, "_clipboard_text", "") or ""
 
-    def _build_vlm_turn_feedback(self, els: Any, prior: Any, last_tap: Optional[str]) -> tuple[str, str]:
-        """Build read-only post-type readback and repeated-focus-click hints from observed `els`."""
+    @staticmethod
+    def _extracted_category_values(extracted_params: Optional[dict]) -> list[str]:
+        if not extracted_params:
+            return []
+        cats: list[str] = []
+        seen: set[str] = set()
+        for k, v in extracted_params.items():
+            if "category" not in str(k).lower() or v is None:
+                continue
+            for part in str(v).split(","):
+                item = part.strip()
+                if item and item.lower() not in seen:
+                    seen.add(item.lower())
+                    cats.append(item)
+        return cats
+
+    @staticmethod
+    def _visible_text_blob(els: Any) -> str:
+        visible_texts: list[str] = []
+        for e in (els or ()):
+            vis = (e.get("visible", True) is not False) if isinstance(e, dict) else (getattr(e, "is_visible", True) is not False)
+            if not vis:
+                continue
+            vals = (
+                (e.get("text"), e.get("description") or e.get("content_description"), e.get("hint") or e.get("hint_text"))
+                if isinstance(e, dict)
+                else (getattr(e, "text", None), getattr(e, "content_description", None), getattr(e, "hint_text", None))
+            )
+            for val in vals:
+                if val and str(val).strip():
+                    visible_texts.append(str(val).strip().lower())
+        return " | ".join(visible_texts)
+
+    def _build_vlm_turn_feedback(
+        self,
+        els: Any,
+        prior: Any,
+        last_tap: Optional[str],
+        goal: str = "",
+        skill: Any = None,
+    ) -> tuple[str, str]:
+        """Build read-only post-type readback, focus, stopwatch, selection, and target hints from `els`."""
         post_type_feedback = ""
-        focus_hint = ""
+        focus_hints: list[str] = []
         last_act = prior[-1] if (prior and isinstance(prior[-1], dict)) else None
         last_kind = str(last_act.get("action_type") or last_act.get("action") or "") if last_act else ""
 
@@ -524,7 +566,7 @@ class HopaAWAgentWithMaiFallback(p6.HopaAWAgentP6):
             if isinstance(focus_info, dict):
                 if focus_info.get("was_focused_empty_editable"):
                     lbl = (focus_info.get("label") or "").strip() or "The input field"
-                    focus_hint = f"'{lbl}' is already focused and empty — emit type(...) now instead of clicking it again."
+                    focus_hints.append(f"'{lbl}' is already focused and empty — emit type(...) now instead of clicking it again.")
             else:
                 px, py = last_act.get("x"), last_act.get("y")
                 if px is not None and py is not None:
@@ -534,9 +576,86 @@ class HopaAWAgentWithMaiFallback(p6.HopaAWAgentP6):
                         prior_labels = getattr(self.dev, "prior_labels", None) or {}
                         side_lbl = prior_labels.get(len(prior) - 1, "") if isinstance(prior_labels, dict) else ""
                         lbl = hit if isinstance(hit, str) else ((side_lbl or last_act.get("label") or last_tap or "").strip() or "The input field")
-                        focus_hint = f"'{lbl}' is already focused and empty — emit type(...) now instead of clicking it again."
+                        focus_hints.append(f"'{lbl}' is already focused and empty — emit type(...) now instead of clicking it again.")
 
-        return post_type_feedback, focus_hint
+        goal_low = (goal or "").lower()
+        is_clock = (skill is not None and getattr(skill, "name", "") == "clock") or "clock" in (getattr(self, "app", None) or "").lower()
+        if is_clock and "stopwatch" in goal_low and els:
+            has_pause = False
+            has_start = False
+            for e in els:
+                vis = (e.get("visible", True) is not False) if isinstance(e, dict) else (getattr(e, "is_visible", True) is not False)
+                if not vis:
+                    continue
+                txt = (e.get("text") if isinstance(e, dict) else getattr(e, "text", None)) or ""
+                desc = (e.get("description") or e.get("content_description") if isinstance(e, dict) else getattr(e, "content_description", None)) or ""
+                tok = str(txt or desc).strip().lower()
+                if tok == "pause":
+                    has_pause = True
+                elif tok == "start":
+                    has_start = True
+            if has_pause:
+                focus_hints.append(
+                    "Stopwatch button currently reads 'Pause', meaning it IS RUNNING right now — "
+                    "emit terminate('success') immediately; DO NOT click Pause."
+                )
+            elif has_start:
+                focus_hints.append(
+                    "Stopwatch button currently reads 'Start' (PAUSED) — "
+                    "tap 'Start' once so it changes to 'Pause'."
+                )
+
+        extracted = getattr(self, "_extracted_params", None)
+        if extracted and els:
+            prior_labels = getattr(self.dev, "prior_labels", None) or {}
+            tapped_labels = [str(v).strip() for v in prior_labels.values() if v]
+            typed_used = set(getattr(self, "used", ()) or ()) | {
+                a.get("text")
+                for a in (prior or ())
+                if isinstance(a, dict) and a.get("action_type") == "input_text" and a.get("text")
+            }
+            pending_sel: list[str] = []
+            for cat in self._extracted_category_values(extracted):
+                if not is_value_used(cat, tapped_labels) and not is_value_used(cat, typed_used):
+                    pending_sel.append(cat)
+            visible_blob = self._visible_text_blob(els)
+            for lk in ("phone_label", "label", "type"):
+                lv = str(extracted.get(lk) or "").strip()
+                if lv and not re.search(rf"\b{re.escape(lv.lower())}\b", visible_blob):
+                    pending_sel.append(lv)
+            if pending_sel:
+                focus_hints.append(f"Pending selection: tap/select '{pending_sel[0]}' before saving or finishing.")
+
+        if goal and skill_v1.goal_verb(goal) == "delete" and els:
+            target = skill_v1.named_target(goal)
+            if target:
+                target_low = target.strip().lower()
+                has_exact = False
+                prefixed_example = None
+                for e in els:
+                    vis = (e.get("visible", True) is not False) if isinstance(e, dict) else (getattr(e, "is_visible", True) is not False)
+                    if not vis:
+                        continue
+                    vals = (
+                        (e.get("text"), e.get("description") or e.get("content_description"))
+                        if isinstance(e, dict)
+                        else (getattr(e, "text", None), getattr(e, "content_description", None))
+                    )
+                    for raw_val in vals:
+                        if not raw_val:
+                            continue
+                        raw_str = " ".join(str(raw_val).split())
+                        if skill_v1._target_in_text(target, raw_str):
+                            has_exact = True
+                        elif target_low in raw_str.lower() and prefixed_example is None:
+                            prefixed_example = raw_str
+                if has_exact and prefixed_example:
+                    focus_hints.append(
+                        f"Important: tap ONLY the exact target '{target}' — "
+                        f"ignore prefixed variants like '{prefixed_example}'."
+                    )
+
+        return post_type_feedback, " ".join(focus_hints)
 
     def _vlm_decide(self, req: dict) -> dict:
         if self.vlm_controller is None:
@@ -553,7 +672,10 @@ class HopaAWAgentWithMaiFallback(p6.HopaAWAgentP6):
         screen_text = format_a11y_tree(els, w, h)
         prior_actions_text = format_prior_actions(prior, last_tap=last_tap, prior_labels=prior_labels)
         clipboard_text = self._ensure_clipboard(goal)
-        post_type_feedback, focus_hint = self._build_vlm_turn_feedback(els, prior, last_tap)
+        skill = self._resolve_active_skill(goal, req=req) or getattr(self, "_active_skill", None)
+        post_type_feedback, focus_hint = self._build_vlm_turn_feedback(
+            els, prior, last_tap, goal=goal, skill=skill
+        )
         app_skill_text = self._active_skill_card_text(goal, req=req)
         extra_kw: dict[str, Any] = {}
         fg = ""
@@ -864,6 +986,15 @@ class HopaAWAgentWithMaiFallback(p6.HopaAWAgentP6):
                     request_id=run_id,
                     step_index=step_idx,
                 )
+            next_fn = getattr(self.param_extractor, "next_multi_slot_values", None)
+            if callable(next_fn) and self._extracted_params is not None:
+                prior_labels = getattr(self.dev, "prior_labels", None) or {}
+                used_all = set(typed_used) | {str(v).strip() for v in prior_labels.values() if v}
+                nxt = next_fn(used_all, goal=goal, request_id=run_id, step_index=step_idx)
+                if nxt:
+                    merged_multi = dict(self._extracted_params)
+                    merged_multi.update(nxt)
+                    self._extracted_params = merged_multi
         if clipboard_text:
             merged = dict(self._extracted_params or {})
             merged.setdefault("clipboard_content", clipboard_text)
@@ -917,21 +1048,29 @@ class HopaAWAgentWithMaiFallback(p6.HopaAWAgentP6):
                 tapped_labels = [str(v).strip() for v in prior_labels.values() if v]
                 tapped_low = [v.lower() for v in tapped_labels]
                 last_tap_low = (getattr(self.dev, "last_tap", None) or "").strip().lower()
+                multi_cnt = getattr(self.param_extractor, "_multi_item_count", 0) or 0
                 if last_tap_low == "create" and not any("add to playlist" in lb for lb in tapped_low):
-                    multi_cnt = getattr(self.param_extractor, "_multi_item_count", 0) or 0
                     if multi_cnt >= 2 or self._PLAYLIST_ITEMS_GOAL_RE.search(goal or ""):
                         self.allow_commit = False
-                cat_val = ""
-                if self._extracted_params:
-                    cat_val = str(
-                        self._extracted_params.get("category")
-                        or self._extracted_params.get("categories")
-                        or ""
-                    ).strip()
-                if cat_val:
-                    cats = [c.strip() for c in cat_val.split(",") if c.strip()]
-                    if any(not is_value_used(c, tapped_labels) and not is_value_used(c, typed_used) for c in cats):
+                if getattr(skill, "multi_item", False) and multi_cnt >= 2:
+                    save_idxs = {
+                        idx for idx, lbl in prior_labels.items()
+                        if lbl and (
+                            re.match(r"^(?:save|done|ok)\b", str(lbl).strip(), re.I)
+                            or "add to playlist" in str(lbl).lower()
+                        )
+                    }
+                    if last_act == "click" and (len(self.dev.prior) - 1) not in prior_labels:
+                        if re.match(r"^(?:save|done|ok)\b", last_tap_low) or "add to playlist" in last_tap_low:
+                            save_idxs.add(len(self.dev.prior) - 1)
+                    if len(save_idxs) < multi_cnt:
                         self.allow_commit = False
+                cats = self._extracted_category_values(self._extracted_params)
+                if cats and any(
+                    not is_value_used(c, tapped_labels) and not is_value_used(c, typed_used)
+                    for c in cats
+                ):
+                    self.allow_commit = False
             if self._is_calendar_end_time_missing(goal, typed_used, skill):
                 self.allow_commit = False
             if self._is_prepend_header_on_nonempty_editor(goal) and (not typed_any or pending):

@@ -19,6 +19,15 @@ _FENCE_RE = re.compile(r"^```(?:json)?\s*|\s*```$", re.IGNORECASE)
 _TRAILING_COMMA_RE = re.compile(r",\s*([}\]])")
 _NON_ALNUM_RE = re.compile(r"[^a-z0-9]+")
 _CAMEL_RE = re.compile(r"([a-z0-9])([A-Z])")
+_LIST_JOIN_KEYS = frozenset((
+    "ingredients",
+    "ingredient",
+    "directions",
+    "steps",
+    "instructions",
+    "items",
+    "tags",
+))
 
 _SYSTEM_EXTRACT = (
     "Extract ALL inputs from the user goal (and any provided context) for an Android app form. "
@@ -890,7 +899,7 @@ class ParamExtractor:
                         if _is_grounded_value(k, it, goal, clean_hints)
                     ]
                     if grounded_items:
-                        slots_out[k] = ", ".join(grounded_items)
+                        k_low = k.strip().lower()
                         distinct = []
                         seen_norm = set()
                         for it in grounded_items:
@@ -898,6 +907,10 @@ class ParamExtractor:
                             if nrm not in seen_norm:
                                 seen_norm.add(nrm)
                                 distinct.append(it)
+                        if k_low in _LIST_JOIN_KEYS:
+                            slots_out[k] = ", ".join(grounded_items)
+                        else:
+                            slots_out[k] = grounded_items[0]
                         if len(distinct) >= 2:
                             multi_slots[k] = grounded_items
                             multi_count = max(multi_count, len(distinct))
@@ -1025,13 +1038,41 @@ class ParamExtractor:
             return 0
         max_pending = 0
         for k, items in self._multi_item_slots.items():
-            joined = slots.get(k, "")
-            if joined and is_value_used(joined, used):
-                continue
+            if k.strip().lower() in _LIST_JOIN_KEYS:
+                joined = slots.get(k, "")
+                if joined and is_value_used(joined, used):
+                    continue
             rem = sum(1 for it in items if not is_value_used(it, used))
             if rem > max_pending:
                 max_pending = rem
         return max_pending
+
+    def next_multi_slot_values(
+        self,
+        used: Iterable[str],
+        *,
+        goal: Optional[str] = None,
+        request_id: str = "aw-run",
+        step_index: int = 0,
+        context_hints: Optional[Dict[str, str]] = None,
+    ) -> Dict[str, str]:
+        """Return the next unused item for each non-list-joined multi-item slot."""
+        if goal is not None:
+            self.ensure_goal_values(
+                goal,
+                request_id=request_id,
+                step_index=step_index,
+                context_hints=context_hints,
+            )
+        out: Dict[str, str] = {}
+        for k, items in self._multi_item_slots.items():
+            if k.strip().lower() in _LIST_JOIN_KEYS:
+                continue
+            for it in items:
+                if not is_value_used(it, used):
+                    out[k] = it
+                    break
+        return out
 
     def has_unfilled_multi_items(
         self,
