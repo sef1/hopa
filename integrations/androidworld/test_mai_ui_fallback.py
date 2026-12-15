@@ -74,6 +74,12 @@ class MaiUiFallbackTests(unittest.TestCase):
         self.assertEqual(r2["action"]["action"], "type")
         self.assertEqual(r2["action"]["text"], "hello")
 
+        # A URL containing // inside a JSON string must survive the trailing-// cleanup.
+        url = '<tool_call>{"name":"mobile_use","arguments":{"action":"type","text":"https://example.com/a"}}</tool_call>'
+        r3 = parse_mai_ui_output(url)
+        self.assertEqual(r3["action"]["action"], "type")
+        self.assertEqual(r3["action"]["text"], "https://example.com/a")
+
     def test_parse_smart_quotes_and_infer_swipe_direction(self):
         # Curly/smart quotes + direction-less swipe with a coordinate pair.
         curly = ('<thinking>open quick settings</thinking>'

@@ -245,6 +245,16 @@ class Phase2FormattingTests(unittest.TestCase):
         self.assertIn("focused", lines[0])         # focused flag present (EditText is also editable)
         self.assertIn("#icon_save", lines[1])     # textless icon got a rid tail
 
+    def test_format_a11y_tree_keeps_in_app_keyboard_buttons(self):
+        els = [
+            _Elem(text="Show keyboard", rid="com.example/open_keyboard_btn", bbox=[0, 0, 500, 100]),
+            _Elem(text="Del", rid="com.gboard/key_pos_del", cls="android.widget.ImageButton", bbox=[0, 500, 100, 600]),
+        ]
+        txt = format_a11y_tree(els, 1080, 2400, max_chars=1500)
+        lines = txt.splitlines()
+        self.assertEqual(len(lines), 1)            # only the IME key_pos_del node stripped
+        self.assertIn("Show keyboard", lines[0])   # in-app keyboard button kept
+
     def test_format_prior_actions_limits_to_6_and_formats_all_types(self):
         prior = [
             {"action_type": "open_app", "app_name": "Markor"},

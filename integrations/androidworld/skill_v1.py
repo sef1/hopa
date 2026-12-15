@@ -267,15 +267,18 @@ class Tracker:
         return any(s == sig and kind in ("scroll", "swipe") for s, kind, _ in self.hist[-REPEAT_WINDOW:])
 
     def delete_triggered(self, sig):
-        """True when a delete/confirm tap fired recently and the screen changed since
-        (we left the confirmation/delete view for the list). Prevents delete_verify from
-        declaring "holds" just because navigating into a detail screen changed the tree
-        while the last action was not an actual delete/confirm."""
+        """True when the MOST RECENT tap was a delete/confirm control and the screen
+        changed since (we left the confirmation/delete view for the list). Prevents
+        delete_verify from declaring "holds" just because navigating into a detail screen
+        changed the tree while the last action was not an actual delete/confirm."""
         for s, kind, lab in reversed(self.hist[-REPEAT_WINDOW:]):
             if kind != "tap" or not lab:
                 continue
             if any(re.search(rf"\b{re.escape(w)}\b", lab) for w in CONFIRM_LABELS):
                 return s != sig
+            # A later non-confirm tap intervened (e.g. tapping into a detail screen),
+            # so the delete was not the last action -> not triggered.
+            return False
         return False
 
     def repeated_labels(self, sig):

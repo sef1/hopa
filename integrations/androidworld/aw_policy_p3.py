@@ -9,6 +9,7 @@ Tiers, highest first, evaluated per step on the screen the loop sees (goal text 
   5. back          : otherwise
 Fixed actions otherwise score -1e30 (never chosen by the checkpoint).
 """
+import os
 import re
 NEG = -1e30
 SCORES_FIXED_ROWS = True
@@ -23,6 +24,15 @@ _SUBDIALOG_EDITOR_RE = re.compile(
     r"(?:content_editor|note_editor|highlighting_editor|document__fragment__edit)",
     re.I,
 )
+# commit=1e9 is suppressed when the tap that triggered it was an out-of-distribution
+# mmbert pick (top raw node logit below this floor). Env-tunable.
+_OOD_COMMIT_FLOOR = float(os.environ.get("HOPA_MAI_UI_OOD_COMMIT_FLOOR", "-15.0"))
+
+
+def _commit_tap_ood(st):
+    """True when the previous rank step's top node logit was OOD (below the floor)."""
+    v = getattr(st, "last_max_node_score", None)
+    return v is not None and float(v) < _OOD_COMMIT_FLOOR
 
 
 def _is_picker_or_subdialog_ok(st, nodes):
@@ -43,13 +53,6 @@ def _is_picker_or_subdialog_ok(st, nodes):
     return False
 
 
-def _form_still_open(nodes):
-    """True when an editable field is still on screen: the commit tap did not actually
-    close the form, so the commit finish would be a false positive (e.g. an OOD mmbert
-    tap on a Save-like control that did not navigate away)."""
-    return any(info.get("editable") for info in (nodes or {}).values())
-
-
 class PolicyState:
     def __init__(self):
         self.sigs, self.scrolled_on, self.typed_any, self.last_tap_label, self.coverage = [], set(), False, "", []
@@ -57,6 +60,7 @@ class PolicyState:
         self.allow_stuck_finish = True
         self.last_tap_rid = ""
         self.last_tap_is_picker = False
+        self.last_max_node_score = None  # max raw node logit from the previous rank step (for the commit OOD guard)
 
 def rank_scores(req, st, nodes, ranker, max_steps, app_goal, n_elements=None, obs_invalid=False, allow_commit=True, allow_stuck_finish=None):
     """nodes: {ref: dict(text,node_text,scrollable,interactable)}; ranker(texts)->scores; returns scores list."""
@@ -80,9 +84,9 @@ def rank_scores(req, st, nodes, ranker, max_steps, app_goal, n_elements=None, ob
         and st.last_action_kind == "tap"
         and bool(COMMIT.match(st.last_tap_label or ""))
         and not _is_picker_or_subdialog_ok(st, nodes)
-        and not _form_still_open(nodes)
+        and not _commit_tap_ood(st)
     )  # p2: the LAST action must be the commit tap (never a picker/sub-dialog OK),
-       # and the form must have actually closed (no editable field still on screen)
+       # and the tap must not have been an OOD mmbert pick (top raw logit below the floor)
     if obs_invalid:  # observation not consistent with the foreground after the wait cap: never let the scorer act on it
         st.coverage[-1]["stop"] = "observation_invalid"; st.coverage[-1]["infra_failure"] = True
         setk("finish", val=1e10); return scores
@@ -108,4 +112,7 @@ def rank_scores(req, st, nodes, ranker, max_steps, app_goal, n_elements=None, ob
     assert len(res["node"]) == len(ranked) and len(res["fixed"]) == 7
     for k, sc_ in zip(ranked, res["node"]): scores[k] = sc_
     for (kind, ident), sc_ in zip(FIXED_IDS, res["fixed"]): setk(kind, ref=ident, val=sc_)
+    # Remember the top raw node logit so the NEXT step's commit rule can reject an
+    # out-of-distribution tap (a shift-invariant softmax would mask it).
+    st.last_max_node_score = max(res["node"]) if res["node"] else None
     return scores

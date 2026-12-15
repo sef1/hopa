@@ -254,7 +254,7 @@ class HopaAWAgentWithMaiFallback(p6.HopaAWAgentP6):
         reason = (req.get("reason") or "").strip()
         if reason == "unresolved_action":
             return True  # stuck / ping-pong / empty-tree: mmbert has nothing to contribute
-        if reason == "low_confidence":
+        if reason in ("low_confidence", "low_margin"):
             # Latch only on a non-form control screen (no editable field): on a form,
             # mmbert/form_guard must resume to type the next field.
             els = getattr(self.dev, "els", None) or ()

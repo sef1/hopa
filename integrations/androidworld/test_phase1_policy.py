@@ -193,28 +193,28 @@ class Phase1PolicyTests(unittest.TestCase):
         self.assertEqual(sc_commit[1], 1e9)
         self.assertEqual(st_commit.coverage[-1]["stop"], "commit")
 
-    def test_commit_suppressed_when_form_still_open(self):
+    def test_commit_suppressed_when_tap_was_ood(self):
         cands = [{"kind": "node", "ref": "i0"}, {"kind": "finish", "id": "finish"}]
         ranker = lambda cs: {"node": [2.0], "fixed": [p3.NEG] * 7}
+        nodes = {"i0": {"node_text": "Done", "scrollable": False, "tap_ok": True}}
 
-        def st_commit_tap():
+        def st_commit_tap(last_score):
             st = p3.PolicyState()
             st.typed_any = True
             st.last_action_kind = "tap"
             st.last_tap_label = "Save"
+            st.last_max_node_score = last_score
             return st
 
-        # Form closed (no editable node) -> commit fires finish=1e9.
-        closed = {"i0": {"node_text": "Done", "scrollable": False, "tap_ok": True, "editable": False}}
-        st = st_commit_tap()
-        sc = p3.rank_scores({"candidates": cands, "step": 3}, st, closed, ranker, 15, "contacts")
+        # In-distribution tap -> commit fires finish=1e9.
+        st = st_commit_tap(-5.0)
+        sc = p3.rank_scores({"candidates": cands, "step": 3}, st, nodes, ranker, 15, "contacts")
         self.assertEqual(sc[1], 1e9)
         self.assertEqual(st.coverage[-1]["stop"], "commit")
 
-        # Form still open (editable node present) -> commit suppressed, ranker runs.
-        open_nodes = {"i0": {"node_text": "Type a message", "scrollable": False, "tap_ok": True, "editable": True}}
-        st2 = st_commit_tap()
-        sc2 = p3.rank_scores({"candidates": cands, "step": 3}, st2, open_nodes, ranker, 15, "contacts")
+        # OOD tap (top raw logit below the floor) -> commit suppressed, ranker runs.
+        st2 = st_commit_tap(-16.17)
+        sc2 = p3.rank_scores({"candidates": cands, "step": 3}, st2, nodes, ranker, 15, "contacts")
         self.assertEqual(sc2[0], 2.0)                     # ranker's node score, not finish
         self.assertNotEqual(st2.coverage[-1].get("stop"), "commit")
 

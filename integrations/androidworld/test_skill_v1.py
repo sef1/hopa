@@ -161,6 +161,14 @@ class Synthetic(unittest.TestCase):
         t2 = s.Tracker(); t2.note("S0", "tap", "File bold_king_edited")
         self.assertFalse(t2.delete_triggered("S1"))  # non-delete tap
 
+    def test_delete_triggered_non_confirm_tap_after_confirm_resets(self):
+        # A confirm tap followed by a non-confirm tap (e.g. navigating into a detail
+        # screen) must NOT count as delete-triggered.
+        t = s.Tracker()
+        t.note("S0", "tap", "OK")                       # confirm tap
+        t.note("S1", "tap", "File bold_king_edited")    # then a non-confirm tap
+        self.assertFalse(t.delete_triggered("S2"))
+
     def test_delete_verify_no_delete_tap_on_detail_screen(self):
         # Navigating into a detail screen (tap on the note name) must NOT declare
         # "holds" even though the target is absent from the now-detail tree.

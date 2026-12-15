@@ -274,7 +274,9 @@ _DUP_COORD_RE = re.compile(r'(["\']coordinate["\']\s*:\s*\[[^\]]*\])\s*,\s*["\']
 # e.g. `" "arguments": {...}` instead of `"arguments": {...}`.
 _STRAY_ARGS_QUOTE_RE = re.compile(r'["\']\s+(["\'][Aa]rguments["\'])')
 # Q8_0 occasionally appends a trailing `//}` (or `//...`) after the closing braces.
-_TRAILING_SLASH_COMMENT_RE = re.compile(r'//[^\n]*$')
+# Anchored after a closing brace so a legitimate `//` inside a JSON string (e.g. a URL)
+# is never truncated.
+_TRAILING_SLASH_COMMENT_RE = re.compile(r'(?<=\})\s*//[^\n]*$')
 
 
 def _collapse_point(raw_vals: Any, warnings: List[str]) -> Tuple[int, int]:
@@ -497,15 +499,14 @@ _KB_PKG_TOKENS = ("inputmethod", "gboard", "latinime", "swiftkey", "fleksy")
 
 
 def _el_is_keyboard(el: Any) -> bool:
-    """True for soft-keyboard / IME nodes, which waste the a11y tree budget."""
+    """True for soft-keyboard / IME nodes, which waste the a11y tree budget.
+
+    Restricted to IME packages and the unmistakable ``key_pos_*`` resource ids, so a
+    legitimate in-app button (``open_keyboard_btn``, ``KeyboardView``) is not stripped."""
     pkg = _el_pkg(el)
     if any(k in pkg for k in _KB_PKG_TOKENS):
         return True
-    rid = _el_rid(el).lower()
-    if "key_pos_" in rid or "keyboard" in rid or "softkey" in rid:
-        return True
-    cls = _el_class_short(el).lower()
-    return "softkey" in cls or "keyboard" in cls
+    return "key_pos_" in _el_rid(el).lower()
 
 
 def format_a11y_tree(

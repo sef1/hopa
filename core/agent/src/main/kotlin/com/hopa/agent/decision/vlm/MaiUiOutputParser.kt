@@ -39,8 +39,10 @@ object MaiUiOutputParser {
     )
     // Q8_0 occasionally writes a stray quote+space before the "arguments" key.
     private val STRAY_ARGS_QUOTE = Regex("""["']\s+(["'][Aa]rguments["'])""")
-    // Q8_0 occasionally appends a trailing `//}` after the closing braces.
-    private val TRAILING_SLASH_COMMENT = Regex("""//[^\n]*$""")
+
+    // Q8_0 occasionally appends a trailing `//}` after the closing braces. Anchored
+    // after a closing brace so a legitimate `//` inside a string (e.g. a URL) survives.
+    private val TRAILING_SLASH_COMMENT = Regex("""(?<=\})\s*//[^\n]*$""")
 
     private val ACTION_REGEX = Regex("""["']?action["']?\s*[:=]\s*["']([a-zA-Z_]+)["']""")
     private val COORD_REGEX = Regex("""["']?coordinate["']?\s*[:=]\s*\[([^\]]+)\]""")
@@ -149,7 +151,9 @@ object MaiUiOutputParser {
         val direct = runCatching { HopaJson.element.parseToJsonElement(cleaned) as? JsonObject }.getOrNull()
         if (direct != null) return direct
 
-        var candidate = payload.trim()
+        // Carry the glitch cleanups into the repair path so e.g. single quotes + a
+        // trailing `//}` still parse.
+        var candidate = cleaned
         // If truncated inside an open object, try closing missing braces.
         val openBraces = candidate.count { it == '{' }
         val closeBraces = candidate.count { it == '}' }
@@ -169,7 +173,7 @@ object MaiUiOutputParser {
             .let { UNQUOTED_KEY.replace(it, """$1"$2":""") }
             .let { TRAILING_COMMA.replace(it, "$1") }
 
-        if (repairedText != payload) {
+        if (repairedText != cleaned) {
             warnings += "repaired malformed JSON syntax"
             markRepaired()
         }
