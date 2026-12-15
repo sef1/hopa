@@ -233,6 +233,18 @@ class Phase2FormattingTests(unittest.TestCase):
         self.assertLessEqual(len(capped), 200)
         self.assertIn("[i0]", capped)
 
+    def test_format_a11y_tree_focused_keyboard_strip_and_rid_tail(self):
+        els = [
+            _Elem(text="Search", cls="android.widget.EditText", bbox=[0, 0, 500, 100], focused=True),
+            _Elem(text="Del", rid="com.gboard/key_pos_del", cls="android.widget.ImageButton", bbox=[0, 500, 100, 600]),
+            _Elem(text=None, desc=None, rid="com.example/icon_save", cls="android.widget.ImageView", bbox=[0, 700, 100, 800]),
+        ]
+        txt = format_a11y_tree(els, 1080, 2400, max_chars=1500)
+        lines = txt.splitlines()
+        self.assertEqual(len(lines), 2)            # soft-keyboard node stripped
+        self.assertIn("focused", lines[0])         # focused flag present (EditText is also editable)
+        self.assertIn("#icon_save", lines[1])     # textless icon got a rid tail
+
     def test_format_prior_actions_limits_to_6_and_formats_all_types(self):
         prior = [
             {"action_type": "open_app", "app_name": "Markor"},

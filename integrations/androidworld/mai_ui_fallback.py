@@ -479,6 +479,35 @@ def _el_label(el: Any) -> str:
     return " ".join(x for x in (text, desc) if x)
 
 
+def _el_pkg(el: Any) -> str:
+    return str(
+        (el.get("package_name") or el.get("pkg") or "") if _el_is_dict(el)
+        else (getattr(el, "package_name", None) or "")
+    ).lower()
+
+
+def _el_rid(el: Any) -> str:
+    return str(
+        (el.get("resource_id") or el.get("rid") or "") if _el_is_dict(el)
+        else (getattr(el, "resource_id", None) or "")
+    ).strip()
+
+
+_KB_PKG_TOKENS = ("inputmethod", "gboard", "latinime", "swiftkey", "fleksy")
+
+
+def _el_is_keyboard(el: Any) -> bool:
+    """True for soft-keyboard / IME nodes, which waste the a11y tree budget."""
+    pkg = _el_pkg(el)
+    if any(k in pkg for k in _KB_PKG_TOKENS):
+        return True
+    rid = _el_rid(el).lower()
+    if "key_pos_" in rid or "keyboard" in rid or "softkey" in rid:
+        return True
+    cls = _el_class_short(el).lower()
+    return "softkey" in cls or "keyboard" in cls
+
+
 def format_a11y_tree(
     elements: Optional[List[Any]],
     width: int,
@@ -496,6 +525,8 @@ def format_a11y_tree(
     for idx, el in enumerate(elements):
         if not _el_is_visible(el):
             continue
+        if _el_is_keyboard(el):
+            continue
         bounds = _el_bounds(el)
         if bounds is not None and (bounds[2] <= bounds[0] or bounds[3] <= bounds[1]):
             continue
@@ -507,7 +538,21 @@ def format_a11y_tree(
             flags.append("editable")
         if _el_is_scrollable(el):
             flags.append("scrollable")
-        if not text and not desc and not hint and not flags:
+        if _el_is_focused(el):
+            flags.append("focused")
+        if text and desc and text != desc:
+            label_part = f"{text} | {desc}"
+        else:
+            label_part = text or desc or hint
+
+        # Textless/desc-less nodes (icons) get a short resource-id tail so the VLM
+        # can still tell them apart.
+        if not label_part:
+            rid_tail = _el_rid(el).rsplit("/", 1)[-1].strip()
+            if rid_tail:
+                label_part = f"#{rid_tail}"
+
+        if not label_part and not flags:
             continue
 
         ref = (el.get("ref") if _el_is_dict(el) else getattr(el, "ref", None)) or f"i{idx}"
@@ -519,11 +564,6 @@ def format_a11y_tree(
             nx = max(0, min(SCALE_MAX, int(round(cx * SCALE_MAX / x_denom))))
             ny = max(0, min(SCALE_MAX, int(round(cy * SCALE_MAX / y_denom))))
             coord_part = f" ({nx},{ny})"
-
-        if text and desc and text != desc:
-            label_part = f"{text} | {desc}"
-        else:
-            label_part = text or desc or hint
 
         line = f"[{ref}]{coord_part} {cls}"
         if label_part:
