@@ -221,6 +221,23 @@ class MaiUiFallbackTests(unittest.TestCase):
         )
         self.assertEqual(ctrl_strict.should_fallback_from_scores([0.1, 0.05, 0.0, 0.0], step=0), "low_confidence")
 
+    def test_build_messages_includes_failure_note_and_unchanged_context(self):
+        ctrl = MaiUiFallbackController(vlm_client=_StubVlm([]), config=MaiUiConfig())
+        messages, _ = ctrl.build_messages(
+            goal="Create a note",
+            current_b64="b64-current",
+            previous_failure_reason="already_launched:markor",
+            launched_apps=["markor"],
+            note="Do not launch the app again; read the screen.",
+            unchanged_screen=True,
+            fallback_reason="unresolved_action",
+        )
+        joined = "\n".join(m["content"] for m in messages)
+        self.assertIn("Previous action failed: already_launched:markor", joined)
+        self.assertIn("Already launched: markor", joined)
+        self.assertIn("Note: Do not launch the app again", joined)
+        self.assertIn("did not change after your last action", joined)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -735,10 +735,12 @@ class MaiUiFallbackController:
         self.confirmation_hook = confirmation_hook
         self.trajectory: List[_TrajectoryItem] = []
         self._seen_action_screens: Dict[str, int] = {}
+        self._last_screen_hash: Optional[str] = None
 
     def reset(self) -> None:
         self.trajectory.clear()
         self._seen_action_screens.clear()
+        self._last_screen_hash = None
 
     def answer_query(
         self,
@@ -848,6 +850,10 @@ class MaiUiFallbackController:
         prior_actions_text: str = "",
         fallback_reason: str = "",
         clipboard_text: str = "",
+        previous_failure_reason: str = "",
+        launched_apps: Optional[List[str]] = None,
+        note: str = "",
+        unchanged_screen: bool = False,
     ) -> Tuple[List[Dict[str, str]], List[str]]:
         """Build canonical alternating system/user/assistant messages for Qwen3-VL / MAI-UI."""
         window = max(1, min(3, self.config.max_history_images))
@@ -867,6 +873,17 @@ class MaiUiFallbackController:
         ctx_parts: List[str] = []
         if fallback_reason:
             ctx_parts.append(f"Fallback reason: {fallback_reason}")
+        if previous_failure_reason:
+            ctx_parts.append(f"Previous action failed: {previous_failure_reason}")
+        if launched_apps:
+            ctx_parts.append("Already launched: " + ", ".join(launched_apps))
+        if note:
+            ctx_parts.append(f"Note: {note}")
+        if unchanged_screen:
+            ctx_parts.append(
+                "The screen did not change after your last action — that action had no "
+                "effect. Do something different instead of repeating it."
+            )
         if clipboard_text:
             ctx_parts.append(f"Clipboard content: {clipboard_text}")
         if prior_actions_text:
@@ -934,6 +951,9 @@ class MaiUiFallbackController:
         prior_actions_text: str = "",
         last_tap: Optional[str] = None,
         clipboard_text: str = "",
+        previous_failure_reason: str = "",
+        launched_apps: Optional[List[str]] = None,
+        note: str = "",
     ) -> Dict[str, Any]:
         if step >= self.config.max_steps:
             return {
@@ -951,6 +971,7 @@ class MaiUiFallbackController:
         prior_text = prior_actions_text or (
             format_prior_actions(prior_actions, last_tap=last_tap) if prior_actions else ""
         )
+        unchanged_screen = bool(screen_hash) and screen_hash == self._last_screen_hash
         shot_b64, pre_ms, _, _ = preprocess_screenshot(screenshot_bytes, self.config)
         messages, images = self.build_messages(
             goal,
@@ -961,7 +982,12 @@ class MaiUiFallbackController:
             prior_actions_text=prior_text,
             fallback_reason=fallback_reason,
             clipboard_text=clipboard_text,
+            previous_failure_reason=previous_failure_reason,
+            launched_apps=launched_apps,
+            note=note,
+            unchanged_screen=unchanged_screen,
         )
+        self._last_screen_hash = screen_hash or None
 
         def _invoke():
             return self.vlm_client.complete(

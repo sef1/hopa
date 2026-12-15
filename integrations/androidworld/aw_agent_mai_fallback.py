@@ -358,6 +358,9 @@ class HopaAWAgentWithMaiFallback(p6.HopaAWAgentP6):
             prior_actions_text=prior_actions_text,
             last_tap=last_tap,
             clipboard_text=clipboard_text,
+            previous_failure_reason=req.get("previous_failure_reason", ""),
+            launched_apps=req.get("launched_apps") or None,
+            note=req.get("note", ""),
         )
         if not res.get("stop"):
             act = res.get("action") or {}
