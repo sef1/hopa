@@ -548,6 +548,41 @@ class Phase2LusorHarnessHelpersTests(unittest.TestCase):
         self.assertIn("New1", diff_capped)
         self.assertNotIn("New2", diff_capped)
 
+    def test_decide_app_skill_text_preserves_kv_and_qa_sort_sheet_warning(self):
+        vlm = _StubVlm([
+            '<thinking>wait</thinking><tool_call>{"name":"mobile_use","arguments":{"status":"success"}}</tool_call>',
+            "Pay rent",
+        ])
+        ctrl = MaiUiFallbackController(vlm, config=MaiUiConfig())
+        res = ctrl.decide(
+            request_id="r1",
+            goal="Save note in Markor",
+            step=0,
+            screenshot_bytes=b"\x89PNG\r\n\x1a\n",
+            screen_width=1080,
+            screen_height=2400,
+            app_skill_text="App guide (markor): Tap Save before terminate.",
+            clipboard_text="clip-1",
+            prior_actions_text="1. open_app('Markor')",
+            screen_text="[i0] Button: Save",
+        )
+        self.assertEqual(res["action"]["action"], "terminate")
+        self.assertEqual(res["action"]["status"], "success")
+        msgs = vlm.calls[0]["messages"]
+        self.assertEqual(msgs[0], {"role": "system", "content": build_system_prompt()})
+        user_msg = msgs[-1]["content"]
+        self.assertIn("App guide (markor): Tap Save before terminate.", user_msg)
+        self.assertLess(user_msg.index("App guide (markor):"), user_msg.index("Clipboard content:"))
+
+        ans = ctrl.answer_query(
+            "r1",
+            "High priority tasks?",
+            b"\x89PNG\r\n\x1a\n",
+            qa_screen_text="[i0] TextView: By priority\n[i1] TextView: Pay rent",
+        )
+        self.assertEqual(ans, "Pay rent")
+        self.assertIn("Do not answer with a Sort/Filter menu label", vlm.calls[1]["messages"][-1]["content"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -380,6 +380,71 @@ class MaiUiFallbackTests(unittest.TestCase):
         self.assertIn("Focused field: 'Title' (text: 'Notes')", diff)
         self.assertIn("Screen changes: +['Save', 'Notes'] / -['New', 'Title']", diff)
 
+    def test_parse_status_only_infers_terminate_and_app_skill_and_qa_sort_hint(self):
+        # 1. Nested arguments with status only -> terminate
+        r1 = parse_mai_ui_output('<tool_call>{"name":"mobile_use","arguments":{"status":"success"}}</tool_call>')
+        self.assertEqual(r1["action"], {"action": "terminate", "status": "success"})
+        self.assertTrue(r1["repaired"])
+
+        # 2. Flat status object -> terminate
+        r2 = parse_mai_ui_output('<tool_call>{"status":"fail"}</tool_call>')
+        self.assertEqual(r2["action"], {"action": "terminate", "status": "fail"})
+        self.assertTrue(r2["repaired"])
+
+        # 3. Regex fallback with status only -> terminate
+        r3 = parse_mai_ui_output('<tool_call>{status="success"}</tool_call>')
+        self.assertEqual(r3["action"], {"action": "terminate", "status": "success"})
+        self.assertTrue(r3["repaired"])
+
+        # 4. app_skill_text lands in user turn before Clipboard/Prior/Elements, system prompt invariant
+        vlm = _StubVlm([
+            '<thinking>save</thinking><tool_call>{"name":"mobile_use","arguments":{"action":"wait"}}</tool_call>',
+            "Buy milk",
+            "Task A",
+        ])
+        ctrl = MaiUiFallbackController(vlm, config=MaiUiConfig())
+        msgs, _ = ctrl.build_messages(
+            goal="Create note",
+            current_b64="b64",
+            app_skill_text="App guide (markor): Tap + then Save.",
+            clipboard_text="clip",
+            prior_actions_text="1. open_app('Markor')",
+            screen_text="[i0] Button: Save",
+        )
+        user_msg = msgs[-1]["content"]
+        self.assertIn("App guide (markor): Tap + then Save.", user_msg)
+        self.assertLess(user_msg.index("App guide (markor):"), user_msg.index("Clipboard content:"))
+        self.assertNotIn("App guide", msgs[0]["content"])
+
+        ctrl.decide(
+            request_id="r1", goal="Create note", step=0, screenshot_bytes=b"\x89PNG\r\n\x1a\n",
+            screen_width=1080, screen_height=2400, app_skill_text="App guide (markor): Tap + then Save.",
+        )
+        self.assertIn("App guide (markor): Tap + then Save.", vlm.calls[0][0][-1]["content"])
+
+        # 5. answer_query appends Sort/Filter QA warning when sheet is open and supports qa_extra_hint
+        ans_sort = ctrl.answer_query(
+            "r1",
+            "List high priority tasks",
+            b"\x89PNG\r\n\x1a\n",
+            qa_screen_text="[i0] TextView: Sort by\n[i1] TextView: By priority",
+            qa_extra_hint="Extra QA hint",
+        )
+        self.assertEqual(ans_sort, "Buy milk")
+        qa_user_sort = vlm.calls[1][0][-1]["content"]
+        self.assertIn("Do not answer with a Sort/Filter menu label", qa_user_sort)
+        self.assertIn("Extra QA hint", qa_user_sort)
+
+        # Normal screen without Sort/Filter does not get the Sort/Filter warning
+        ans_norm = ctrl.answer_query(
+            "r1",
+            "List tasks",
+            b"\x89PNG\r\n\x1a\n",
+            qa_screen_text="[i0] TextView: Task A",
+        )
+        self.assertEqual(ans_norm, "Task A")
+        self.assertNotIn("Sort/Filter", vlm.calls[2][0][-1]["content"])
+
 
 if __name__ == "__main__":
     unittest.main()

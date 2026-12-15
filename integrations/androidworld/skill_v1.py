@@ -221,6 +221,15 @@ def scroll_to_find(goal, rows, candidates, scrolls_used, foreground=None, sig_sc
     return {}, dict(index=down[0], score=SCROLL_PROMOTE), dict(status="promote_scroll_down", scrolls_used=scrolls_used)
 
 
+def _target_in_text(target, text):
+    """Exact filename/token-boundary match so prefix variants like `edited_<target>` never match."""
+    tt = _norm(target)
+    nt = _norm(text)
+    if not tt or not nt:
+        return False
+    return bool(re.search(rf"(?<![a-z0-9_.\-]){re.escape(tt)}(?![a-z0-9_.\-])", nt))
+
+
 def delete_verify(target_text, rows, dialog_texts, list_screen_ok=True, target_seen=True, delete_triggered=False):
     if not target_text:
         return dict(state="unknown", note="no target text")
@@ -230,8 +239,7 @@ def delete_verify(target_text, rows, dialog_texts, list_screen_ok=True, target_s
         return dict(state="unknown", note="dialog open")
     if not rows:
         return dict(state="unknown", note="empty tree")
-    tt = _norm(target_text)
-    if any(tt in _norm(r.get("text")) for r in rows):
+    if any(_target_in_text(target_text, r.get("text")) for r in rows):
         return dict(state="not_holds", note="target still visible")
     if not list_screen_ok:
         return dict(state="unknown", note="not on the list screen")
@@ -256,8 +264,7 @@ class Tracker:
             self.seen.add(_norm(t))
 
     def target_seen(self, target_text):
-        tt = _norm(target_text)
-        return bool(tt) and any(tt in t for t in self.seen)
+        return bool(_norm(target_text)) and any(_target_in_text(target_text, t) for t in self.seen)
 
     def scrolled_on(self, sig):
         """True if a scroll action already ran on this exact screen signature (i.e. the

@@ -386,8 +386,16 @@ def parse_mai_ui_output(raw_text: str) -> Dict[str, Any]:
         args = obj.get("arguments", obj)
         if isinstance(args, str):
             args = json.loads(args)
-        if not isinstance(args, dict) or "action" not in args:
+        if not isinstance(args, dict):
             obj = None
+        elif "action" not in args:
+            if "status" in args:
+                action = dict(args)
+                action["action"] = "terminate"
+                repaired = True
+                warnings.append("inferred terminate action from status field")
+            else:
+                obj = None
         else:
             action = dict(args)
             if "arguments" not in obj:
@@ -395,11 +403,16 @@ def parse_mai_ui_output(raw_text: str) -> Dict[str, Any]:
                 warnings.append("parsed flat action object")
     if obj is None:
         m_act = re.search(r"""["']?action["']?\s*[:=]\s*["']([a-zA-Z_]+)["']""", payload)
-        if not m_act:
+        m_status = re.search(r"""["']?status["']?\s*[:=]\s*["']((?:\\.|[^"'\\])*)["']""", payload)
+        if not m_act and not m_status:
             raise ValueError("could not extract MAI-UI action")
-        action = {"action": m_act.group(1).lower()}
+        if m_act:
+            action = {"action": m_act.group(1).lower()}
+            warnings.append("extracted action via regex fallback")
+        else:
+            action = {"action": "terminate", "status": m_status.group(1)}
+            warnings.append("inferred terminate action from status via regex fallback")
         repaired = True
-        warnings.append("extracted action via regex fallback")
         for key in ("coordinate", "start_coordinate", "end_coordinate"):
             m_pt = re.search(rf"""["']?{key}["']?\s*[:=]\s*\[([^\]]+)\]""", payload)
             if m_pt:
@@ -1105,6 +1118,8 @@ class MaiUiFallbackController:
         self._last_action_desc = ""
         self._last_act_sig = None
 
+    _QA_SORT_FILTER_RE = re.compile(r"\b(?:sort\s+by|by\s+priority|filter)\b", re.I)
+
     def answer_query(
         self,
         request_id: str,
@@ -1113,6 +1128,7 @@ class MaiUiFallbackController:
         step: int = 0,
         qa_screen_text: str = "",
         prior_actions_text: str = "",
+        qa_extra_hint: str = "",
     ) -> str:
         """Single screenshot QA call: answer the goal's question from the current screen.
 
@@ -1134,6 +1150,13 @@ class MaiUiFallbackController:
             user_parts.append(f"Recent actions:\n{prior_actions_text}")
         if qa_screen_text and self.config.a11y_in_vlm:
             user_parts.append(f"Visible UI elements:\n{qa_screen_text}")
+        if qa_screen_text and self._QA_SORT_FILTER_RE.search(qa_screen_text):
+            user_parts.append(
+                "Note: Do not answer with a Sort/Filter menu label (e.g. 'By priority'); "
+                "read the underlying task/list items."
+            )
+        if qa_extra_hint:
+            user_parts.append(qa_extra_hint)
         messages = [
             {"role": "system", "content": QA_SYSTEM_PROMPT},
             {"role": "user", "content": "\n\n".join(user_parts)},
@@ -1221,6 +1244,7 @@ class MaiUiFallbackController:
         focus_hint: str = "",
         post_type_feedback: str = "",
         early_loop_warning: str = "",
+        app_skill_text: str = "",
     ) -> Tuple[List[Dict[str, str]], List[str]]:
         """Build canonical alternating system/user/assistant messages for Qwen3-VL / MAI-UI."""
         window = max(1, min(3, self.config.max_history_images))
@@ -1259,6 +1283,8 @@ class MaiUiFallbackController:
             ctx_parts.append(focus_hint)
         if a11y_diff_text:
             ctx_parts.append(a11y_diff_text)
+        if app_skill_text:
+            ctx_parts.append(app_skill_text)
         if clipboard_text:
             ctx_parts.append(f"Clipboard content: {clipboard_text}")
         if prior_actions_text:
@@ -1334,6 +1360,7 @@ class MaiUiFallbackController:
         focus_hint: str = "",
         post_type_feedback: str = "",
         early_loop_warning: str = "",
+        app_skill_text: str = "",
         temperature_override: Optional[float] = None,
     ) -> Dict[str, Any]:
         if step >= self.config.max_steps:
@@ -1401,6 +1428,7 @@ class MaiUiFallbackController:
             focus_hint=focus_hint,
             post_type_feedback=post_type_feedback,
             early_loop_warning=loop_warning,
+            app_skill_text=app_skill_text,
         )
         self._last_screen_hash = screen_hash or None
         if elements is not None:

@@ -746,5 +746,208 @@ class HarnessLusorUpgradesTests(unittest.TestCase):
         self.assertIsNone(agent2.state.last_max_node_score)
 
 
+class Phase1AppSkillHybridHooksTests(unittest.TestCase):
+    def test_app_skill_card_passed_to_vlm_and_disabled_by_env(self):
+        goal = "Run the stopwatch."
+        pause_btn = _Elem(text="Start", bbox=[400, 1800, 680, 2000])
+        agent = _make_stub_agent([pause_btn], goal, ["S0", "S1"])
+        agent.dev.foreground = lambda: "com.google.android.deskclock"
+
+        with mock.patch.dict(os.environ, {"HOPA_APP_SKILLS": "1"}):
+            sys_before = agent.vlm_controller.build_messages(goal, "")[0][0]["content"]
+            agent._vlm_decide({"goal": goal, "step": 2, "reason": "unresolved_action", "screen_hash": "H1"})
+            msgs = agent.vlm_client.calls[-1]["messages"]
+            self.assertEqual(msgs[0]["content"], sys_before)
+            self.assertIn("App guide (clock):", msgs[-1]["content"])
+
+        with mock.patch.dict(os.environ, {"HOPA_APP_SKILLS": "0"}):
+            agent._vlm_decide({"goal": goal, "step": 3, "reason": "unresolved_action", "screen_hash": "H2"})
+            msgs_off = agent.vlm_client.calls[-1]["messages"]
+            self.assertNotIn("App guide (", msgs_off[-1]["content"])
+
+    def test_vlm_first_clock_and_markor_delete_routing(self):
+        cands = [{"kind": "node", "ref": "i0"}, {"kind": "open_app", "id": "open_app"}, {"kind": "finish", "id": "finish"}]
+
+        # 1. Clock (vlm_first=True): step 0 stays on open_app; step 1 routes to VLM.
+        def rank_clock(req):
+            a = agent_clk
+            a.state.coverage.append({"step": req["step"]})
+            a.rank_log.append({"step": req["step"], "skill_v0": {}, "form_guard": {}, "skill_v1": {}})
+            return [p3.NEG, 1e8, p3.NEG] if req["step"] == 0 else [8.0, p3.NEG, p3.NEG]
+
+        agent_clk = _make_stub_agent([_Elem(text="Start")], "Create a timer for 5 minutes.", ["S0"], rank_fn=rank_clock)
+        agent_clk.app = "clock"
+        agent_clk.dev.foreground = lambda: "com.google.android.deskclock"
+        with mock.patch.dict(os.environ, {"HOPA_APP_SKILLS": "1"}):
+            out0 = agent_clk._timed_rank({"goal": "Create a timer for 5 minutes.", "step": 0, "candidates": cands})
+            self.assertEqual(out0[1], 1e8)
+            out1 = agent_clk._timed_rank({"goal": "Create a timer for 5 minutes.", "step": 1, "candidates": cands})
+            self.assertEqual(out1, {"fallback": True, "fallback_reason": "unresolved_action"})
+
+        # 2. Markor delete stalled at step >= 3 without dialog/delete tap -> routes to VLM.
+        def rank_mk(req):
+            agent_mk.state.coverage.append({"step": req["step"]})
+            agent_mk.rank_log.append({"step": req["step"], "skill_v0": {}, "form_guard": {}, "skill_v1": {"dialog": {"active": False}}})
+            return [6.0, p3.NEG, p3.NEG]
+
+        agent_mk = _make_stub_agent([_Elem(text="foo.md")], "Delete the note named foo.md in Markor", ["S1"], rank_fn=rank_mk)
+        agent_mk.app = "markor"
+        agent_mk.dev.foreground = lambda: "net.gsantner.markor"
+        self.assertEqual(
+            agent_mk._timed_rank({"goal": "Delete the note named foo.md in Markor", "step": 3, "candidates": cands}),
+            {"fallback": True, "fallback_reason": "unresolved_action"},
+        )
+
+    def test_sticky_vlm_ignores_search_and_picker_editables(self):
+        goal = "Delete the event 'Team Sync' in Simple Calendar Pro"
+        search_bar = _Elem(
+            hint="Search",
+            rid="com.simplemobiletools.calendar.pro:id/top_toolbar_search",
+            cls="android.widget.EditText",
+            editable=True,
+        )
+        picker_input = _Elem(
+            hint="Hour",
+            rid="com.simplemobiletools.calendar.pro:id/material_timepicker_hour",
+            cls="android.widget.EditText",
+            editable=True,
+        )
+        agent = _make_stub_agent([search_bar, picker_input], goal, ["S0", "S1"])
+        clean_env = {k: v for k, v in os.environ.items() if k != "HOPA_MAI_UI_STICKY_VLM"}
+        with mock.patch.dict(os.environ, clean_env, clear=True):
+            agent._vlm_decide({"goal": goal, "step": 3, "reason": "low_confidence"})
+            self.assertTrue(agent._vlm_sticky)
+
+    def test_prepare_param_slots_guards_multi_item_category_playlist_and_calendar_end_time(self):
+        cands = [{"kind": "node", "ref": "i0"}, {"kind": "finish", "id": "finish"}]
+
+        # 1. ExpenseAddMultiple: multi-item array not all typed -> allow_commit=False on SAVE.
+        from param_extractor import ParamExtractor
+
+        class _PeLlm:
+            def __init__(self, reply):
+                self.reply = reply
+            def complete(self, messages, images_b64, max_tokens=128, temperature=0.0):
+                return MaiUiCompletion(text=self.reply)
+
+        exp_goal = "Add expenses: Coffee $67.41 (Health Care), Lunch $10.14 (Food)."
+        pe_multi = ParamExtractor(_PeLlm('{"name": ["Coffee", "Lunch"], "amount_dollars": ["67.41", "10.14"], "category": ["Health Care", "Food"]}'))
+        agent_exp = _make_stub_agent(
+            [],
+            exp_goal,
+            ["S1", "S2"],
+            prior=[{"action_type": "input_text", "text": "Coffee"}, {"action_type": "input_text", "text": "67.41"}, {"action_type": "click", "x": 500, "y": 900}],
+            last_tap="SAVE",
+            param_extractor=pe_multi,
+        )
+        agent_exp.app = "pro expense"
+        agent_exp.dev.foreground = lambda: "com.arduia.expense"
+        agent_exp.dev.prior_labels = {2: "SAVE"}
+        agent_exp.used = {"Coffee", "67.41"}
+        agent_exp._prepare_param_slots({"goal": exp_goal, "step": 4, "candidates": cands})
+        self.assertFalse(agent_exp.allow_commit)
+
+        # 2. ExpenseAddSingle: category chip not tapped -> allow_commit=False; once tapped -> True.
+        single_goal = "Add an expense Coffee for $12.50 under Health Care in Pro Expense."
+        pe_single = _FakeParamExtractor({"name": "Coffee", "amount": "12.50", "category": "Health Care"})
+        agent_single = _make_stub_agent(
+            [],
+            single_goal,
+            ["S1", "S2"],
+            prior=[{"action_type": "input_text", "text": "Coffee"}, {"action_type": "input_text", "text": "12.50"}, {"action_type": "click", "x": 500, "y": 900}],
+            last_tap="SAVE",
+            param_extractor=pe_single,
+        )
+        agent_single.app = "pro expense"
+        agent_single.dev.foreground = lambda: "com.arduia.expense"
+        agent_single.dev.prior_labels = {2: "SAVE"}
+        agent_single.used = {"Coffee", "12.50"}
+        agent_single._prepare_param_slots({"goal": single_goal, "step": 4, "candidates": cands})
+        self.assertFalse(agent_single.allow_commit)
+        agent_single.dev.prior_labels = {2: "Health Care", 3: "SAVE"}
+        agent_single._prepare_param_slots({"goal": single_goal, "step": 4, "candidates": cands})
+        self.assertTrue(agent_single.allow_commit)
+
+        # 3. RetroCreatePlaylist: "Create" tapped before adding songs -> allow_commit=False.
+        retro_goal = "Create a playlist named Chill Mix and add songs Song A, Song B, Song C in Retro Music."
+        agent_retro = _make_stub_agent(
+            [],
+            retro_goal,
+            ["S1", "S2"],
+            prior=[{"action_type": "input_text", "text": "Chill Mix"}, {"action_type": "click", "x": 700, "y": 1300}],
+            last_tap="Create",
+            param_extractor=_FakeParamExtractor({"name": "Chill Mix"}),
+        )
+        agent_retro.app = "retro music"
+        agent_retro.dev.foreground = lambda: "code.name.monkey.retromusic"
+        agent_retro.dev.prior_labels = {1: "Create"}
+        agent_retro.used = {"Chill Mix"}
+        agent_retro._prepare_param_slots({"goal": retro_goal, "step": 5, "candidates": cands})
+        self.assertFalse(agent_retro.allow_commit)
+
+        # 4. SimpleCalendarAddOneEvent: end_time (14:00) not reflected -> allow_commit=False; reflected -> True.
+        cal_goal = "Create a calendar event Team Sync at 13:00 lasting 60 mins."
+        agent_cal = _make_stub_agent(
+            [_Elem(text="13:00"), _Elem(text="13:30")],
+            cal_goal,
+            ["S1", "S2"],
+            prior=[{"action_type": "input_text", "text": "Team Sync"}, {"action_type": "click", "x": 900, "y": 120}],
+            last_tap="Save",
+            param_extractor=_FakeParamExtractor({"title": "Team Sync", "start_time": "13:00", "duration": "60 mins"}),
+        )
+        agent_cal.app = "simple calendar pro"
+        agent_cal.dev.foreground = lambda: "com.simplemobiletools.calendar.pro"
+        agent_cal.used = {"Team Sync"}
+        agent_cal._prepare_param_slots({"goal": cal_goal, "step": 6, "candidates": cands})
+        self.assertFalse(agent_cal.allow_commit)
+        agent_cal.dev.els = [_Elem(text="13:00"), _Elem(text="14:00")]
+        agent_cal._prepare_param_slots({"goal": cal_goal, "step": 6, "candidates": cands})
+        self.assertTrue(agent_cal.allow_commit)
+
+    def test_markor_add_note_header_routes_to_vlm_and_negative_commit_checks_phone_label(self):
+        cands = [{"kind": "node", "ref": "i0"}, {"kind": "finish", "id": "finish"}]
+
+        # 1. MarkorAddNoteHeader: non-empty multiline editor routes to VLM instead of form_guard overwrite.
+        editor = _Elem(
+            text="Existing line 1\nExisting line 2",
+            rid="net.gsantner.markor:id/document__fragment__edit__content_editor",
+            cls="android.widget.EditText",
+            bbox=[0, 200, 1080, 1800],
+            editable=True,
+        )
+        def rank_hdr(req):
+            agent_hdr.state.coverage.append({"step": req["step"]})
+            agent_hdr.rank_log.append({"step": req["step"], "skill_v0": {}, "form_guard": {"promote": {0: "# Header"}}, "skill_v1": {}})
+            return [1e6, p3.NEG]
+
+        agent_hdr = _make_stub_agent([editor], "Add the header '# Top' to the top of note.md in Markor", ["S1"], rank_fn=rank_hdr)
+        agent_hdr.app = "markor"
+        agent_hdr.dev.foreground = lambda: "net.gsantner.markor"
+        self.assertEqual(
+            agent_hdr._timed_rank({"goal": "Add the header '# Top' to the top of note.md in Markor", "step": 3, "candidates": cands}),
+            {"fallback": True, "fallback_reason": "unresolved_action"},
+        )
+
+        # 2. ContactsNewContactDraft: extracted phone_label ("Work") must appear in els before finishing.
+        goal_c = "Create a new contact for Hugo Pereira. Work phone +13920741751. Do NOT hit save."
+        fn = _Elem(text="Hugo", hint="First name", editable=True)
+        ln = _Elem(text="Pereira", hint="Last name", editable=True)
+        ph = _Elem(text="+13920741751", hint="Phone", editable=True)
+        lbl_mobile = _Elem(text="Mobile", editable=False)
+        agent_c = _make_stub_agent(
+            [fn, ln, ph, lbl_mobile],
+            goal_c,
+            ["S1"],
+            prior=[{"action_type": "input_text", "text": t} for t in ("Hugo", "Pereira", "+13920741751")],
+            param_extractor=_FakeParamExtractor({"first_name": "Hugo", "last_name": "Pereira", "phone": "+13920741751", "phone_label": "Work"}),
+        )
+        agent_c.used = {"Hugo", "Pereira", "+13920741751"}
+        agent_c._extracted_params = {"first_name": "Hugo", "last_name": "Pereira", "phone": "+13920741751", "phone_label": "Work"}
+        self.assertFalse(agent_c._is_negative_commit_draft_satisfied(goal_c, {}))
+
+        agent_c.dev.els = [fn, ln, ph, _Elem(text="Work", editable=False)]
+        self.assertTrue(agent_c._is_negative_commit_draft_satisfied(goal_c, {}))
+
+
 if __name__ == "__main__":
     unittest.main()

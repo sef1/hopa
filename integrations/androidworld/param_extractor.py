@@ -231,13 +231,13 @@ def _salvage_truncated_json(span: str) -> str:
     return span
 
 
-def parse_json_object(raw_text: str) -> Dict[str, str]:
-    """Parse a flat JSON `{slot: string_value}` object from raw LLM output."""
+def parse_json_object_with_lists(raw_text: str) -> Tuple[Dict[str, str], Dict[str, List[str]]]:
+    """Parse a flat JSON `{slot: value}` object, preserving list items in `raw_lists`."""
     cleaned = _THINK_RE.sub("", raw_text or "").strip()
     cleaned = _FENCE_RE.sub("", cleaned).strip()
     span = _find_json_object_span(cleaned)
     if not span:
-        return {}
+        return {}, {}
     repaired = _TRAILING_COMMA_RE.sub(r"\1", _single_to_double_quotes(span))
     repaired_py = _PY_LITERAL_RE.sub(lambda m: f": {_PY_LIT_MAP[m.group(1)]}", repaired)
     salvaged = _salvage_truncated_json(repaired_py)
@@ -257,8 +257,9 @@ def parse_json_object(raw_text: str) -> Dict[str, str]:
         except Exception:
             parsed = None
     if not isinstance(parsed, dict):
-        return {}
+        return {}, {}
     out: Dict[str, str] = {}
+    raw_lists: Dict[str, List[str]] = {}
     for k, v in parsed.items():
         if not isinstance(k, str):
             continue
@@ -271,11 +272,34 @@ def parse_json_object(raw_text: str) -> Dict[str, str]:
             val = str(v)
         elif isinstance(v, str):
             val = v.strip()
+        elif isinstance(v, list):
+            items: List[str] = []
+            for item in v:
+                if item is None:
+                    continue
+                if isinstance(item, bool):
+                    s = "true" if item else "false"
+                elif isinstance(item, (int, float, str)):
+                    s = str(item).strip()
+                else:
+                    continue
+                if s and s.lower() not in ("none", "null", "n/a", "<none>"):
+                    items.append(s)
+            if not items:
+                continue
+            raw_lists[key] = items
+            val = ", ".join(items)
         else:
             continue
         if not val or val.lower() in ("none", "null", "n/a", "<none>"):
             continue
         out[key] = val
+    return out, raw_lists
+
+
+def parse_json_object(raw_text: str) -> Dict[str, str]:
+    """Parse a flat JSON `{slot: string_value}` object from raw LLM output."""
+    out, _ = parse_json_object_with_lists(raw_text)
     return out
 
 
@@ -723,6 +747,23 @@ def _is_grounded_value(
     return False
 
 
+def _normalize_field_label_for_cache(label: str, used: Iterable[str]) -> str:
+    """Normalize a field label so typing into an EditText does not bust `map_fields` cache."""
+    s = label or ""
+    for u in sorted((str(x) for x in (used or ()) if x), key=len, reverse=True):
+        if u and u in s:
+            s = s.replace(u, " ")
+    return " ".join(s.split()).strip().lower()
+
+
+def _structural_label_key(label: str, used: Iterable[str]) -> str:
+    """Stable per-field identity preferring resource-id when present."""
+    rids = [tok.lower() for tok in (label or "").split() if ":id/" in tok]
+    if rids:
+        return " ".join(rids)
+    return _normalize_field_label_for_cache(label, used)
+
+
 class ParamExtractor:
     """Lazy, episode-cached text-only LLM parameter extractor."""
 
@@ -742,13 +783,21 @@ class ParamExtractor:
         self._goal: Optional[str] = None
         self._goal_hints_key: Optional[Tuple[Tuple[str, str], ...]] = None
         self._goal_slots: Optional[Dict[str, str]] = None
+        self._multi_item_slots: Dict[str, List[str]] = {}
+        self._multi_item_count: int = 0
         self._field_cache: Dict[Tuple[Any, ...], Dict[str, str]] = {}
+        self._mapped_by_hints: Dict[Tuple[Tuple[str, str], ...], Dict[str, str]] = {}
+        self._seen_mapped_struct_keys: Dict[Tuple[Tuple[str, str], ...], set] = {}
 
     def reset(self) -> None:
         self._goal = None
         self._goal_hints_key = None
         self._goal_slots = None
+        self._multi_item_slots.clear()
+        self._multi_item_count = 0
         self._field_cache.clear()
+        self._mapped_by_hints.clear()
+        self._seen_mapped_struct_keys.clear()
 
     def _run_text_completion(
         self,
@@ -813,7 +862,11 @@ class ParamExtractor:
             return dict(self._goal_slots)
         self._goal = goal
         self._goal_hints_key = hints_key
+        self._multi_item_slots.clear()
+        self._multi_item_count = 0
         self._field_cache.clear()
+        self._mapped_by_hints.clear()
+        self._seen_mapped_struct_keys.clear()
         user_lines = [f"Goal: {goal}"]
         if clean_hints:
             user_lines.append("Context:")
@@ -826,14 +879,37 @@ class ParamExtractor:
         ]
         try:
             raw = self._run_text_completion(messages, request_id, step_index)
-            parsed = parse_json_object(raw)
-            self._goal_slots = {
-                k: v
-                for k, v in parsed.items()
-                if _is_grounded_value(k, v, goal, clean_hints)
-            }
+            parsed, raw_lists = parse_json_object_with_lists(raw)
+            slots_out: Dict[str, str] = {}
+            multi_slots: Dict[str, List[str]] = {}
+            multi_count = 0
+            for k, v in parsed.items():
+                if k in raw_lists:
+                    grounded_items = [
+                        it for it in raw_lists[k]
+                        if _is_grounded_value(k, it, goal, clean_hints)
+                    ]
+                    if grounded_items:
+                        slots_out[k] = ", ".join(grounded_items)
+                        distinct = []
+                        seen_norm = set()
+                        for it in grounded_items:
+                            nrm = " ".join(_norm_tokens(it)) or it.lower()
+                            if nrm not in seen_norm:
+                                seen_norm.add(nrm)
+                                distinct.append(it)
+                        if len(distinct) >= 2:
+                            multi_slots[k] = grounded_items
+                            multi_count = max(multi_count, len(distinct))
+                elif _is_grounded_value(k, v, goal, clean_hints):
+                    slots_out[k] = v
+            self._goal_slots = slots_out
+            self._multi_item_slots = multi_slots
+            self._multi_item_count = multi_count
         except Exception:
             self._goal_slots = {}
+            self._multi_item_slots = {}
+            self._multi_item_count = 0
         return dict(self._goal_slots)
 
     def extract(
@@ -862,7 +938,7 @@ class ParamExtractor:
         step_index: int = 0,
         context_hints: Optional[Dict[str, str]] = None,
     ) -> Dict[str, str]:
-        """Resolve visible editable field labels against `goal` (cached per label tuple)."""
+        """Resolve visible editable field labels against `goal` (cached per normalized label tuple)."""
         clean_hints, hints_key = self._clean_hints(context_hints)
         slots = self.ensure_goal_values(
             goal,
@@ -873,7 +949,8 @@ class ParamExtractor:
         clean_labels = [lab for lab in visible_labels if lab]
         if not clean_labels:
             return slots
-        key = (hints_key, tuple(clean_labels))
+        norm_labels = tuple(_normalize_field_label_for_cache(lab, used) for lab in clean_labels)
+        key = (hints_key, norm_labels)
         if key in self._field_cache:
             merged = dict(slots)
             merged.update(self._field_cache[key])
@@ -892,6 +969,12 @@ class ParamExtractor:
         ]
         if not unresolved or (slots and not [v for v in slots.values() if not is_value_used(v, used)]):
             return slots
+        struct_keys = {_structural_label_key(lab, used) for lab in unresolved}
+        seen_struct = self._seen_mapped_struct_keys.get(hints_key)
+        if step_index > 1 and seen_struct is not None and struct_keys <= seen_struct:
+            merged = dict(slots)
+            merged.update(self._mapped_by_hints.get(hints_key, {}))
+            return merged
         payload: Dict[str, Any] = {
             "goal": goal,
             "fields": clean_labels,
@@ -916,9 +999,57 @@ class ParamExtractor:
             self._field_cache[key] = verified
         except Exception:
             self._field_cache[key] = {}
+        self._mapped_by_hints.setdefault(hints_key, {}).update(self._field_cache[key])
+        self._seen_mapped_struct_keys.setdefault(hints_key, set()).update(struct_keys)
         merged = dict(slots)
         merged.update(self._field_cache[key])
         return merged
+
+    def pending_multi_count(
+        self,
+        goal: str,
+        used: Iterable[str],
+        *,
+        request_id: str = "aw-run",
+        step_index: int = 0,
+        context_hints: Optional[Dict[str, str]] = None,
+    ) -> int:
+        """Number of items in multi-item array slots not yet covered by `used`."""
+        slots = self.ensure_goal_values(
+            goal,
+            request_id=request_id,
+            step_index=step_index,
+            context_hints=context_hints,
+        )
+        if not self._multi_item_slots:
+            return 0
+        max_pending = 0
+        for k, items in self._multi_item_slots.items():
+            joined = slots.get(k, "")
+            if joined and is_value_used(joined, used):
+                continue
+            rem = sum(1 for it in items if not is_value_used(it, used))
+            if rem > max_pending:
+                max_pending = rem
+        return max_pending
+
+    def has_unfilled_multi_items(
+        self,
+        goal: str,
+        used: Iterable[str],
+        *,
+        request_id: str = "aw-run",
+        step_index: int = 0,
+        context_hints: Optional[Dict[str, str]] = None,
+    ) -> bool:
+        """True when an extracted array slot (>=2 distinct items) has unfilled items."""
+        return self.pending_multi_count(
+            goal,
+            used,
+            request_id=request_id,
+            step_index=step_index,
+            context_hints=context_hints,
+        ) > 0
 
     def pending_values(
         self,

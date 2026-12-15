@@ -204,6 +204,53 @@ class ParamExtractorTests(unittest.TestCase):
         self.assertEqual(match_label_to_slots("edit_box_1", merged, set(), n_editable=2), "+16597910719")
         self.assertEqual(match_label_to_slots("edit_box_2", merged, {"+16597910719"}, n_editable=2), "Running late")
 
+    def test_parse_json_object_preserves_lists_and_tracks_multi_items(self):
+        raw = '{"name": ["Coffee", "Lunch", "Flight"], "amount_dollars": ["67.41", "10.14", "118.93"], "ingredients": ["200g flour", "2 eggs"]}'
+        parsed = parse_json_object(raw)
+        self.assertEqual(parsed["name"], "Coffee, Lunch, Flight")
+        self.assertEqual(parsed["amount_dollars"], "67.41, 10.14, 118.93")
+        self.assertEqual(parsed["ingredients"], "200g flour, 2 eggs")
+
+        goal = "Add expenses: Coffee $67.41, Lunch $10.14, Flight $118.93."
+        llm = _FakeLlm(['{"name": ["Coffee", "Lunch", "Flight"], "amount_dollars": ["67.41", "10.14", "118.93"]}'])
+        ex = ParamExtractor(llm)
+        slots = ex.ensure_goal_values(goal)
+        self.assertEqual(slots["amount_dollars"], "67.41, 10.14, 118.93")
+        self.assertEqual(ex._multi_item_count, 3)
+        self.assertTrue(ex.has_unfilled_multi_items(goal, {"Coffee", "67.41"}))
+        self.assertEqual(ex.pending_multi_count(goal, {"Coffee", "67.41"}), 2)
+        self.assertFalse(ex.has_unfilled_multi_items(goal, {"Coffee", "67.41", "Lunch", "10.14", "Flight", "118.93"}))
+
+        # Single-field comma-joined list (e.g. Recipe ingredients) is satisfied once typed as a whole.
+        goal_r = "Create recipe Pasta with 200g flour and 2 eggs."
+        ex_r = ParamExtractor(_FakeLlm(['{"title": "Pasta", "ingredients": ["200g flour", "2 eggs"]}']))
+        ex_r.ensure_goal_values(goal_r)
+        self.assertFalse(ex_r.has_unfilled_multi_items(goal_r, {"200g flour, 2 eggs"}))
+
+    def test_map_fields_cache_does_not_bust_when_edit_text_changes(self):
+        goal = "Add expense Coffee $10.14, Lunch $20.00"
+        llm = _FakeLlm([
+            '{"name": "Coffee", "amount": "10.14"}',
+            '{"edit_box_1 com.arduia.expense:id/box_1": "Coffee", "edit_box_2 com.arduia.expense:id/box_2": "10.14"}',
+            '{"com.arduia.expense:id/edt_extra": "20.00"}',
+        ])
+        ex = ParamExtractor(llm)
+        # Step 1: ambiguous labels trigger 1 ensure_goal_values + 1 map_fields = 2 LLM calls.
+        ex.map_fields(goal, ["edit_box_1 com.arduia.expense:id/box_1", "edit_box_2 com.arduia.expense:id/box_2"], set(), step_index=1)
+        self.assertEqual(len(llm.calls), 2)
+
+        # Step 2: typed "Coffee" into box_1 (label text mutated); no new LLM call!
+        ex.map_fields(goal, ["Coffee com.arduia.expense:id/box_1", "edit_box_2 com.arduia.expense:id/box_2"], {"Coffee"}, step_index=2)
+        self.assertEqual(len(llm.calls), 2)
+
+        # Step 3: placeholder text mutated differently on same rids; still no new LLM call!
+        ex.map_fields(goal, ["TypedSomethingElse com.arduia.expense:id/box_1", "edit_box_2 com.arduia.expense:id/box_2"], {"Coffee"}, step_index=3)
+        self.assertEqual(len(llm.calls), 2)
+
+        # Step 4: genuinely new unmatched ambiguous fields appear -> triggers mapping call.
+        ex.map_fields(goal, ["Extra com.arduia.expense:id/edt_extra", "Other com.arduia.expense:id/edt_other"], {"Coffee"}, step_index=4)
+        self.assertEqual(len(llm.calls), 3)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=1)

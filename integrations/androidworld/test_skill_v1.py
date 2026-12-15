@@ -152,6 +152,49 @@ class Synthetic(unittest.TestCase):
         self.assertEqual(s.delete_verify("Budget", gone, [], target_seen=False)["state"], "unknown")
         self.assertEqual(s.delete_verify("Budget", gone, [], target_seen=True, delete_triggered=True)["state"], "holds")
 
+    def test_delete_verify_requires_exact_filename_token_not_prefix_variant(self):
+        # "edited_q2a8_fancy_banana.mp3" must NOT satisfy target_seen or still-visible
+        # for "q2a8_fancy_banana.mp3".
+        t = s.Tracker()
+        t.mark_seen(["edited_q2a8_fancy_banana.mp3 | 12 KB"])
+        self.assertFalse(t.target_seen("q2a8_fancy_banana.mp3"))
+        t.note("PREV", "tap", "Delete")
+        d = s.decide_v1(
+            "Delete the file q2a8_fancy_banana.mp3 from Files",
+            syn_cands(1, with_scroll=False),
+            syn(["Other.mp3"]),
+            [],
+            t,
+            "S_AFTER",
+        )
+        self.assertEqual(d["delete_probe"]["state"], "unknown")
+        self.assertIsNone(d["promote"])
+
+        # Exact filename token ("q2a8_fancy_banana.mp3 | 12 KB") DOES match.
+        t_exact = s.Tracker()
+        t_exact.mark_seen(["q2a8_fancy_banana.mp3 | 12 KB"])
+        self.assertTrue(t_exact.target_seen("q2a8_fancy_banana.mp3"))
+        self.assertEqual(
+            s.delete_verify(
+                "q2a8_fancy_banana.mp3",
+                syn(["edited_q2a8_fancy_banana.mp3 | 12 KB"]),
+                [],
+                target_seen=True,
+                delete_triggered=True,
+            )["state"],
+            "holds",
+        )
+        self.assertEqual(
+            s.delete_verify(
+                "q2a8_fancy_banana.mp3",
+                syn(["q2a8_fancy_banana.mp3 | 12 KB"]),
+                [],
+                target_seen=True,
+                delete_triggered=True,
+            )["state"],
+            "not_holds",
+        )
+
     def test_tracker_delete_triggered(self):
         t = s.Tracker()
         self.assertFalse(t.delete_triggered("S1"))

@@ -22,6 +22,10 @@ import query_goal
 import skill_v0
 import skill_v1
 import slider_rule
+try:
+    import app_skills
+except Exception:
+    app_skills = None  # type: ignore
 from mai_ui_client import MaiUiCompletion, MaiUiOpenAiClient, MaiUiServerClient
 from mai_ui_fallback import (
     MaiUiConfig,
@@ -313,6 +317,7 @@ class HopaAWAgentWithMaiFallback(p6.HopaAWAgentP6):
         self._last_step_was_vlm = False
         self._vlm_sticky = False
         self._vlm_sticky_reason = "unresolved_action"
+        self._active_skill = None
 
     _CONTENT_SLOT_KEYS = frozenset({
         "body", "message", "content", "note", "notes", "text",
@@ -324,6 +329,12 @@ class HopaAWAgentWithMaiFallback(p6.HopaAWAgentP6):
         r"\bwith\s+(?:the\s+)?(?:following\s+)?(?:text|body|content|message|note)\s*[:\-]\s*(.+?)\s*$",
         re.I,
     )
+    _PREPEND_HEADER_GOAL_RE = re.compile(r"\b(?:header|prepend|top|beginning)\b", re.I)
+    _EXPLICIT_PHONE_LABEL_RE = re.compile(
+        r"\b(?:label|type)\s+(?:as|to|is|=|:)?\s*(home|work|main|fax|other)\b|\b(home|work)\s+(?:phone|number)\b",
+        re.I,
+    )
+    _PLAYLIST_ITEMS_GOAL_RE = re.compile(r"\b(?:songs?|tracks?|add\s+to|following\s+songs?)\b", re.I)
 
     def set_max_steps(self, n: int) -> None:
         super().set_max_steps(n)
@@ -356,11 +367,62 @@ class HopaAWAgentWithMaiFallback(p6.HopaAWAgentP6):
         if reason == "unresolved_action":
             return True  # stuck / ping-pong / empty-tree: mmbert has nothing to contribute
         if reason in ("low_confidence", "low_margin"):
-            # Latch only on a non-form control screen (no editable field): on a form,
-            # mmbert/form_guard must resume to type the next field.
+            # Latch only on a non-form control screen (no real form editable field):
+            # ignore unrelated search bars and date/time picker inputs so mmbert does
+            # not hijack navigation/delete flows like SimpleCalendarDeleteOneEvent.
+            goal = req.get("goal", "")
             els = getattr(self.dev, "els", None) or ()
-            return not any(getattr(e, "is_editable", False) for e in els)
+            from aw_policy_p3 import _PICKER_RID_RE
+            has_form_editable = any(
+                getattr(e, "is_editable", False)
+                and not form_guard.is_unrelated_search_field(goal, e)
+                and not form_guard.is_picker_input(e)
+                and not _PICKER_RID_RE.search(getattr(e, "resource_id", None) or "")
+                for e in els
+            )
+            return not has_form_editable
         return False
+
+    def _resolve_active_skill(self, goal: str, req: Optional[dict] = None) -> Any:
+        mod = app_skills
+        if mod is None:
+            self._active_skill = None
+            return None
+        enabled_fn = getattr(mod, "is_enabled", None)
+        if callable(enabled_fn) and not enabled_fn():
+            self._active_skill = None
+            return None
+        resolve_fn = getattr(mod, "resolve_skill", None)
+        if not callable(resolve_fn):
+            return None
+        fg = ""
+        dev = getattr(self, "dev", None)
+        fg_fn = getattr(dev, "foreground", None) if dev is not None else None
+        if callable(fg_fn):
+            try:
+                fg = fg_fn() or ""
+            except Exception:
+                fg = ""
+        if not fg and req:
+            fg = str(req.get("app") or "")
+        app_hint = getattr(self, "app", None)
+        try:
+            skill = resolve_fn(goal=goal, foreground_pkg=fg, app_hint=app_hint)
+        except Exception:
+            skill = None
+        if skill is not None:
+            self._active_skill = skill
+        return skill
+
+    def _active_skill_card_text(self, goal: str, req: Optional[dict] = None) -> str:
+        skill = self._resolve_active_skill(goal, req=req) or getattr(self, "_active_skill", None)
+        if skill is None or app_skills is None:
+            return ""
+        fmt_fn = getattr(app_skills, "format_skill_card", None)
+        if callable(fmt_fn):
+            return fmt_fn(skill) or ""
+        card = getattr(skill, "card_text", "") or ""
+        return f"App guide ({getattr(skill, 'name', '')}): {card}" if card else ""
 
     @staticmethod
     def _skill_v0_owns_flow(goal: str, v0_dec: Optional[dict] = None) -> bool:
@@ -492,6 +554,7 @@ class HopaAWAgentWithMaiFallback(p6.HopaAWAgentP6):
         prior_actions_text = format_prior_actions(prior, last_tap=last_tap, prior_labels=prior_labels)
         clipboard_text = self._ensure_clipboard(goal)
         post_type_feedback, focus_hint = self._build_vlm_turn_feedback(els, prior, last_tap)
+        app_skill_text = self._active_skill_card_text(goal, req=req)
         extra_kw: dict[str, Any] = {}
         fg = ""
         fg_fn = getattr(self.dev, "foreground", None)
@@ -509,6 +572,8 @@ class HopaAWAgentWithMaiFallback(p6.HopaAWAgentP6):
                 extra_kw["focus_hint"] = focus_hint
             if fg and (has_varkw or "foreground_pkg" in params):
                 extra_kw["foreground_pkg"] = fg
+            if app_skill_text and (has_varkw or "app_skill_text" in params):
+                extra_kw["app_skill_text"] = app_skill_text
         except Exception:
             pass
         # For read-only query goals, use a query-specific system prompt so the VLM emits
@@ -608,6 +673,144 @@ class HopaAWAgentWithMaiFallback(p6.HopaAWAgentP6):
             except Exception:
                 pass
 
+    @staticmethod
+    def _parse_hhmm(val: str) -> Optional[tuple[int, int]]:
+        m = re.match(r"^\s*(\d{1,2})(?::(\d{2})|\s*h(?:\s*(\d{2}))?)\s*(am|pm)?\s*$", val or "", re.I)
+        if not m:
+            return None
+        hh = int(m.group(1))
+        mm = int(m.group(2) or m.group(3) or 0)
+        ap = (m.group(4) or "").lower()
+        if ap == "pm" and hh < 12:
+            hh += 12
+        elif ap == "am" and hh == 12:
+            hh = 0
+        if not (0 <= hh <= 23 and 0 <= mm <= 59):
+            return None
+        return (hh, mm)
+
+    @classmethod
+    def _expected_calendar_end_time(cls, slots: dict, goal: str) -> Optional[str]:
+        raw_end = str(slots.get("end_time") or "").strip()
+        if raw_end:
+            parsed = cls._parse_hhmm(raw_end)
+            return f"{parsed[0]:02d}:{parsed[1]:02d}" if parsed else raw_end
+        raw_dur = str(slots.get("duration") or "").strip()
+        if not raw_dur:
+            return None
+        dm = re.match(r"^\s*(\d+(?:\.\d+)?)\s*(h|hr|hrs|hours?|m|min|mins|minutes?)?\s*$", raw_dur, re.I)
+        if not dm:
+            return None
+        num = float(dm.group(1))
+        unit = (dm.group(2) or "m").lower()
+        dur_mins = int(round(num * 60)) if unit.startswith("h") else int(round(num))
+        if dur_mins <= 0:
+            return None
+        start_raw = str(slots.get("start_time") or "").strip()
+        start_hm = cls._parse_hhmm(start_raw) if start_raw else None
+        if start_hm is None:
+            mg = re.search(r"\b(?:at|from)\s+(\d{1,2}(?::\d{2})?(?:\s*(?:am|pm))?|\d{1,2}\s*h(?:\s*\d{2})?)\b", goal or "", re.I)
+            if mg:
+                start_hm = cls._parse_hhmm(mg.group(1))
+        if start_hm is None:
+            return None
+        tot = (start_hm[0] * 60 + start_hm[1] + dur_mins) % (24 * 60)
+        return f"{tot // 60:02d}:{tot % 60:02d}"
+
+    def _is_calendar_end_time_missing(self, goal: str, typed_used: set, skill: Any) -> bool:
+        is_cal = (
+            (skill is not None and getattr(skill, "name", "") == "simple_calendar_pro")
+            or any(w in (goal or "").lower() for w in ("calendar", "event"))
+        )
+        if not is_cal or not self._extracted_params:
+            return False
+        exp_end = self._expected_calendar_end_time(self._extracted_params, goal)
+        if not exp_end:
+            return False
+        hm = self._parse_hhmm(exp_end)
+        variants = {exp_end.lower()}
+        if hm is not None:
+            hh, mm = hm
+            variants.add(f"{hh:02d}:{mm:02d}")
+            variants.add(f"{hh}:{mm:02d}")
+            h12 = 12 if (hh % 12 == 0) else (hh % 12)
+            ap = "am" if hh < 12 else "pm"
+            variants.add(f"{h12}:{mm:02d} {ap}")
+            variants.add(f"{h12}:{mm:02d}{ap}")
+        blobs = [str(u).lower() for u in typed_used if u]
+        prior_labels = getattr(self.dev, "prior_labels", None) or {}
+        blobs.extend(str(v).lower() for v in prior_labels.values() if v)
+        for e in (getattr(self.dev, "els", None) or ()):
+            for attr in ("text", "content_description", "hint_text"):
+                val = getattr(e, attr, None)
+                if val:
+                    blobs.append(str(val).lower())
+        tracker = getattr(self, "tracker", None)
+        if tracker is not None:
+            blobs.extend(str(t).lower() for t in getattr(tracker, "seen", ()))
+        return not any(var in blob for var in variants for blob in blobs)
+
+    def _is_prepend_header_on_nonempty_editor(self, goal: str) -> bool:
+        if not self._PREPEND_HEADER_GOAL_RE.search(goal or ""):
+            return False
+        els = getattr(self.dev, "els", None) or ()
+        is_ml = getattr(self.dev, "_is_multiline_editor", None) or p6.p5.p4.base.AWDevice._is_multiline_editor
+        for e in els:
+            if not getattr(e, "is_editable", False):
+                continue
+            cur = (getattr(e, "text", None) or "").strip()
+            hint = (getattr(e, "hint_text", None) or "").strip()
+            if cur and cur.lower() != hint.lower() and is_ml(e):
+                return True
+        return False
+
+    def _is_in_skill_foreground(self, skill: Any, req: Optional[dict] = None) -> bool:
+        if skill is None:
+            return False
+        pkgs = tuple(p.lower() for p in (getattr(skill, "packages", None) or ()) if p)
+        if not pkgs:
+            return True
+        fg = ""
+        fg_fn = getattr(self.dev, "foreground", None)
+        if callable(fg_fn):
+            try:
+                fg = (fg_fn() or "").split("/")[0].strip().lower()
+            except Exception:
+                fg = ""
+        if not fg and req:
+            fg = str(req.get("app") or "").split("/")[0].strip().lower()
+        return fg in pkgs
+
+    def _is_markor_delete_stalled(self, goal: str, step_idx: int, skill: Any, last_log: dict) -> bool:
+        if step_idx < 3 or skill_v1.goal_verb(goal) != "delete":
+            return False
+        fg = ""
+        fg_fn = getattr(self.dev, "foreground", None)
+        if callable(fg_fn):
+            try:
+                fg = (fg_fn() or "").lower()
+            except Exception:
+                fg = ""
+        is_markor = (
+            "net.gsantner.markor" in fg
+            or (skill is not None and getattr(skill, "name", "") == "markor")
+            or "markor" in (getattr(self, "app", None) or "").lower()
+        )
+        if not is_markor:
+            return False
+        v1_rec = last_log.get("skill_v1") or {}
+        if (v1_rec.get("dialog") or {}).get("active"):
+            return False
+        sigs = getattr(self.dev, "sigs", None) or ()
+        tracker = getattr(self, "tracker", None)
+        if tracker is not None:
+            if sigs and tracker.delete_triggered(sigs[-1]):
+                return False
+            for _s, kind, lab in getattr(tracker, "hist", ()):
+                if kind == "tap" and lab and any(w in lab for w in ("delete", "trash", "remove", "ok", "confirm")):
+                    return False
+        return True
+
     def _prepare_param_slots(self, req: dict) -> None:
         from aw_policy_p3 import COMMIT
 
@@ -703,6 +906,36 @@ class HopaAWAgentWithMaiFallback(p6.HopaAWAgentP6):
             # New File dialog OK before typing note body).
             if (pending and editables) or untyped_content or (is_dialog_ok and pending):
                 self.allow_commit = False
+            skill = self._resolve_active_skill(goal, req=req) or getattr(self, "_active_skill", None)
+            if skill is not None and (getattr(skill, "multi_item", False) or getattr(skill, "suppress_early_commit", False)):
+                has_multi_fn = getattr(self.param_extractor, "has_unfilled_multi_items", None)
+                if callable(has_multi_fn) and has_multi_fn(
+                    goal, typed_used, request_id=run_id, step_index=step_idx
+                ):
+                    self.allow_commit = False
+                prior_labels = getattr(self.dev, "prior_labels", None) or {}
+                tapped_labels = [str(v).strip() for v in prior_labels.values() if v]
+                tapped_low = [v.lower() for v in tapped_labels]
+                last_tap_low = (getattr(self.dev, "last_tap", None) or "").strip().lower()
+                if last_tap_low == "create" and not any("add to playlist" in lb for lb in tapped_low):
+                    multi_cnt = getattr(self.param_extractor, "_multi_item_count", 0) or 0
+                    if multi_cnt >= 2 or self._PLAYLIST_ITEMS_GOAL_RE.search(goal or ""):
+                        self.allow_commit = False
+                cat_val = ""
+                if self._extracted_params:
+                    cat_val = str(
+                        self._extracted_params.get("category")
+                        or self._extracted_params.get("categories")
+                        or ""
+                    ).strip()
+                if cat_val:
+                    cats = [c.strip() for c in cat_val.split(",") if c.strip()]
+                    if any(not is_value_used(c, tapped_labels) and not is_value_used(c, typed_used) for c in cats):
+                        self.allow_commit = False
+            if self._is_calendar_end_time_missing(goal, typed_used, skill):
+                self.allow_commit = False
+            if self._is_prepend_header_on_nonempty_editor(goal) and (not typed_any or pending):
+                self.allow_commit = False
 
     def _is_negative_commit_draft_satisfied(self, goal: str, fg: dict, step_idx: int = 0) -> bool:
         """True when a prohibited-commit form task has all visible/extracted fields filled."""
@@ -729,10 +962,35 @@ class HopaAWAgentWithMaiFallback(p6.HopaAWAgentP6):
             goal, editables, typed_used, extra_slots=self._extracted_params
         ):
             return False
+        els = getattr(self.dev, "els", None) or ()
+        visible_texts = []
+        for e in els:
+            if getattr(e, "is_visible", True) is False:
+                continue
+            for attr in ("text", "content_description", "hint_text"):
+                val = getattr(e, attr, None)
+                if val and str(val).strip():
+                    visible_texts.append(str(val).strip().lower())
+        visible_blob = " | ".join(visible_texts)
+        satisfied_label_vals = set()
+        if self._extracted_params:
+            for lk in ("phone_label", "label", "type"):
+                lv = self._extracted_params.get(lk)
+                if lv and str(lv).strip():
+                    lv_str = str(lv).strip()
+                    if not re.search(rf"\b{re.escape(lv_str.lower())}\b", visible_blob):
+                        return False
+                    satisfied_label_vals.add(lv_str)
+        else:
+            m_lbl = self._EXPLICIT_PHONE_LABEL_RE.search(goal or "")
+            if m_lbl:
+                req_lbl = (m_lbl.group(1) or m_lbl.group(2) or "").strip().lower()
+                if req_lbl and not re.search(rf"\b{re.escape(req_lbl)}\b", visible_blob):
+                    return False
         if self.param_extractor is not None and self._extracted_params:
             run_id = getattr(self, "_current_run_id", "aw-ep-0")
             if self.param_extractor.pending_values(
-                goal, typed_used, request_id=run_id, step_index=step_idx
+                goal, typed_used | satisfied_label_vals, request_id=run_id, step_index=step_idx
             ):
                 return False
         clip = (self._extracted_params or {}).get("clipboard_content")
@@ -845,6 +1103,23 @@ class HopaAWAgentWithMaiFallback(p6.HopaAWAgentP6):
             return self._return_vlm_fallback(
                 getattr(self, "_vlm_sticky_reason", None) or "unresolved_action"
             )
+        skill = self._resolve_active_skill(req["goal"], req=req) or getattr(self, "_active_skill", None)
+        if (
+            self.vlm_controller is not None
+            and not self._skill_v0_owns_flow(req["goal"], v0_dec)
+            and not self._slider_owns_flow(req["goal"])
+        ):
+            if (
+                step_idx >= 1
+                and skill is not None
+                and getattr(skill, "vlm_first", False)
+                and self._is_in_skill_foreground(skill, req=req)
+            ):
+                return self._return_vlm_fallback("unresolved_action")
+            if self._is_markor_delete_stalled(req["goal"], step_idx, skill, last_log):
+                return self._return_vlm_fallback("unresolved_action")
+            if self._is_prepend_header_on_nonempty_editor(req["goal"]):
+                return self._return_vlm_fallback("unresolved_action")
         # Stuck (3 identical sigs / no_change) or 2-state A-B-A-B ping-pong oscillation
         # (signature alternation OR alternating Start <-> Pause tap labels even when live
         # timer digits mutate sig every step): route to VLM before looping until step cap,
@@ -909,6 +1184,7 @@ class HopaAWAgentWithMaiFallback(p6.HopaAWAgentP6):
         self._last_step_was_vlm = False
         self._vlm_sticky = False
         self._vlm_sticky_reason = "unresolved_action"
+        self._active_skill = self._resolve_active_skill(goal)
         if getattr(self, "mai_config", None) is not None:
             self.mai_config.max_steps = int(self.max_steps)
         self._ensure_clipboard(goal)
