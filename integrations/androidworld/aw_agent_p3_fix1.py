@@ -36,6 +36,7 @@ class AWDevice(hopa_rpc.Device):
     EMPTY_RETRIES, EMPTY_SLEEP = 5, 1.0
     def __init__(self, env, pause=1.0, outdir=None):
         self.env, self.pause, self.els, self.prior, self.sigs, self.last_tap = env, pause, [], [], [], ""
+        self.prior_labels = {}
         self.last_tap_rid = None
         self.last_tap_was_picker = False
         self._last_tap_focus_info = None
@@ -317,10 +318,10 @@ class AWDevice(hopa_rpc.Device):
         )
         action_type = "click" if kind == "tap" else kind
         self._do(action_type=action_type, x=cx, y=cy)
-        prior_entry = {"action_type": action_type, "x": cx, "y": cy}
+        prior_idx = len(self.prior)
+        self.prior.append({"action_type": action_type, "x": cx, "y": cy})
         if e is not None and self.last_tap:
-            prior_entry["label"] = self.last_tap
-        self.prior.append(prior_entry)
+            self.prior_labels[prior_idx] = self.last_tap
     def tap(self, ref, x, y):
         i = self._idx(ref)
         if i is not None and i < len(self.els):

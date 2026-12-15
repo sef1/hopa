@@ -401,6 +401,7 @@ class HopaAWAgentWithMaiFallback(p6.HopaAWAgentP6):
             prev_len = 0
         if len(prior) > prev_len:
             last_tap = (getattr(self.dev, "last_tap", None) or "").strip().lower()
+            prior_labels = getattr(self.dev, "prior_labels", None) or {}
             vlm_step = getattr(self, "_last_step_was_vlm", False)
             self._last_step_was_vlm = False
             for idx in range(prev_len, len(prior)):
@@ -409,7 +410,8 @@ class HopaAWAgentWithMaiFallback(p6.HopaAWAgentP6):
                     self._tap_trace.append(("", ""))
                     continue
                 kind = str(act.get("action_type") or act.get("action") or "")
-                lbl = str(act.get("label") or "").strip().lower()
+                side_lbl = prior_labels.get(idx) if isinstance(prior_labels, dict) else ""
+                lbl = str(act.get("label") or side_lbl or "").strip().lower()
                 if not lbl and idx == len(prior) - 1 and not vlm_step and kind in _TAP_ACTION_TYPES:
                     lbl = last_tap
                 self._tap_trace.append((kind, lbl))
@@ -467,7 +469,9 @@ class HopaAWAgentWithMaiFallback(p6.HopaAWAgentP6):
                     fn = getattr(mai_ui_fallback, "is_focused_empty_editable", None)
                     hit = fn(els, [int(px), int(py)]) if callable(fn) else _is_point_in_focused_empty_editable(els, (int(px), int(py)))
                     if hit:
-                        lbl = hit if isinstance(hit, str) else ((last_act.get("label") or last_tap or "").strip() or "The input field")
+                        prior_labels = getattr(self.dev, "prior_labels", None) or {}
+                        side_lbl = prior_labels.get(len(prior) - 1, "") if isinstance(prior_labels, dict) else ""
+                        lbl = hit if isinstance(hit, str) else ((side_lbl or last_act.get("label") or last_tap or "").strip() or "The input field")
                         focus_hint = f"'{lbl}' is already focused and empty — emit type(...) now instead of clicking it again."
 
         return post_type_feedback, focus_hint
@@ -482,9 +486,10 @@ class HopaAWAgentWithMaiFallback(p6.HopaAWAgentP6):
         goal = req["goal"]
         els = getattr(self.dev, "els", None)
         prior = getattr(self.dev, "prior", None)
+        prior_labels = getattr(self.dev, "prior_labels", None)
         last_tap = getattr(self.dev, "last_tap", None)
         screen_text = format_a11y_tree(els, w, h)
-        prior_actions_text = format_prior_actions(prior, last_tap=last_tap)
+        prior_actions_text = format_prior_actions(prior, last_tap=last_tap, prior_labels=prior_labels)
         clipboard_text = self._ensure_clipboard(goal)
         post_type_feedback, focus_hint = self._build_vlm_turn_feedback(els, prior, last_tap)
         extra_kw: dict[str, Any] = {}
@@ -573,9 +578,10 @@ class HopaAWAgentWithMaiFallback(p6.HopaAWAgentP6):
         w, h = getattr(self.dev, "screen", (1080, 2400))
         els = getattr(self.dev, "els", None)
         prior = getattr(self.dev, "prior", None)
+        prior_labels = getattr(self.dev, "prior_labels", None)
         last_tap = getattr(self.dev, "last_tap", None)
         qa_screen_text = format_a11y_tree(els, int(w), int(h))
-        prior_actions_text = format_prior_actions(prior, last_tap=last_tap)
+        prior_actions_text = format_prior_actions(prior, last_tap=last_tap, prior_labels=prior_labels)
         return self.vlm_controller.answer_query(
             self._current_run_id,
             goal,

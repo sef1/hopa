@@ -669,17 +669,20 @@ def format_prior_actions(
     prior: Optional[List[Dict[str, Any]]],
     last_tap: Optional[str] = None,
     limit: int = 6,
+    prior_labels: Optional[Any] = None,
 ) -> str:
     """Format the latest `limit` executed actions (mmbert + VLM) as compact history lines."""
     if not prior or limit <= 0:
         return ""
     total_len = len(prior)
     tail = list(prior)[-limit:]
-    start_num = total_len - len(tail) + 1
+    start_idx = total_len - len(tail)
+    start_num = start_idx + 1
     lines: List[str] = []
     tap_label = " ".join(str(last_tap).split()) if last_tap else ""
     for offset, act in enumerate(tail):
         step_num = start_num + offset
+        real_idx = start_idx + offset
         is_last = offset == len(tail) - 1
         if not isinstance(act, dict):
             lines.append(f"{step_num}. {act}")
@@ -688,7 +691,12 @@ def format_prior_actions(
         if atype in ("click", "tap", "double_tap", "long_press"):
             x, y = act.get("x"), act.get("y")
             coord = f"({int(x)},{int(y)})" if x is not None and y is not None else ""
-            lbl = act.get("label") or (tap_label if is_last else "")
+            side_lbl = ""
+            if isinstance(prior_labels, dict):
+                side_lbl = prior_labels.get(real_idx) or ""
+            elif isinstance(prior_labels, (list, tuple)) and 0 <= real_idx < len(prior_labels):
+                side_lbl = prior_labels[real_idx] or ""
+            lbl = act.get("label") or side_lbl or (tap_label if is_last else "")
             lbl_part = f" '{lbl}'" if lbl else ""
             lines.append(f"{step_num}. {atype}{coord}{lbl_part}")
         elif atype == "input_text":

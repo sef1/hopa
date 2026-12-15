@@ -542,13 +542,14 @@ class HarnessLusorUpgradesTests(unittest.TestCase):
         dev.sigs = ["S0"]
         dev.els = [drawer_btn, seekbar]
 
-        # 1. Ref tap records label in dev.prior[-1].
+        # 1. Ref tap records label in side-channel prior_labels without polluting dev.prior (mmbert schema).
         with mock.patch("aw_agent_p3_fix1.actuation.execute_adb_action"):
             dev.tap("i0", None, None)
         self.assertEqual(dev.last_tap, "Open navigation drawer")
-        self.assertEqual(dev.prior[-1]["label"], "Open navigation drawer")
+        self.assertNotIn("label", dev.prior[-1])
+        self.assertEqual(dev.prior_labels[len(dev.prior) - 1], "Open navigation drawer")
 
-        # 2. VLM coordinate tap near drawer button snaps to center (64, 85), sets last_tap & label.
+        # 2. VLM coordinate tap near drawer button snaps to center (64, 85), sets last_tap & prior_labels.
         dev.last_tap = ""
         with mock.patch("aw_agent_p3_fix1.actuation.execute_adb_action") as m_act:
             dev.tap(None, 55, 75)
@@ -556,8 +557,9 @@ class HarnessLusorUpgradesTests(unittest.TestCase):
         self.assertEqual(m_act.call_args[0][0].y, 85)
         self.assertEqual(dev.last_tap, "Open navigation drawer")
         self.assertEqual(dev.last_tap_rid, "com.example.app:id/nav_drawer")
-        self.assertEqual(dev.prior[-1]["label"], "Open navigation drawer")
-        self.assertIn("click(64,85) 'Open navigation drawer'", format_prior_actions(dev.prior))
+        self.assertNotIn("label", dev.prior[-1])
+        self.assertEqual(dev.prior_labels[len(dev.prior) - 1], "Open navigation drawer")
+        self.assertIn("click(64,85) 'Open navigation drawer'", format_prior_actions(dev.prior, prior_labels=dev.prior_labels))
 
         # 3. Coordinate tap on SeekBar preserves exact coordinates and clears stale last_tap.
         with mock.patch("aw_agent_p3_fix1.actuation.execute_adb_action") as m_seek:
@@ -566,6 +568,7 @@ class HarnessLusorUpgradesTests(unittest.TestCase):
         self.assertEqual(m_seek.call_args[0][0].y, 550)
         self.assertIsNone(dev.last_tap)
         self.assertNotIn("label", dev.prior[-1])
+        self.assertNotIn(len(dev.prior) - 1, dev.prior_labels)
 
         # 4. Coordinate tap on empty background clears last_tap and omits label.
         dev.last_tap = "OK"
@@ -573,6 +576,7 @@ class HarnessLusorUpgradesTests(unittest.TestCase):
             dev.tap(None, 950, 2200)
         self.assertIsNone(dev.last_tap)
         self.assertNotIn("label", dev.prior[-1])
+        self.assertNotIn(len(dev.prior) - 1, dev.prior_labels)
         self.assertTrue(callable(snap_point_to_element))
 
     def test_device_type_verifies_clear_and_taps_pending_vlm_coord(self):
