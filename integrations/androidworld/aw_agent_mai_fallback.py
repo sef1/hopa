@@ -3,6 +3,7 @@ and unified JSONL runtime telemetry across all models (`mmbert` + `MAI-UI-2B`).
 """
 from __future__ import annotations
 
+import inspect
 import io
 import os
 import re
@@ -15,6 +16,7 @@ import aw_agent_p6 as p6
 import form_guard
 import goal_rules
 import hopa_rpc
+import mai_ui_fallback
 import p4_set_toggle
 import query_goal
 import skill_v0
@@ -75,24 +77,123 @@ def _read_device_clipboard(env: Any) -> str:
     return ""
 
 
+def _el_bbox_tuple(el: Any) -> Optional[tuple[int, int, int, int]]:
+    if isinstance(el, dict):
+        b = el.get("bounds")
+        if isinstance(b, (list, tuple)) and len(b) == 4:
+            return (int(b[0]), int(b[1]), int(b[2]), int(b[3]))
+        return None
+    b = getattr(el, "bbox_pixels", None)
+    if b is not None:
+        return (int(b.x_min), int(b.y_min), int(b.x_max), int(b.y_max))
+    return None
+
+
+def _find_typed_element(els: Any, type_info: dict) -> Any:
+    """Locate the target EditText in freshly observed `els` for post-type readback."""
+    if not els:
+        return None
+    editable_els = []
+    for idx, el in enumerate(els):
+        is_ed = bool(el.get("editable", False)) if isinstance(el, dict) else bool(getattr(el, "is_editable", False))
+        is_vis = (el.get("visible", True) is not False) if isinstance(el, dict) else (getattr(el, "is_visible", True) is not False)
+        if is_ed and is_vis:
+            editable_els.append((idx, el))
+    if not editable_els:
+        return None
+    rid = (type_info.get("rid") or "").strip()
+    if rid:
+        rid_hits = [
+            (idx, el) for idx, el in editable_els
+            if ((el.get("resource_id") or el.get("rid") or "") if isinstance(el, dict) else (getattr(el, "resource_id", None) or "")) == rid
+        ]
+        if len(rid_hits) == 1:
+            return rid_hits[0][1]
+        if rid_hits:
+            editable_els = rid_hits
+    bbox = type_info.get("bbox")
+    if isinstance(bbox, (list, tuple)) and len(bbox) == 4:
+        tcx = (int(bbox[0]) + int(bbox[2])) / 2.0
+        tcy = (int(bbox[1]) + int(bbox[3])) / 2.0
+        hits = []
+        for _idx, el in editable_els:
+            eb = _el_bbox_tuple(el)
+            if eb is not None and eb[0] <= tcx <= eb[2] and eb[1] <= tcy <= eb[3]:
+                area = max(1, (eb[2] - eb[0]) * (eb[3] - eb[1]))
+                hits.append((area, el))
+        if hits:
+            hits.sort(key=lambda t: t[0])
+            return hits[0][1]
+    ref = type_info.get("ref")
+    if isinstance(ref, str) and ref.startswith("i") and ref[1:].isdigit():
+        r_idx = int(ref[1:])
+        for idx, el in editable_els:
+            if idx == r_idx:
+                return el
+    if len(editable_els) == 1:
+        return editable_els[0][1]
+    focused = [
+        el for _idx, el in editable_els
+        if (bool(el.get("focused", False)) if isinstance(el, dict) else bool(getattr(el, "is_focused", False)))
+    ]
+    return focused[0] if len(focused) == 1 else None
+
+
+def _is_point_in_focused_empty_editable(els: Any, xy: tuple[int, int]) -> bool:
+    if not els:
+        return False
+    px, py = xy
+    for el in els:
+        is_ed = bool(el.get("editable", False)) if isinstance(el, dict) else bool(getattr(el, "is_editable", False))
+        is_foc = bool(el.get("focused", False)) if isinstance(el, dict) else bool(getattr(el, "is_focused", False))
+        is_vis = (el.get("visible", True) is not False) if isinstance(el, dict) else (getattr(el, "is_visible", True) is not False)
+        txt = (el.get("text") if isinstance(el, dict) else getattr(el, "text", None)) or ""
+        if not (is_ed and is_foc and is_vis and not str(txt).strip()):
+            continue
+        eb = _el_bbox_tuple(el)
+        if eb is not None and eb[0] <= px <= eb[2] and eb[1] <= py <= eb[3]:
+            return True
+    return False
+
+
 class AWDeviceWithScreenshot(p6.p5.p4.AWDeviceP4):
     """AWDevice that also retains the latest screenshot bytes for VLM fallback.
 
     Extends AWDeviceP4 (not the base AWDevice) so `last_forest` is populated,
     which the mmbert ranker's p4 guard requires (fail-closed otherwise)."""
 
+    def _snap_tap_fn(self, elements: Any, pixel_coordinate: Any) -> Any:
+        fn = getattr(mai_ui_fallback, "snap_point_to_element", None)
+        if not callable(fn):
+            return None
+        w, h = getattr(self, "screen", (None, None)) or (None, None)
+        try:
+            params = inspect.signature(fn).parameters
+            if "screen_width" in params and "screen_height" in params and w and h:
+                return fn(elements, pixel_coordinate, screen_width=int(w), screen_height=int(h))
+        except Exception:
+            pass
+        return fn(elements, pixel_coordinate)
+
     def observe(self):
         self._last_png_bytes = None  # invalidate the lazy cache for the new frame
         self._pending_vlm_type_coord = None
+        self._pending_vlm_tap_xy = None
         obs = super().observe()
         return obs
 
     def type(self, text, ref):
         vlm_coord = getattr(self, "_pending_vlm_type_coord", None)
         self._pending_vlm_type_coord = None
+        self._pending_vlm_tap_xy = None
         if ref is None:
             ref = select_type_target_ref(getattr(self, "els", None), pixel_coordinate=vlm_coord)
-        return super().type(text, ref)
+            if ref is None and vlm_coord is not None and len(vlm_coord) == 2:
+                self._pending_vlm_tap_xy = (int(vlm_coord[0]), int(vlm_coord[1]))
+        try:
+            return super().type(text, ref)
+        finally:
+            self._pending_vlm_tap_xy = None
 
     def screenshot(self) -> Optional[bytes]:
         # Encode lazily, so mmbert-only steps never pay the PNG cost (the VLM path
@@ -325,6 +426,52 @@ class HopaAWAgentWithMaiFallback(p6.HopaAWAgentP6):
             self._clipboard_loaded = True
         return getattr(self, "_clipboard_text", "") or ""
 
+    def _build_vlm_turn_feedback(self, els: Any, prior: Any, last_tap: Optional[str]) -> tuple[str, str]:
+        """Build read-only post-type readback and repeated-focus-click hints from observed `els`."""
+        post_type_feedback = ""
+        focus_hint = ""
+        last_act = prior[-1] if (prior and isinstance(prior[-1], dict)) else None
+        last_kind = str(last_act.get("action_type") or last_act.get("action") or "") if last_act else ""
+
+        if last_kind == "input_text":
+            type_info = getattr(self.dev, "_last_type_info", None)
+            if not isinstance(type_info, dict):
+                type_info = {"text": last_act.get("text") or ""}
+            target_el = _find_typed_element(els, type_info)
+            if target_el is not None:
+                actual_raw = target_el.get("text") if isinstance(target_el, dict) else getattr(target_el, "text", None)
+                actual_text = " ".join(str(actual_raw or "").split())
+                hint_val = (target_el.get("hint") or target_el.get("hint_text")) if isinstance(target_el, dict) else getattr(target_el, "hint_text", None)
+                desc_val = (target_el.get("description") or target_el.get("content_description")) if isinstance(target_el, dict) else getattr(target_el, "content_description", None)
+                label = (type_info.get("label") or "").strip() or str(hint_val or "").strip() or str(desc_val or "").strip() or "field"
+                if len(actual_text) > 80:
+                    actual_text = actual_text[:77] + "..."
+                if actual_text:
+                    post_type_feedback = f"Typed into '{label}'; field now reads {actual_text!r}."
+                else:
+                    post_type_feedback = (
+                        f"Typed into '{label}', but the field still reads empty — "
+                        "tap the field to focus it before typing."
+                    )
+
+        sigs = getattr(self.dev, "sigs", None) or ()
+        if len(sigs) >= 2 and sigs[-1] == sigs[-2] and last_kind in _TAP_ACTION_TYPES and last_act is not None:
+            focus_info = getattr(self.dev, "_last_tap_focus_info", None)
+            if isinstance(focus_info, dict):
+                if focus_info.get("was_focused_empty_editable"):
+                    lbl = (focus_info.get("label") or "").strip() or "The input field"
+                    focus_hint = f"'{lbl}' is already focused and empty — emit type(...) now instead of clicking it again."
+            else:
+                px, py = last_act.get("x"), last_act.get("y")
+                if px is not None and py is not None:
+                    fn = getattr(mai_ui_fallback, "is_focused_empty_editable", None)
+                    hit = fn(els, [int(px), int(py)]) if callable(fn) else _is_point_in_focused_empty_editable(els, (int(px), int(py)))
+                    if hit:
+                        lbl = hit if isinstance(hit, str) else ((last_act.get("label") or last_tap or "").strip() or "The input field")
+                        focus_hint = f"'{lbl}' is already focused and empty — emit type(...) now instead of clicking it again."
+
+        return post_type_feedback, focus_hint
+
     def _vlm_decide(self, req: dict) -> dict:
         if self.vlm_controller is None:
             return {"raw_response": ""}
@@ -339,6 +486,26 @@ class HopaAWAgentWithMaiFallback(p6.HopaAWAgentP6):
         screen_text = format_a11y_tree(els, w, h)
         prior_actions_text = format_prior_actions(prior, last_tap=last_tap)
         clipboard_text = self._ensure_clipboard(goal)
+        post_type_feedback, focus_hint = self._build_vlm_turn_feedback(els, prior, last_tap)
+        extra_kw: dict[str, Any] = {}
+        fg = ""
+        fg_fn = getattr(self.dev, "foreground", None)
+        if callable(fg_fn):
+            try:
+                fg = fg_fn() or ""
+            except Exception:
+                fg = ""
+        try:
+            params = inspect.signature(self.vlm_controller.decide).parameters
+            has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+            if post_type_feedback and (has_varkw or "post_type_feedback" in params):
+                extra_kw["post_type_feedback"] = post_type_feedback
+            if focus_hint and (has_varkw or "focus_hint" in params):
+                extra_kw["focus_hint"] = focus_hint
+            if fg and (has_varkw or "foreground_pkg" in params):
+                extra_kw["foreground_pkg"] = fg
+        except Exception:
+            pass
         # For read-only query goals, use a query-specific system prompt so the VLM emits
         # the "answer" action (which maps to Decision.Say -> done.answer) once the answer
         # is visible, instead of tapping around or "terminate" (whose text is thinking prose).
@@ -361,6 +528,7 @@ class HopaAWAgentWithMaiFallback(p6.HopaAWAgentP6):
             previous_failure_reason=req.get("previous_failure_reason", ""),
             launched_apps=req.get("launched_apps") or None,
             note=req.get("note", ""),
+            **extra_kw,
         )
         if not res.get("stop"):
             act = res.get("action") or {}
@@ -380,7 +548,7 @@ class HopaAWAgentWithMaiFallback(p6.HopaAWAgentP6):
                 raw_reason = req.get("reason")
                 self._vlm_sticky_reason = (
                     raw_reason
-                    if raw_reason in ("low_confidence", "unresolved_action")
+                    if raw_reason in ("low_confidence", "low_margin", "unresolved_action")
                     else "unresolved_action"
                 )
         return res
@@ -566,15 +734,54 @@ class HopaAWAgentWithMaiFallback(p6.HopaAWAgentP6):
             return False
         return True
 
+    def _sync_vlm_external_step(self, req: dict) -> None:
+        ctrl = getattr(self, "vlm_controller", None)
+        if ctrl is None:
+            return
+        sync_fn = getattr(ctrl, "sync_external_step", None)
+        if not callable(sync_fn):
+            return
+        fg = ""
+        fg_fn = getattr(self.dev, "foreground", None)
+        if callable(fg_fn):
+            try:
+                fg = fg_fn() or ""
+            except Exception:
+                fg = ""
+        if not fg:
+            fg = req.get("app") or ""
+        screen_hash = req.get("screen_hash") or ""
+        if not screen_hash:
+            sigs = getattr(self.dev, "sigs", None) or ()
+            if sigs:
+                screen_hash = str(sigs[-1])
+        try:
+            sync_fn(
+                screen_hash=screen_hash,
+                elements=getattr(self.dev, "els", None),
+                foreground_pkg=fg,
+            )
+        except Exception:
+            pass
+
+    def _return_external_scores(self, req: dict, scores):
+        self._sync_vlm_external_step(req)
+        return scores
+
+    def _return_vlm_fallback(self, reason: str) -> dict:
+        if getattr(self, "state", None) is not None:
+            self.state.last_max_node_score = None
+        return {"fallback": True, "fallback_reason": reason}
+
     def _timed_rank(self, req: dict):
         if self.vlm_only:
-            return {"fallback": True, "fallback_reason": "scorer_unavailable"}
+            return self._return_vlm_fallback("scorer_unavailable")
         # Read-only query goals: mmbert has no "answer" candidate, so once the app
         # is open (step 0 open_app is handled by mmbert/goal_rules) hand control to
         # MAI-UI-2B, which can navigate and emit the "answer" action. "unresolved_action"
         # is an existing FallbackReason wire value.
         if query_goal.is_query_goal(req["goal"]) and int(req.get("step", 0)) >= 1:
-            return {"fallback": True, "fallback_reason": "unresolved_action"}
+            return self._return_vlm_fallback("unresolved_action")
         # Stuck-scroll -> VLM: the previous action was a scroll (executed as a swipe)
         # and the screen signature is unchanged since, i.e. the scroll had no effect
         # (empty list / already at the edge). Route to the VLM before mmbert scrolls
@@ -584,7 +791,7 @@ class HopaAWAgentWithMaiFallback(p6.HopaAWAgentP6):
         if prior and prior[-1].get("action_type") == "swipe":
             sigs = self.dev.sigs
             if len(sigs) >= 2 and sigs[-1] == sigs[-2]:
-                return {"fallback": True, "fallback_reason": "unresolved_action"}
+                return self._return_vlm_fallback("unresolved_action")
         run_id = getattr(self, "_current_run_id", "aw-ep-0")
         step_idx = int(req.get("step", 0))
         if self.scorer is not None:
@@ -596,14 +803,14 @@ class HopaAWAgentWithMaiFallback(p6.HopaAWAgentP6):
         # Preserve valid rule-level finishes (cap, commit) and post-action completion
         # tiers (skill_v0, slider_rule) before stuck routing.
         if cov.get("stop") in ("cap", "commit"):
-            return scores
+            return self._return_external_scores(req, scores)
         # An empty / invalid a11y tree is not a reason to hard-finish: the screenshot
         # may still show the UI (e.g. the Android brightness dialog, whose SeekBar the
         # forwarder does not expose). Route it to the VLM, which reads pixels.
         if cov.get("stop") in ("empty_tree", "observation_invalid"):
-            return {"fallback": True, "fallback_reason": "unresolved_action"}
+            return self._return_vlm_fallback("unresolved_action")
         if fin_idx is not None and scores[fin_idx] >= 1e6:
-            return scores
+            return self._return_external_scores(req, scores)
         last_log = self.rank_log[-1] if self.rank_log else {}
         fg = last_log.get("form_guard", {}) or {}
         v0_dec = last_log.get("skill_v0") or {}
@@ -614,11 +821,11 @@ class HopaAWAgentWithMaiFallback(p6.HopaAWAgentP6):
         # fields filled and Save vetoed): finish safely without tapping Save.
         if not fin_vetoed and self._is_negative_commit_draft_satisfied(req["goal"], fg, step_idx=step_idx):
             scores[fin_idx] = max(scores[fin_idx], p6.v1.FINISH_PROMOTE)
-            return scores
+            return self._return_external_scores(req, scores)
         del_holds = ((last_log.get("skill_v1") or {}).get("delete_probe") or {}).get("state") == "holds"
         if del_holds and not fin_vetoed:
             scores[fin_idx] = max(scores[fin_idx], p6.v1.FINISH_PROMOTE)
-            return scores
+            return self._return_external_scores(req, scores)
         # Sticky VLM handoff: once MAI-UI-2B activates on a non-Settings-toggle task
         # (and neither slider_rule nor form_guard pending fill owns this step), keep
         # routing subsequent steps to VLM so mmbert cannot hijack mid-flow.
@@ -629,10 +836,9 @@ class HopaAWAgentWithMaiFallback(p6.HopaAWAgentP6):
             and not self._slider_owns_flow(req["goal"])
             and not self._form_guard_has_pending_fill(fg)
         ):
-            return {
-                "fallback": True,
-                "fallback_reason": getattr(self, "_vlm_sticky_reason", None) or "unresolved_action",
-            }
+            return self._return_vlm_fallback(
+                getattr(self, "_vlm_sticky_reason", None) or "unresolved_action"
+            )
         # Stuck (3 identical sigs / no_change) or 2-state A-B-A-B ping-pong oscillation
         # (signature alternation OR alternating Start <-> Pause tap labels even when live
         # timer digits mutate sig every step): route to VLM before looping until step cap,
@@ -643,12 +849,12 @@ class HopaAWAgentWithMaiFallback(p6.HopaAWAgentP6):
         is_ping_pong = _is_ping_pong_sigs(sigs) or _is_ping_pong_taps(tap_trace)
         if is_stuck or is_ping_pong:
             if self.vlm_controller is not None:
-                return {"fallback": True, "fallback_reason": "unresolved_action"}
-            return scores
+                return self._return_vlm_fallback("unresolved_action")
+            return self._return_external_scores(req, scores)
         # If the form guard vetoed a commit control (editable fields still
         # unfilled), fall back to the VLM so it can locate and fill the field.
         if fg.get("vetoed_commit"):
-            return {"fallback": True, "fallback_reason": "form_unfilled"}
+            return self._return_vlm_fallback("form_unfilled")
         # When mmbert cannot confidently distinguish any node (flat/thin node-only
         # softmax), route to the VLM instead of executing its raw fixed-row pick.
         # max(scores) < 1e6 skips when a rule tier (skill_v0/form_guard/slider_rule/
@@ -658,8 +864,8 @@ class HopaAWAgentWithMaiFallback(p6.HopaAWAgentP6):
             conf=self.mai_config.confidence_threshold,
             margin=self.mai_config.min_margin,
         ):
-            return {"fallback": True, "fallback_reason": "low_confidence"}
-        return scores
+            return self._return_vlm_fallback("low_confidence")
+        return self._return_external_scores(req, scores)
 
     def step(self, goal: str):
         self.ep = getattr(self, "ep", -1) + 1

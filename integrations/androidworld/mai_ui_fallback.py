@@ -274,9 +274,35 @@ _DUP_COORD_RE = re.compile(r'(["\']coordinate["\']\s*:\s*\[[^\]]*\])\s*,\s*["\']
 # e.g. `" "arguments": {...}` instead of `"arguments": {...}`.
 _STRAY_ARGS_QUOTE_RE = re.compile(r'["\']\s+(["\'][Aa]rguments["\'])')
 # Q8_0 occasionally appends a trailing `//}` (or `//...`) after the closing braces.
-# Anchored after a closing brace so a legitimate `//` inside a JSON string (e.g. a URL)
-# is never truncated.
-_TRAILING_SLASH_COMMENT_RE = re.compile(r'(?<=\})\s*//[^\n]*$')
+# Strip only outside JSON string literals so URLs (`https://...`) and strings
+# containing `} //` (e.g. `"foo} // bar"}}`) are never truncated.
+def _strip_trailing_line_comment(payload: str) -> str:
+    in_quote: Optional[str] = None
+    escaped = False
+    last_close_brace = -1
+    for i, ch in enumerate(payload):
+        if in_quote is not None:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == in_quote:
+                in_quote = None
+            continue
+        if ch in ('"', "'"):
+            in_quote = ch
+        elif ch == "}":
+            last_close_brace = i
+        elif (
+            ch == "/"
+            and i + 1 < len(payload)
+            and payload[i + 1] == "/"
+            and last_close_brace != -1
+            and not payload[last_close_brace + 1 : i].strip()
+            and "\n" not in payload[i:]
+        ):
+            return payload[:i].rstrip()
+    return payload
 
 
 def _collapse_point(raw_vals: Any, warnings: List[str]) -> Tuple[int, int]:
@@ -329,7 +355,7 @@ def parse_mai_ui_output(raw_text: str) -> Dict[str, Any]:
     payload = re.sub(r"^```(?:json)?\s*|\s*```$", "", payload.strip(), flags=re.I)
     payload = _DUP_COORD_RE.sub(r'\1, "end_coordinate": \2', payload)
     payload = _STRAY_ARGS_QUOTE_RE.sub(r"\1", payload)
-    payload = _TRAILING_SLASH_COMMENT_RE.sub("", payload).strip()
+    payload = _strip_trailing_line_comment(payload).strip()
 
     obj: Optional[Dict[str, Any]] = None
     try:
@@ -457,6 +483,33 @@ def _el_is_scrollable(el: Any) -> bool:
     return bool(el.get("scrollable", False)) if _el_is_dict(el) else bool(getattr(el, "is_scrollable", False))
 
 
+_INTERACTABLE_DICT_CLASSES = frozenset({
+    "button", "imagebutton", "switch", "checkbox", "radiobutton",
+    "togglebutton", "seekbar", "edittext", "spinner", "floatingactionbutton",
+})
+
+_CONTAINER_CLASS_TOKENS = (
+    "layout", "viewgroup", "scrollview", "recyclerview",
+    "listview", "gridview", "viewpager", "webview",
+)
+
+
+def _el_is_seekbar(el: Any) -> bool:
+    return "seekbar" in _el_class_short(el).lower()
+
+
+def _el_is_clickable(el: Any) -> bool:
+    if _el_is_dict(el):
+        if any(k in el for k in ("clickable", "long_clickable", "interactable")):
+            return bool(el.get("clickable") or el.get("long_clickable") or el.get("interactable"))
+        return _el_class_short(el).lower() in _INTERACTABLE_DICT_CLASSES or _el_is_editable(el)
+    return bool(getattr(el, "is_clickable", False) or getattr(el, "is_long_clickable", False))
+
+
+def _el_is_interactable(el: Any) -> bool:
+    return _el_is_clickable(el) or _el_is_editable(el) or _el_is_seekbar(el)
+
+
 def _el_class_short(el: Any) -> str:
     raw = str((el.get("class_name") or el.get("type") or "") if _el_is_dict(el) else (getattr(el, "class_name", None) or ""))
     short = raw.rsplit(".", 1)[-1].strip()
@@ -479,6 +532,21 @@ def _el_text_desc_hint(el: Any) -> Tuple[str, str, str]:
 def _el_label(el: Any) -> str:
     text, desc, _ = _el_text_desc_hint(el)
     return " ".join(x for x in (text, desc) if x)
+
+
+def _el_snap_label(el: Any) -> str:
+    text, desc, hint = _el_text_desc_hint(el)
+    if text and desc and text != desc:
+        return f"{text} | {desc}"
+    if text or desc or hint:
+        return text or desc or hint
+    rid_tail = _el_rid(el).rsplit("/", 1)[-1].strip()
+    return f"#{rid_tail}" if rid_tail else ""
+
+
+def _el_ref(el: Any, idx: int) -> str:
+    ref = el.get("ref") if _el_is_dict(el) else getattr(el, "ref", None)
+    return str(ref) if ref else f"i{idx}"
 
 
 def _el_pkg(el: Any) -> str:
@@ -728,6 +796,228 @@ def find_prohibited_commit_hit(
     return top_lab if (top_lab and skill_v1.matches_prohibited_commit(top_lab, verbs)) else None
 
 
+def snap_point_to_element(
+    elements: Optional[List[Any]],
+    pixel_coordinate: Optional[List[int]],
+    max_dist_px: int = 24,
+    screen_width: Optional[int] = None,
+    screen_height: Optional[int] = None,
+) -> Tuple[Optional[List[int]], Any, Optional[str], str]:
+    """Snap a pixel point to the smallest visible interactable element containing or near it.
+
+    Returns ``(snapped_xy, matched_el, ref, label)``. For ``SeekBar`` elements, preserves
+    the exact ``[px, py]`` instead of snapping to center so slider positions stay accurate.
+    """
+    if pixel_coordinate is None or len(pixel_coordinate) != 2:
+        return None, None, None, ""
+    px, py = int(pixel_coordinate[0]), int(pixel_coordinate[1])
+    if not elements:
+        return [px, py], None, None, ""
+
+    screen_area: Optional[int] = None
+    if screen_width and screen_height and screen_width > 0 and screen_height > 0:
+        screen_area = int(screen_width) * int(screen_height)
+    else:
+        max_x, max_y = 0, 0
+        for el in elements:
+            if not _el_is_visible(el):
+                continue
+            b = _el_bounds(el)
+            if b is not None and b[2] > b[0] and b[3] > b[1]:
+                if b[2] > max_x:
+                    max_x = b[2]
+                if b[3] > max_y:
+                    max_y = b[3]
+        if max_x >= 480 and max_y >= 800:
+            screen_area = max_x * max_y
+
+    containing: List[Tuple[int, int, Any, Tuple[int, int, int, int]]] = []
+    nearby: List[Tuple[float, int, int, Any, Tuple[int, int, int, int]]] = []
+    for idx, el in enumerate(elements):
+        if not _el_is_visible(el) or not _el_is_enabled(el) or _el_is_keyboard(el):
+            continue
+        if not _el_is_interactable(el):
+            continue
+        b = _el_bounds(el)
+        if b is None or b[2] <= b[0] or b[3] <= b[1]:
+            continue
+        area = (b[2] - b[0]) * (b[3] - b[1])
+        text, desc, hint = _el_text_desc_hint(el)
+        cls_l = _el_class_short(el).lower()
+        is_container_cls = any(tok in cls_l for tok in _CONTAINER_CLASS_TOKENS) or cls_l == "view"
+        is_huge = (area > 900 * 1600) or (screen_area is not None and area >= 0.65 * screen_area)
+        if is_huge and not _el_is_editable(el) and (not (text or desc or hint) or is_container_cls):
+            continue
+
+        if b[0] <= px <= b[2] and b[1] <= py <= b[3]:
+            containing.append((area, idx, el, b))
+        elif max_dist_px >= 0:
+            dx = max(b[0] - px, 0, px - b[2])
+            dy = max(b[1] - py, 0, py - b[3])
+            dist = math.hypot(dx, dy)
+            if dist <= max_dist_px:
+                nearby.append((dist, area, idx, el, b))
+
+    if containing:
+        containing.sort(key=lambda t: (t[0], t[1]))
+        _, idx, el, b = containing[0]
+    elif nearby:
+        nearby.sort(key=lambda t: (t[0], t[1], t[2]))
+        _, _, idx, el, b = nearby[0]
+    else:
+        return [px, py], None, None, ""
+
+    ref = _el_ref(el, idx)
+    label = _el_snap_label(el)
+    if _el_is_seekbar(el):
+        snapped_xy = [px, py]
+    else:
+        snapped_xy = [int((b[0] + b[2]) // 2), int((b[1] + b[3]) // 2)]
+    return snapped_xy, el, ref, label
+
+
+def is_focused_empty_editable(
+    elements: Optional[List[Any]],
+    pixel_coordinate: Optional[List[int]],
+) -> bool:
+    """True when `pixel_coordinate` targets an already-focused empty editable element."""
+    if not elements or pixel_coordinate is None or len(pixel_coordinate) != 2:
+        return False
+    _, el, _, _ = snap_point_to_element(elements, pixel_coordinate)
+    if el is None or not _el_is_editable(el) or not _el_is_focused(el):
+        return False
+    text, _desc, hint = _el_text_desc_hint(el)
+    return not text or (bool(hint) and text.lower() == hint.lower())
+
+
+def _focused_editable_info(elements: List[Any]) -> Optional[Tuple[str, str, str]]:
+    for el in elements:
+        if not _el_is_visible(el) or _el_is_keyboard(el) or not _el_is_editable(el) or not _el_is_focused(el):
+            continue
+        b = _el_bounds(el)
+        if b is not None and (b[2] <= b[0] or b[3] <= b[1]):
+            continue
+        text, desc, hint = _el_text_desc_hint(el)
+        rid_tail = _el_rid(el).rsplit("/", 1)[-1].strip()
+        label = hint or desc or (f"#{rid_tail}" if rid_tail else "") or text or "EditText"
+        effective_text = "" if (not text or (hint and text.lower() == hint.lower())) else text
+        preview = effective_text[:40] + ("..." if len(effective_text) > 40 else "")
+        ident = f"{_el_rid(el)}|{desc}|{hint}"
+        return ident, label, preview
+    return None
+
+
+def _visible_element_labels(elements: List[Any]) -> List[str]:
+    seen = set()
+    out: List[str] = []
+    for el in elements:
+        if not _el_is_visible(el) or _el_is_keyboard(el):
+            continue
+        b = _el_bounds(el)
+        if b is not None and (b[2] <= b[0] or b[3] <= b[1]):
+            continue
+        text, desc, hint = _el_text_desc_hint(el)
+        if text and desc and text != desc:
+            lbl = f"{text} | {desc}"
+        elif text or desc or hint:
+            lbl = text or desc or hint
+        elif _el_is_interactable(el):
+            rid_tail = _el_rid(el).rsplit("/", 1)[-1].strip()
+            lbl = f"#{rid_tail}" if rid_tail else ""
+        else:
+            lbl = ""
+        if not lbl:
+            continue
+        if len(lbl) > 40:
+            lbl = lbl[:37] + "..."
+        if lbl not in seen:
+            seen.add(lbl)
+            out.append(lbl)
+    return out
+
+
+def compute_a11y_diff(
+    prev_elements: Optional[List[Any]],
+    curr_elements: Optional[List[Any]],
+    prev_pkg: str = "",
+    curr_pkg: str = "",
+    max_items: int = 6,
+) -> str:
+    """Compute 1-3 compact lines summarizing app, focused-field, and UI label changes."""
+    if prev_elements is None or curr_elements is None:
+        return ""
+    lines: List[str] = []
+    p_pkg = (prev_pkg or "").strip()
+    c_pkg = (curr_pkg or "").strip()
+    if p_pkg and c_pkg and p_pkg != c_pkg:
+        lines.append(f"App changed: {p_pkg} -> {c_pkg}")
+
+    prev_foc = _focused_editable_info(prev_elements)
+    curr_foc = _focused_editable_info(curr_elements)
+    if curr_foc is not None and curr_foc != prev_foc:
+        _, label, preview = curr_foc
+        if preview:
+            lines.append(f"Focused field: '{label}' (text: {preview!r})")
+        else:
+            lines.append(f"Focused field: '{label}' (empty)")
+
+    if max_items > 0:
+        prev_labels = _visible_element_labels(prev_elements)
+        curr_labels = _visible_element_labels(curr_elements)
+        prev_set = set(prev_labels)
+        curr_set = set(curr_labels)
+        added = [x for x in curr_labels if x not in prev_set][:max_items]
+        removed = [x for x in prev_labels if x not in curr_set][:max_items]
+        parts: List[str] = []
+        if added:
+            parts.append(f"+[{', '.join(repr(x) for x in added)}]")
+        if removed:
+            parts.append(f"-[{', '.join(repr(x) for x in removed)}]")
+        if parts:
+            lines.append("Screen changes: " + " / ".join(parts))
+    return "\n".join(lines)
+
+
+def _format_action_desc(act: Dict[str, Any], elements: Optional[List[Any]] = None) -> str:
+    kind = str(act.get("action") or "unknown")
+    if kind in ("click", "long_press"):
+        coord = act.get("coordinate")
+        coord_str = f"({coord[0]},{coord[1]})" if coord and len(coord) == 2 else ""
+        lbl = ""
+        px_coord = act.get("pixel_coordinate")
+        if elements is not None and px_coord:
+            _, matched_el, _, snap_lbl = snap_point_to_element(elements, px_coord)
+            if matched_el is not None and snap_lbl:
+                lbl = snap_lbl
+        lbl_part = f" '{lbl}'" if lbl else ""
+        return f"{kind}{coord_str}{lbl_part}"
+    if kind == "type":
+        txt = str(act.get("text") or "")
+        if len(txt) > 30:
+            txt = txt[:27] + "..."
+        return f"type({txt!r})"
+    if kind == "swipe":
+        direction = str(act.get("direction") or "").strip()
+        return f"swipe {direction}".strip()
+    if kind == "open":
+        return f"open({act.get('text', '')!r})"
+    if kind == "system_button":
+        return f"system_button({act.get('button', '')!r})"
+    return kind
+
+
+def _infer_elements_pkg(elements: Optional[List[Any]]) -> str:
+    if not elements:
+        return ""
+    for el in elements:
+        if not _el_is_visible(el) or _el_is_keyboard(el):
+            continue
+        pkg = _el_pkg(el)
+        if pkg:
+            return pkg
+    return ""
+
+
 @dataclass
 class _TrajectoryItem:
     step_index: int
@@ -777,11 +1067,35 @@ class MaiUiFallbackController:
         self.trajectory: List[_TrajectoryItem] = []
         self._seen_action_screens: Dict[str, int] = {}
         self._last_screen_hash: Optional[str] = None
+        self._prev_a11y_elements: Optional[List[Any]] = None
+        self._prev_pkg: str = ""
+        self._last_action_desc: str = ""
+        self._last_act_sig: Optional[str] = None
 
     def reset(self) -> None:
         self.trajectory.clear()
         self._seen_action_screens.clear()
         self._last_screen_hash = None
+        self._prev_a11y_elements = None
+        self._prev_pkg = ""
+        self._last_action_desc = ""
+        self._last_act_sig = None
+
+    def sync_external_step(
+        self,
+        screen_hash: str = "",
+        elements: Optional[List[Any]] = None,
+        foreground_pkg: str = "",
+    ) -> None:
+        """Keep screen hash and A11y diff baseline fresh when mmbert/rules act externally."""
+        self._last_screen_hash = screen_hash or None
+        if elements is not None:
+            self._prev_a11y_elements = list(elements)
+        pkg = (foreground_pkg or "").strip() or _infer_elements_pkg(elements)
+        if pkg:
+            self._prev_pkg = pkg
+        self._last_action_desc = ""
+        self._last_act_sig = None
 
     def answer_query(
         self,
@@ -895,6 +1209,10 @@ class MaiUiFallbackController:
         launched_apps: Optional[List[str]] = None,
         note: str = "",
         unchanged_screen: bool = False,
+        a11y_diff_text: str = "",
+        focus_hint: str = "",
+        post_type_feedback: str = "",
+        early_loop_warning: str = "",
     ) -> Tuple[List[Dict[str, str]], List[str]]:
         """Build canonical alternating system/user/assistant messages for Qwen3-VL / MAI-UI."""
         window = max(1, min(3, self.config.max_history_images))
@@ -920,11 +1238,19 @@ class MaiUiFallbackController:
             ctx_parts.append("Already launched: " + ", ".join(launched_apps))
         if note:
             ctx_parts.append(f"Note: {note}")
-        if unchanged_screen:
+        if early_loop_warning:
+            ctx_parts.append(early_loop_warning)
+        elif unchanged_screen:
             ctx_parts.append(
                 "The screen did not change after your last action — that action had no "
                 "effect. Do something different instead of repeating it."
             )
+        if post_type_feedback:
+            ctx_parts.append(post_type_feedback)
+        if focus_hint:
+            ctx_parts.append(focus_hint)
+        if a11y_diff_text:
+            ctx_parts.append(a11y_diff_text)
         if clipboard_text:
             ctx_parts.append(f"Clipboard content: {clipboard_text}")
         if prior_actions_text:
@@ -995,6 +1321,12 @@ class MaiUiFallbackController:
         previous_failure_reason: str = "",
         launched_apps: Optional[List[str]] = None,
         note: str = "",
+        foreground_pkg: str = "",
+        a11y_diff_text: str = "",
+        focus_hint: str = "",
+        post_type_feedback: str = "",
+        early_loop_warning: str = "",
+        temperature_override: Optional[float] = None,
     ) -> Dict[str, Any]:
         if step >= self.config.max_steps:
             return {
@@ -1012,7 +1344,37 @@ class MaiUiFallbackController:
         prior_text = prior_actions_text or (
             format_prior_actions(prior_actions, last_tap=last_tap) if prior_actions else ""
         )
+        curr_pkg = (foreground_pkg or "").strip() or _infer_elements_pkg(elements)
+        diff_text = a11y_diff_text
+        if not diff_text and elements is not None and self._prev_a11y_elements is not None:
+            diff_text = compute_a11y_diff(
+                self._prev_a11y_elements,
+                elements,
+                prev_pkg=self._prev_pkg,
+                curr_pkg=curr_pkg,
+            )
+
         unchanged_screen = bool(screen_hash) and screen_hash == self._last_screen_hash
+        repeat_risk = bool(
+            unchanged_screen
+            and screen_hash
+            and self._last_act_sig
+            and self._last_act_sig.endswith("|" + screen_hash)
+            and self._seen_action_screens.get(self._last_act_sig, 0) >= 1
+        )
+        loop_warning = early_loop_warning
+        if repeat_risk and not loop_warning:
+            desc = self._last_action_desc or "previous action"
+            loop_warning = (
+                f"Your last action ({desc}) left the screen unchanged — pick a "
+                "different control or action instead of repeating it."
+            )
+        call_temperature = (
+            float(temperature_override)
+            if temperature_override is not None
+            else (max(self.config.temperature, 0.2) if repeat_risk else self.config.temperature)
+        )
+
         shot_b64, pre_ms, _, _ = preprocess_screenshot(screenshot_bytes, self.config)
         messages, images = self.build_messages(
             goal,
@@ -1027,15 +1389,23 @@ class MaiUiFallbackController:
             launched_apps=launched_apps,
             note=note,
             unchanged_screen=unchanged_screen,
+            a11y_diff_text=diff_text,
+            focus_hint=focus_hint,
+            post_type_feedback=post_type_feedback,
+            early_loop_warning=loop_warning,
         )
         self._last_screen_hash = screen_hash or None
+        if elements is not None:
+            self._prev_a11y_elements = list(elements)
+        if curr_pkg:
+            self._prev_pkg = curr_pkg
 
         def _invoke():
             return self.vlm_client.complete(
                 messages=messages,
                 images_b64=images,
                 max_tokens=self.config.max_tokens,
-                temperature=self.config.temperature,
+                temperature=call_temperature,
                 top_p=self.config.top_p,
                 top_k=self.config.top_k,
             )
@@ -1138,6 +1508,8 @@ class MaiUiFallbackController:
         # Loop detection on unchanged screen hash
         sig = json.dumps(act, sort_keys=True) + "|" + screen_hash
         self._seen_action_screens[sig] = self._seen_action_screens.get(sig, 0) + 1
+        self._last_act_sig = sig
+        self._last_action_desc = _format_action_desc(act, elements=elements)
         if self._seen_action_screens[sig] >= self.config.loop_repeat_threshold:
             return {
                 "stop": True,

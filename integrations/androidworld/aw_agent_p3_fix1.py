@@ -38,6 +38,8 @@ class AWDevice(hopa_rpc.Device):
         self.env, self.pause, self.els, self.prior, self.sigs, self.last_tap = env, pause, [], [], [], ""
         self.last_tap_rid = None
         self.last_tap_was_picker = False
+        self._last_tap_focus_info = None
+        self._last_type_info = None
         self.screen = (1080, 2400); self.outdir = outdir; self.nobs = 0; self.log = []; self.empty_retries = []
         self.obs_total = 0.0; self.exec_total = 0.0; self.n_obs = 0
         self._apps_cache = None
@@ -218,6 +220,8 @@ class AWDevice(hopa_rpc.Device):
         self.last_tap = None
         self.last_tap_rid = None
         self.last_tap_was_picker = False
+        self._last_tap_focus_info = None
+        self._last_type_info = None
 
     def _is_picker_confirm(self, e):
         if e is None:
@@ -246,13 +250,63 @@ class AWDevice(hopa_rpc.Device):
         return e, i, c, cx, cy
     def _tap_like(self, kind, ref, x, y):
         e, _i, c, cx, cy = self._resolve_xy(ref, x, y)
+        if e is None and x is not None and y is not None:
+            snap_fn = getattr(self, "_snap_tap_fn", None)
+            if callable(snap_fn):
+                try:
+                    snap_res = snap_fn(getattr(self, "els", None), [int(x), int(y)])
+                except Exception:
+                    snap_res = None
+                if snap_res and len(snap_res) >= 4:
+                    snapped_xy, matched_el, snapped_ref, matched_label = snap_res[:4]
+                    if (
+                        matched_el is not None
+                        and getattr(matched_el, "is_visible", True) is not False
+                        and not self._is_slider_elem(matched_el)
+                    ):
+                        e = matched_el
+                        if snapped_xy and len(snapped_xy) == 2:
+                            cx, cy = int(snapped_xy[0]), int(snapped_xy[1])
+                        if snapped_ref and not ref:
+                            ref = snapped_ref
+                        label = (matched_label or node_text({
+                            "text": getattr(matched_el, "text", None),
+                            "content_description": getattr(matched_el, "content_description", None),
+                        }) or "").strip()
+                        self.last_tap = label
+                        self.last_tap_rid = getattr(matched_el, "resource_id", None) or None
+                        self.last_tap_was_picker = self._is_picker_confirm(matched_el)
+                        c = (cx, cy) if (cx is not None and cy is not None) else c
         if kind == "tap" and e is None:
-            # Coordinate-only tap (e.g. VLM fallback with ref=None): never retain a
-            # stale ref-tap label like a dialog "OK" across subsequent steps.
+            # Coordinate-only tap (e.g. VLM fallback with ref=None and no snap match):
+            # never retain a stale ref-tap label like a dialog "OK" across subsequent steps.
             self._clear_last_tap()
         if cx is None or cy is None:
             raise ValueError(f"{kind} requires valid ref or (x, y); got ref={ref!r}, x={x!r}, y={y!r}")
         cx, cy = int(cx), int(cy)
+        tap_focus_label = ""
+        is_empty_ed = False
+        if e is not None:
+            tap_focus_label = (
+                (self.last_tap or "").strip()
+                or (getattr(e, "hint_text", None) or "").strip()
+                or ((getattr(e, "resource_id", None) or "").rsplit("/", 1)[-1].strip())
+            )
+            cur_txt = (getattr(e, "text", None) or "").strip()
+            hint_txt = (getattr(e, "hint_text", None) or "").strip()
+            is_empty_ed = (not cur_txt) or (bool(hint_txt) and cur_txt.lower() == hint_txt.lower())
+        self._last_tap_focus_info = {
+            "ref": ref,
+            "label": tap_focus_label or (ref or ""),
+            "was_focused_empty_editable": bool(
+                e is not None
+                and getattr(e, "is_editable", False)
+                and getattr(e, "is_focused", False)
+                and is_empty_ed
+            ),
+            "step": self.nobs,
+        }
+        self._last_type_info = None
         self._rec(
             kind=kind, obs=self.nobs - 1, ref=ref, hopa_xy=[x, y], used_xy=[cx, cy], bbox_center=c,
             hopa_matches_center=bool(c and x is not None and abs(c[0] - x) <= 2 and abs(c[1] - y) <= 2),
@@ -263,7 +317,10 @@ class AWDevice(hopa_rpc.Device):
         )
         action_type = "click" if kind == "tap" else kind
         self._do(action_type=action_type, x=cx, y=cy)
-        self.prior.append({"action_type": action_type, "x": cx, "y": cy})
+        prior_entry = {"action_type": action_type, "x": cx, "y": cy}
+        if e is not None and self.last_tap:
+            prior_entry["label"] = self.last_tap
+        self.prior.append(prior_entry)
     def tap(self, ref, x, y):
         i = self._idx(ref)
         if i is not None and i < len(self.els):
@@ -335,17 +392,65 @@ class AWDevice(hopa_rpc.Device):
         if cur.lower() in cls._PLACEHOLDER_TEXTS:
             return True
         return not cls._is_multiline_editor(e)
+    def _find_matching_element(self, ui_elements, target_el, target_xy):
+        if not ui_elements:
+            return None
+        t_rid = getattr(target_el, "resource_id", None) if target_el is not None else None
+        cands = [
+            el for el in ui_elements
+            if getattr(el, "is_editable", False) and getattr(el, "is_visible", True) is not False
+        ]
+        if not cands:
+            cands = list(ui_elements)
+        if t_rid:
+            rid_hits = [el for el in cands if getattr(el, "resource_id", None) == t_rid]
+            if len(rid_hits) == 1:
+                return rid_hits[0]
+            if rid_hits:
+                cands = rid_hits
+        if target_xy is not None:
+            px, py = int(target_xy[0]), int(target_xy[1])
+            hits = []
+            for el in cands:
+                b = getattr(el, "bbox_pixels", None)
+                if b is not None and b.x_min <= px <= b.x_max and b.y_min <= py <= b.y_max:
+                    area = max(1, (b.x_max - b.x_min) * (b.y_max - b.y_min))
+                    hits.append((area, el))
+            if hits:
+                hits.sort(key=lambda t: t[0])
+                return hits[0][1]
+        focused = [el for el in cands if getattr(el, "is_editable", False) and getattr(el, "is_focused", False)]
+        return focused[0] if focused else None
+
+    def _verify_and_finish_clear(self, target_el, target_xy):
+        if not hasattr(self.env, "get_state"):
+            return
+        try:
+            st = self.env.get_state(wait_to_stabilize=False)
+            matched = self._find_matching_element(getattr(st, "ui_elements", None), target_el, target_xy)
+            rem = (getattr(matched, "text", None) or "").strip() if matched is not None else ""
+            if rem:
+                del_n = min(max(len(rem), 1), 32)
+                del_cmd = ["shell", "input", "keyevent", "123"]
+                for _ in range(del_n):
+                    del_cmd.extend(["&&", "input", "keyevent", "67"])
+                adb_utils.issue_generic_request(del_cmd, self.env.controller)
+                time.sleep(self.TYPE_CLEAR_SLEEP)
+        except Exception:
+            pass
+
     def type(self, text, ref):
         i = self._idx(ref)
         e = self.els[i] if i is not None and i < len(self.els) else None
         c = self._center(i) if e is not None else None
+        tap_xy = c or getattr(self, "_pending_vlm_tap_xy", None)
         clear = self._should_clear_before_type(e)
-        self._rec(kind="type", obs=self.nobs - 1, ref=ref, text_len=len(text), used_xy=c, clear_text=clear,
+        self._rec(kind="type", obs=self.nobs - 1, ref=ref, text_len=len(text), used_xy=tap_xy, clear_text=clear,
                   sig=self.sigs[-1] if self.sigs else None)
         if hasattr(self.env, "controller"):
             _t = time.time()
-            if c:
-                adb_utils.tap_screen(c[0], c[1], self.env.controller)
+            if tap_xy:
+                adb_utils.tap_screen(int(tap_xy[0]), int(tap_xy[1]), self.env.controller)
                 time.sleep(self.TYPE_FOCUS_SLEEP)
             if clear:
                 adb_utils.issue_generic_request(
@@ -353,16 +458,38 @@ class AWDevice(hopa_rpc.Device):
                     self.env.controller,
                 )
                 time.sleep(self.TYPE_CLEAR_SLEEP)
+                self._verify_and_finish_clear(e, tap_xy)
             if text:
                 adb_utils.type_text(text, self.env.controller, timeout_sec=10)
             self.exec_total += time.time() - _t
             self.last_action_t = time.time()
         else:
             kw = {"action_type": "input_text", "text": text, "clear_text": clear}
-            if c:
-                kw["x"], kw["y"] = c[0], c[1]
+            if tap_xy:
+                kw["x"], kw["y"] = int(tap_xy[0]), int(tap_xy[1])
             self._do(**kw)
         self._clear_last_tap()
+        self._last_tap_focus_info = None
+        type_label = ""
+        if e is not None:
+            type_label = (
+                (getattr(e, "hint_text", None) or "").strip()
+                or (getattr(e, "content_description", None) or "").strip()
+                or (getattr(e, "text", None) or "").strip()
+                or ((getattr(e, "resource_id", None) or "").rsplit("/", 1)[-1].strip())
+            )
+        self._last_type_info = {
+            "ref": ref,
+            "label": type_label or (ref or ""),
+            "text": text,
+            "rid": (getattr(e, "resource_id", None) or "") if e is not None else "",
+            "bbox": (
+                [e.bbox_pixels.x_min, e.bbox_pixels.y_min, e.bbox_pixels.x_max, e.bbox_pixels.y_max]
+                if (e is not None and getattr(e, "bbox_pixels", None) is not None)
+                else None
+            ),
+            "step": self.nobs,
+        }
         self.prior.append({"action_type": "input_text", "text": text})
     def swipe(self, x1, y1, x2, y2):
         # Preserve the explicit (x1, y1) -> (x2, y2) coordinates: the old path discarded
@@ -372,6 +499,8 @@ class AWDevice(hopa_rpc.Device):
         if all(v is not None for v in (x1, y1, x2, y2)):
             cmd = adb_utils.generate_swipe_command(int(x1), int(y1), int(x2), int(y2), 500)
             adb_utils.issue_generic_request(cmd, self.env.controller)
+            self._last_tap_focus_info = None
+            self._last_type_info = None
             self._rec(kind="swipe", obs=self.nobs - 1, hopa_swipe=[x1, y1, x2, y2])
             self.prior.append({"action_type": "swipe", "x1": x1, "y1": y1, "x2": x2, "y2": y2})
             self.last_action_t = time.time()
@@ -379,8 +508,8 @@ class AWDevice(hopa_rpc.Device):
             # Defensive: the Kotlin ui.swipe / ui.scroll always supplies coordinates, so this
             # branch should not run. Avoid the None arithmetic of the old direction derivation.
             self._rec(kind="swipe_skip", obs=self.nobs - 1, reason="missing coordinates")
-    def back(self): self._clear_last_tap(); self._rec(kind="back", obs=self.nobs - 1); self._do(action_type="navigate_back"); self.prior.append({"action_type": "navigate_back"})
-    def home(self): self._clear_last_tap(); self._rec(kind="home", obs=self.nobs - 1); self._do(action_type="navigate_home"); self.prior.append({"action_type": "navigate_home"})
+    def back(self): self._clear_last_tap(); self._last_tap_focus_info = None; self._last_type_info = None; self._rec(kind="back", obs=self.nobs - 1); self._do(action_type="navigate_back"); self.prior.append({"action_type": "navigate_back"})
+    def home(self): self._clear_last_tap(); self._last_tap_focus_info = None; self._last_type_info = None; self._rec(kind="home", obs=self.nobs - 1); self._do(action_type="navigate_home"); self.prior.append({"action_type": "navigate_home"})
     def press_key(self, key):
         k = (key or "").strip().lower()
         keycode = self._KEYCODES.get(k)
@@ -397,6 +526,8 @@ class AWDevice(hopa_rpc.Device):
         else:
             raise RuntimeError("press_key('menu') requires env.controller")
         self._clear_last_tap()
+        self._last_tap_focus_info = None
+        self._last_type_info = None
         self.prior.append({"action_type": "keyboard_enter" if k == "enter" else "press_key", "key": k})
     @staticmethod
     def _pattern_package_labels():
@@ -484,6 +615,8 @@ class AWDevice(hopa_rpc.Device):
         else:
             self._do(action_type="open_app", app_name=app)
         self._clear_last_tap()
+        self._last_tap_focus_info = None
+        self._last_type_info = None
         self.prior.append({"action_type": "open_app", "app_name": app})
 
 class HopaAWAgent(base_agent.EnvironmentInteractingAgent):

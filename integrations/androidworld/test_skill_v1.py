@@ -169,6 +169,19 @@ class Synthetic(unittest.TestCase):
         t.note("S1", "tap", "File bold_king_edited")    # then a non-confirm tap
         self.assertFalse(t.delete_triggered("S2"))
 
+    def test_delete_triggered_unlabeled_tap_after_confirm_resets(self):
+        # An intervening unlabeled tap (e.g. VLM coordinate tap with no matched label)
+        # must also reset delete_triggered instead of leaking an earlier confirm tap.
+        t = s.Tracker()
+        t.note("S0", "tap", "OK")
+        t.note("S1", "tap", None)
+        self.assertFalse(t.delete_triggered("S2"))
+
+        t2 = s.Tracker()
+        t2.note("S0", "tap", "Delete")
+        t2.note("S1", "tap", "")
+        self.assertFalse(t2.delete_triggered("S2"))
+
     def test_delete_verify_no_delete_tap_on_detail_screen(self):
         # Navigating into a detail screen (tap on the note name) must NOT declare
         # "holds" even though the target is absent from the now-detail tree.

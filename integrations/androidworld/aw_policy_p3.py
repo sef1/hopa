@@ -35,6 +35,12 @@ def _commit_tap_ood(st):
     return v is not None and float(v) < _OOD_COMMIT_FLOOR
 
 
+def _commit_tap_had_no_effect(st):
+    """True when the commit tap left the screen signature unchanged."""
+    sigs = getattr(st, "sigs", None) or ()
+    return len(sigs) >= 2 and sigs[-1] == sigs[-2]
+
+
 def _is_picker_or_subdialog_ok(st, nodes):
     if getattr(st, "last_tap_is_picker", False):
         return True
@@ -85,23 +91,29 @@ def rank_scores(req, st, nodes, ranker, max_steps, app_goal, n_elements=None, ob
         and bool(COMMIT.match(st.last_tap_label or ""))
         and not _is_picker_or_subdialog_ok(st, nodes)
         and not _commit_tap_ood(st)
+        and not _commit_tap_had_no_effect(st)
     )  # p2: the LAST action must be the commit tap (never a picker/sub-dialog OK),
-       # and the tap must not have been an OOD mmbert pick (top raw logit below the floor)
+       # must not be an OOD mmbert pick, and must have changed the screen signature
     if obs_invalid:  # observation not consistent with the foreground after the wait cap: never let the scorer act on it
         st.coverage[-1]["stop"] = "observation_invalid"; st.coverage[-1]["infra_failure"] = True
+        st.last_max_node_score = None
         setk("finish", val=1e10); return scores
     if step >= max_steps - 1 or commit:
         st.coverage[-1]["stop"] = "cap" if step >= max_steps - 1 else "commit"
+        st.last_max_node_score = None
         setk("finish", val=1e9); return scores
     if stuck:
         st.coverage[-1]["stuck"] = True
         if allow_stuck_finish:
             st.coverage[-1]["stop"] = "no_change"
+            st.last_max_node_score = None
             setk("finish", val=1e9); return scores
     if step == 0 and app_goal:
+        st.last_max_node_score = None
         setk("open_app", val=1e8); return scores
     if n_elements == 0:  # empty accessibility tree after the observe retries: never press back (it leaves the app)
         st.coverage[-1]["empty_tree"] = True
+        st.last_max_node_score = None
         if app_goal and not st.relaunched_empty:
             st.relaunched_empty = True; setk("open_app", val=1e8); return scores
         st.coverage[-1]["stop"] = "empty_tree"

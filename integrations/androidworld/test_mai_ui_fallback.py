@@ -11,9 +11,12 @@ from mai_ui_client import MaiUiCompletion, validate_mmproj_path
 from mai_ui_fallback import (
     MaiUiConfig,
     MaiUiFallbackController,
+    compute_a11y_diff,
     compute_tile_target,
+    is_focused_empty_editable,
     map_coordinates,
     parse_mai_ui_output,
+    snap_point_to_element,
 )
 from runtime_logger import ModelRuntimeLogger, TimedScorer
 
@@ -22,9 +25,11 @@ class _StubVlm:
     def __init__(self, responses):
         self.responses = list(responses)
         self.calls = []
+        self.temperatures = []
 
     def complete(self, messages, images_b64, max_tokens=384, temperature=0.0, top_p=0.8, top_k=20):
         self.calls.append((messages, images_b64))
+        self.temperatures.append(temperature)
         text = self.responses.pop(0)
         return MaiUiCompletion(
             text=text,
@@ -79,6 +84,27 @@ class MaiUiFallbackTests(unittest.TestCase):
         r3 = parse_mai_ui_output(url)
         self.assertEqual(r3["action"]["action"], "type")
         self.assertEqual(r3["action"]["text"], "https://example.com/a")
+
+        # #150 B1 edge case: a literal `}` followed by `//` inside a JSON string must NOT truncate.
+        brace_slash = '<tool_call>{"name":"mobile_use","arguments":{"action":"type","text":"foo} // bar"}}</tool_call>'
+        r4 = parse_mai_ui_output(brace_slash)
+        self.assertEqual(r4["action"]["action"], "type")
+        self.assertEqual(r4["action"]["text"], "foo} // bar")
+
+        # Same string with a genuine outer trailing `//}` strips only the outer comment.
+        both = '<tool_call>{"name":"mobile_use","arguments":{"action":"type","text":"foo} // bar"}}//}</tool_call>'
+        r5 = parse_mai_ui_output(both)
+        self.assertEqual(r5["action"]["action"], "type")
+        self.assertEqual(r5["action"]["text"], "foo} // bar")
+
+        # Escaped quote and escaped backslash before `} //` inside string.
+        escaped = '<tool_call>{"name":"mobile_use","arguments":{"action":"type","text":"foo\\" } // bar"}}</tool_call>'
+        r6 = parse_mai_ui_output(escaped)
+        self.assertEqual(r6["action"]["text"], 'foo" } // bar')
+
+        escaped_bs = '<tool_call>{"name":"mobile_use","arguments":{"action":"type","text":"foo\\\\"}}//}</tool_call>'
+        r7 = parse_mai_ui_output(escaped_bs)
+        self.assertEqual(r7["action"]["text"], "foo\\")
 
     def test_parse_smart_quotes_and_infer_swipe_direction(self):
         # Curly/smart quotes + direction-less swipe with a coordinate pair.
@@ -237,12 +263,122 @@ class MaiUiFallbackTests(unittest.TestCase):
             note="Do not launch the app again; read the screen.",
             unchanged_screen=True,
             fallback_reason="unresolved_action",
+            a11y_diff_text="Screen changes: +['Save']",
+            focus_hint="Title is already focused and empty — emit type(...) now.",
+            post_type_feedback="Typed into 'Title'; field now reads 'todo'",
+            early_loop_warning="",
         )
         joined = "\n".join(m["content"] for m in messages)
         self.assertIn("Previous action failed: already_launched:markor", joined)
         self.assertIn("Already launched: markor", joined)
         self.assertIn("Note: Do not launch the app again", joined)
         self.assertIn("did not change after your last action", joined)
+        self.assertIn("Screen changes: +['Save']", messages[-1]["content"])
+        self.assertIn("Title is already focused and empty", messages[-1]["content"])
+        self.assertIn("Typed into 'Title'; field now reads 'todo'", messages[-1]["content"])
+        self.assertNotIn("Screen changes", messages[0]["content"])
+        self.assertNotIn("Typed into", messages[0]["content"])
+
+    def test_snap_point_to_element_and_is_focused_empty_editable(self):
+        els = [
+            {"ref": "bg", "class_name": "android.widget.FrameLayout", "bounds": [0, 0, 1080, 2400], "clickable": True, "visible": True},
+            {"ref": "btn", "class_name": "android.widget.Button", "text": "Save", "bounds": [100, 100, 300, 200], "clickable": True, "visible": True},
+            {"ref": "seek", "class_name": "android.widget.SeekBar", "description": "Brightness", "bounds": [100, 400, 900, 480], "clickable": False, "visible": True},
+            {"ref": "ed_empty", "class_name": "android.widget.EditText", "hint": "Title", "text": "", "bounds": [100, 600, 900, 700], "editable": True, "focused": True, "visible": True},
+            {"ref": "ed_filled", "class_name": "android.widget.EditText", "hint": "Body", "text": "Hello", "bounds": [100, 800, 900, 900], "editable": True, "focused": True, "visible": True},
+        ]
+        # Normal button snaps to center and ignores huge container.
+        xy, el, ref, lbl = snap_point_to_element(els, [120, 110])
+        self.assertEqual(xy, [200, 150])
+        self.assertEqual(ref, "btn")
+        self.assertEqual(lbl, "Save")
+        self.assertIs(el, els[1])
+
+        # Near-miss within 24px still snaps to button (huge container skipped).
+        xy2, _, ref2, lbl2 = snap_point_to_element(els, [315, 150], max_dist_px=24)
+        self.assertEqual(xy2, [200, 150])
+        self.assertEqual(ref2, "btn")
+        self.assertEqual(lbl2, "Save")
+
+        # Far miss outside max_dist_px does not match huge container.
+        xy3, el3, ref3, lbl3 = snap_point_to_element(els, [800, 1500], max_dist_px=24)
+        self.assertEqual(xy3, [800, 1500])
+        self.assertIsNone(el3)
+        self.assertIsNone(ref3)
+        self.assertEqual(lbl3, "")
+
+        # SeekBar preserves exact [px, py] instead of snapping to center [500, 440].
+        s_xy, _, s_ref, s_lbl = snap_point_to_element(els, [240, 435])
+        self.assertEqual(s_xy, [240, 435])
+        self.assertEqual(s_ref, "seek")
+        self.assertEqual(s_lbl, "Brightness")
+
+        # Focused empty editable helper (including text == hint placeholder).
+        self.assertTrue(is_focused_empty_editable(els, [200, 650]))
+        self.assertFalse(is_focused_empty_editable(els, [200, 850]))
+        self.assertFalse(is_focused_empty_editable(els, [200, 150]))
+        placeholder_ed = [{"class_name": "android.widget.EditText", "hint": "Title", "text": "Title", "bounds": [0, 0, 500, 100], "editable": True, "focused": True, "visible": True}]
+        self.assertTrue(is_focused_empty_editable(placeholder_ed, [250, 50]))
+
+    def test_sync_external_step_and_early_loop_temperature_nudge(self):
+        vlm = _StubVlm([
+            '<thinking>tap save</thinking><tool_call>{"name":"mobile_use","arguments":{"action":"click","coordinate":[200,100]}}</tool_call>',
+            '<thinking>tap save again</thinking><tool_call>{"name":"mobile_use","arguments":{"action":"click","coordinate":[200,100]}}</tool_call>',
+            '<thinking>tap back</thinking><tool_call>{"name":"mobile_use","arguments":{"action":"system_button","button":"back"}}</tool_call>',
+        ])
+        ctrl = MaiUiFallbackController(vlm, config=MaiUiConfig(temperature=0.0, loop_repeat_threshold=3))
+        els1 = [{"ref": "b1", "class_name": "android.widget.Button", "text": "Save", "bounds": [100, 100, 300, 300], "clickable": True, "visible": True}]
+        els2 = [{"ref": "b2", "class_name": "android.widget.Button", "text": "Done", "bounds": [100, 100, 300, 300], "clickable": True, "visible": True}]
+
+        # Step 0 on H1 -> temperature 0.0, no unchanged_screen warning.
+        ctrl.decide(
+            request_id="r1", goal="Save item", step=0, screenshot_bytes=b"\x89PNG\r\n\x1a\n",
+            screen_width=1080, screen_height=2400, screen_hash="H1", elements=els1, foreground_pkg="com.a",
+        )
+        self.assertEqual(vlm.temperatures[0], 0.0)
+
+        # Step 1 repeats H1 -> early loop warning naming action + temperature bumped to 0.2.
+        ctrl.decide(
+            request_id="r1", goal="Save item", step=1, screenshot_bytes=b"\x89PNG\r\n\x1a\n",
+            screen_width=1080, screen_height=2400, screen_hash="H1", elements=els1, foreground_pkg="com.a",
+        )
+        self.assertEqual(vlm.temperatures[1], 0.2)
+        user_turn = vlm.calls[1][0][-1]["content"]
+        self.assertIn("Your last action (click(200,100) 'Save') left the screen unchanged", user_turn)
+
+        # External mmbert step on H2 syncs hash/elements so returning to H1 does NOT trigger unchanged_screen.
+        ctrl.sync_external_step(screen_hash="H2", elements=els2, foreground_pkg="com.b")
+        ctrl.decide(
+            request_id="r1", goal="Save item", step=2, screenshot_bytes=b"\x89PNG\r\n\x1a\n",
+            screen_width=1080, screen_height=2400, screen_hash="H1", elements=els1, foreground_pkg="com.a",
+        )
+        self.assertEqual(vlm.temperatures[2], 0.0)
+        user_turn_2 = vlm.calls[2][0][-1]["content"]
+        self.assertNotIn("left the screen unchanged", user_turn_2)
+        self.assertNotIn("did not change after your last action", user_turn_2)
+        self.assertIn("App changed: com.b -> com.a", user_turn_2)
+
+        # reset() clears all tracking state.
+        ctrl.reset()
+        self.assertIsNone(ctrl._last_screen_hash)
+        self.assertIsNone(ctrl._prev_a11y_elements)
+        self.assertEqual(ctrl._prev_pkg, "")
+
+    def test_compute_a11y_diff_formats_changes_and_returns_empty_when_unchanged(self):
+        self.assertEqual(compute_a11y_diff(None, []), "")
+        prev = [
+            {"class_name": "android.widget.Button", "text": "New", "bounds": [0, 0, 100, 100], "clickable": True},
+            {"class_name": "android.widget.EditText", "hint": "Title", "text": "", "bounds": [0, 200, 500, 300], "editable": True, "focused": False},
+        ]
+        self.assertEqual(compute_a11y_diff(prev, prev, prev_pkg="com.a", curr_pkg="com.a"), "")
+        curr = [
+            {"class_name": "android.widget.Button", "text": "Save", "bounds": [0, 0, 100, 100], "clickable": True},
+            {"class_name": "android.widget.EditText", "hint": "Title", "text": "Notes", "bounds": [0, 200, 500, 300], "editable": True, "focused": True},
+        ]
+        diff = compute_a11y_diff(prev, curr, prev_pkg="com.a", curr_pkg="com.b", max_items=6)
+        self.assertIn("App changed: com.a -> com.b", diff)
+        self.assertIn("Focused field: 'Title' (text: 'Notes')", diff)
+        self.assertIn("Screen changes: +['Save', 'Notes'] / -['New', 'Title']", diff)
 
 
 if __name__ == "__main__":

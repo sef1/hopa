@@ -22,8 +22,11 @@ from mai_ui_fallback import (
     MaiUiConfig,
     MaiUiFallbackController,
     build_system_prompt,
+    compute_a11y_diff,
     format_a11y_tree,
     format_prior_actions,
+    is_focused_empty_editable,
+    snap_point_to_element,
 )
 
 
@@ -83,7 +86,7 @@ class _StubVlm:
         self.calls = []
 
     def complete(self, messages, images_b64, max_tokens=512, temperature=0.0, top_p=0.8, top_k=20):
-        self.calls.append({"messages": messages, "images_b64": list(images_b64), "max_tokens": max_tokens})
+        self.calls.append({"messages": messages, "images_b64": list(images_b64), "max_tokens": max_tokens, "temperature": temperature})
         txt = self.replies.pop(0) if self.replies else '<tool_call>{"name":"mobile_use","arguments":{"action":"wait"}}</tool_call>'
         return MaiUiCompletion(text=txt)
 
@@ -472,6 +475,78 @@ class Phase2PingPongAndClipboardTests(unittest.TestCase):
         agent_reset = _make_stub_agent([], goal, ["S1"], env=types.SimpleNamespace(controller=object()))
         with mock.patch("android_world.env.adb_utils.get_clipboard_contents", return_value="~~~RESET~~~"):
             self.assertEqual(agent_reset._ensure_clipboard(goal), "")
+
+
+class Phase2LusorHarnessHelpersTests(unittest.TestCase):
+    def test_snap_point_to_elem_objects_seekbar_and_huge_container(self):
+        els = [
+            _Elem(text=None, desc=None, cls="android.widget.FrameLayout", bbox=[0, 0, 1080, 2400], clickable=True),
+            _Elem(text="Save", desc="Save", cls="android.widget.Button", bbox=[800, 100, 1000, 200], clickable=True),
+            _Elem(text=None, desc="Volume", cls="android.widget.SeekBar", bbox=[100, 500, 900, 580], clickable=False),
+            _Elem(text="", hint="Note", cls="android.widget.EditText", bbox=[50, 700, 950, 820], editable=True, focused=True),
+        ]
+        # Inside Save button -> snaps to center [900, 150], deduplicates label to "Save".
+        xy, el, ref, lbl = snap_point_to_element(els, [810, 120])
+        self.assertEqual(xy, [900, 150])
+        self.assertIs(el, els[1])
+        self.assertEqual(ref, "i1")
+        self.assertEqual(lbl, "Save")
+
+        # Near-miss within 24px -> snaps to Save instead of huge FrameLayout.
+        xy_near, _, ref_near, _ = snap_point_to_element(els, [785, 150], max_dist_px=24)
+        self.assertEqual(xy_near, [900, 150])
+        self.assertEqual(ref_near, "i1")
+
+        # SeekBar preserves exact click x/y.
+        xy_sb, _, ref_sb, lbl_sb = snap_point_to_element(els, [275, 535])
+        self.assertEqual(xy_sb, [275, 535])
+        self.assertEqual(ref_sb, "i2")
+        self.assertEqual(lbl_sb, "Volume")
+
+        # Focused empty editable check.
+        self.assertTrue(is_focused_empty_editable(els, [200, 750]))
+        self.assertFalse(is_focused_empty_editable(els, [900, 150]))
+
+    def test_decide_auto_a11y_diff_feedback_and_temperature_override(self):
+        vlm = _StubVlm([
+            '<thinking>tap title</thinking><tool_call>{"name":"mobile_use","arguments":{"action":"click","coordinate":[500,300]}}</tool_call>',
+            '<thinking>type</thinking><tool_call>{"name":"mobile_use","arguments":{"action":"type","text":"Alpha"}}</tool_call>',
+        ])
+        ctrl = MaiUiFallbackController(vlm, config=MaiUiConfig(temperature=0.0))
+        els0 = [_Elem(text="Add", cls="android.widget.Button", bbox=[400, 600, 680, 750])]
+        els1 = [
+            _Elem(text="", hint="Title", cls="android.widget.EditText", bbox=[100, 500, 900, 700], editable=True, focused=True),
+            _Elem(text="Save", cls="android.widget.Button", bbox=[800, 100, 1000, 200]),
+        ]
+
+        ctrl.decide(
+            request_id="r1", goal="Create item", step=0, screenshot_bytes=b"\x89PNG\r\n\x1a\n",
+            screen_width=1080, screen_height=2400, screen_hash="h0", elements=els0, foreground_pkg="com.a",
+        )
+        ctrl.decide(
+            request_id="r1", goal="Create item", step=1, screenshot_bytes=b"\x89PNG\r\n\x1a\n",
+            screen_width=1080, screen_height=2400, screen_hash="h1", elements=els1, foreground_pkg="com.b",
+            focus_hint="Title is already focused and empty — emit type(...) now.",
+            post_type_feedback="Typed into 'Title'; field now reads ''",
+            temperature_override=0.35,
+        )
+        call1 = vlm.calls[1]
+        self.assertEqual(call1["temperature"], 0.35)
+        self.assertEqual(call1["messages"][0], {"role": "system", "content": build_system_prompt()})
+        user_ctx = call1["messages"][-1]["content"]
+        self.assertIn("App changed: com.a -> com.b", user_ctx)
+        self.assertIn("Focused field: 'Title' (empty)", user_ctx)
+        self.assertIn("Screen changes: +['Title', 'Save'] / -['Add']", user_ctx)
+        self.assertIn("Title is already focused and empty", user_ctx)
+        self.assertIn("Typed into 'Title'; field now reads ''", user_ctx)
+
+        # compute_a11y_diff respects max_items
+        many_prev = [_Elem(text=f"Old{i}", bbox=[0, i * 100, 200, i * 100 + 50]) for i in range(10)]
+        many_curr = [_Elem(text=f"New{i}", bbox=[0, i * 100, 200, i * 100 + 50]) for i in range(10)]
+        diff_capped = compute_a11y_diff(many_prev, many_curr, max_items=2)
+        self.assertIn("New0", diff_capped)
+        self.assertIn("New1", diff_capped)
+        self.assertNotIn("New2", diff_capped)
 
 
 if __name__ == "__main__":

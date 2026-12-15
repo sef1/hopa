@@ -297,6 +297,19 @@ class StickyVlmHandoffTests(unittest.TestCase):
             agent_form._vlm_decide({"goal": "Send a text", "step": 2, "reason": "low_confidence"})
             self.assertFalse(agent_form._vlm_sticky)
 
+            # low_margin on a non-form control screen latches and preserves "low_margin"
+            # as _vlm_sticky_reason, and _timed_rank clears last_max_node_score on fallback.
+            agent_margin = build([_Elem(text="Pause", bbox=[400, 1800, 680, 2000])], "Run the stopwatch.")
+            agent_margin.state.last_max_node_score = -12.0
+            agent_margin._vlm_decide({"goal": "Run the stopwatch.", "step": 2, "reason": "low_margin"})
+            self.assertTrue(agent_margin._vlm_sticky)
+            self.assertEqual(agent_margin._vlm_sticky_reason, "low_margin")
+            self.assertEqual(
+                agent_margin._timed_rank({"goal": "Run the stopwatch.", "step": 3, "candidates": cands}),
+                {"fallback": True, "fallback_reason": "low_margin"},
+            )
+            self.assertIsNone(agent_margin.state.last_max_node_score)
+
         # "always": latch on any VLM invocation, even a form low_confidence.
         with mock.patch.dict(os.environ, {"HOPA_MAI_UI_STICKY_VLM": "1"}):
             self.assertEqual(agent._sticky_vlm_mode(), "always")
@@ -501,6 +514,232 @@ class MarkorCreateNoteDialogOkTests(unittest.TestCase):
             "markor",
         )
         self.assertEqual(sc_folder[1], 1e9)
+
+
+class HarnessLusorUpgradesTests(unittest.TestCase):
+    def test_vlm_coordinate_tap_snaps_labels_prior_and_preserves_seekbar(self):
+        import aw_agent_p3_fix1 as aw_dev
+        from mai_ui_fallback import format_prior_actions, snap_point_to_element
+
+        drawer_btn = _Elem(
+            desc="Open navigation drawer",
+            rid="com.example.app:id/nav_drawer",
+            cls="android.widget.ImageButton",
+            bbox=[10, 40, 118, 130],
+        )
+        seekbar = _Elem(
+            rid="com.example.app:id/seek",
+            cls="android.widget.SeekBar",
+            bbox=[100, 500, 900, 600],
+        )
+        env = types.SimpleNamespace(
+            logical_screen_size=(1080, 2400),
+            controller=object(),
+            foreground_activity_name="com.example.app/.MainActivity",
+            hide_automation_ui=lambda: None,
+        )
+        dev = amf.AWDeviceWithScreenshot(env)
+        dev.sigs = ["S0"]
+        dev.els = [drawer_btn, seekbar]
+
+        # 1. Ref tap records label in dev.prior[-1].
+        with mock.patch("aw_agent_p3_fix1.actuation.execute_adb_action"):
+            dev.tap("i0", None, None)
+        self.assertEqual(dev.last_tap, "Open navigation drawer")
+        self.assertEqual(dev.prior[-1]["label"], "Open navigation drawer")
+
+        # 2. VLM coordinate tap near drawer button snaps to center (64, 85), sets last_tap & label.
+        dev.last_tap = ""
+        with mock.patch("aw_agent_p3_fix1.actuation.execute_adb_action") as m_act:
+            dev.tap(None, 55, 75)
+        self.assertEqual(m_act.call_args[0][0].x, 64)
+        self.assertEqual(m_act.call_args[0][0].y, 85)
+        self.assertEqual(dev.last_tap, "Open navigation drawer")
+        self.assertEqual(dev.last_tap_rid, "com.example.app:id/nav_drawer")
+        self.assertEqual(dev.prior[-1]["label"], "Open navigation drawer")
+        self.assertIn("click(64,85) 'Open navigation drawer'", format_prior_actions(dev.prior))
+
+        # 3. Coordinate tap on SeekBar preserves exact coordinates and clears stale last_tap.
+        with mock.patch("aw_agent_p3_fix1.actuation.execute_adb_action") as m_seek:
+            dev.tap(None, 220, 550)
+        self.assertEqual(m_seek.call_args[0][0].x, 220)
+        self.assertEqual(m_seek.call_args[0][0].y, 550)
+        self.assertIsNone(dev.last_tap)
+        self.assertNotIn("label", dev.prior[-1])
+
+        # 4. Coordinate tap on empty background clears last_tap and omits label.
+        dev.last_tap = "OK"
+        with mock.patch("aw_agent_p3_fix1.actuation.execute_adb_action"):
+            dev.tap(None, 950, 2200)
+        self.assertIsNone(dev.last_tap)
+        self.assertNotIn("label", dev.prior[-1])
+        self.assertTrue(callable(snap_point_to_element))
+
+    def test_device_type_verifies_clear_and_taps_pending_vlm_coord(self):
+        import aw_agent_p3_fix1 as aw_dev
+
+        # 1. Residual text left after Ctrl+A+DEL triggers MOVE_END + DEL before type_text.
+        fname = _Elem(
+            text="Untitled.md",
+            hint="Name",
+            rid="net.gsantner.markor:id/file_name",
+            cls="android.widget.EditText",
+            bbox=[100, 900, 980, 1020],
+            editable=True,
+        )
+        leftover_el = _Elem(
+            text=".md",
+            hint="Name",
+            rid="net.gsantner.markor:id/file_name",
+            cls="android.widget.EditText",
+            bbox=[100, 900, 980, 1020],
+            editable=True,
+        )
+        env = types.SimpleNamespace(
+            logical_screen_size=(1080, 2400),
+            controller=object(),
+            get_state=mock.Mock(return_value=types.SimpleNamespace(ui_elements=[leftover_el])),
+        )
+        dev = aw_dev.AWDevice(env)
+        dev.sigs = ["S0"]
+        dev.els = [fname]
+        with mock.patch("aw_agent_p3_fix1.adb_utils.tap_screen") as m_tap, \
+             mock.patch("aw_agent_p3_fix1.adb_utils.issue_generic_request") as m_req, \
+             mock.patch("aw_agent_p3_fix1.adb_utils.type_text") as m_type, \
+             mock.patch("aw_agent_p3_fix1.time.sleep"):
+            dev.type("todo.md", "i0")
+
+        m_tap.assert_called_once_with(540, 960, env.controller)
+        self.assertEqual(m_req.call_count, 2)
+        self.assertEqual(m_req.call_args_list[0][0][0], ["shell", "input", "keycombination", "113", "29", "&&", "input", "keyevent", "67"])
+        followup_cmd = m_req.call_args_list[1][0][0]
+        self.assertEqual(followup_cmd[:4], ["shell", "input", "keyevent", "123"])
+        self.assertEqual(followup_cmd.count("67"), 3)  # len(".md") == 3
+        m_type.assert_called_once_with("todo.md", env.controller, timeout_sec=10)
+        self.assertEqual(dev._last_type_info["ref"], "i0")
+        self.assertEqual(dev._last_type_info["label"], "Name")
+        self.assertEqual(dev._last_type_info["text"], "todo.md")
+
+        # 2. AWDeviceWithScreenshot.type taps _pending_vlm_type_coord when no EditText ref resolves.
+        env_no_state = types.SimpleNamespace(logical_screen_size=(1080, 2400), controller=object())
+        dev_ws = amf.AWDeviceWithScreenshot(env_no_state)
+        dev_ws.sigs = ["S0"]
+        dev_ws.els = []
+        dev_ws._pending_vlm_type_coord = [320, 480]
+        with mock.patch("aw_agent_p3_fix1.adb_utils.tap_screen") as m_tap2, \
+             mock.patch("aw_agent_p3_fix1.adb_utils.type_text") as m_type2, \
+             mock.patch("aw_agent_p3_fix1.time.sleep"):
+            dev_ws.type("hello", None)
+        m_tap2.assert_called_once_with(320, 480, env_no_state.controller)
+        m_type2.assert_called_once_with("hello", env_no_state.controller, timeout_sec=10)
+        self.assertIsNone(dev_ws._pending_vlm_tap_xy)
+
+    def test_vlm_decide_passes_post_type_feedback_focus_hint_and_sync_external_step(self):
+        # 1. post_type_feedback when previous step was type (reads freshly observed dev.els).
+        title_box = _Elem(
+            text="wrong.md",
+            hint="Title",
+            rid="com.example.app:id/title",
+            cls="android.widget.EditText",
+            bbox=[50, 200, 900, 320],
+            editable=True,
+        )
+        title_box.is_focused = True
+        agent = _make_stub_agent(
+            [title_box],
+            "Create a note",
+            ["S0", "S1"],
+            prior=[{"action_type": "input_text", "text": "todo.md"}],
+        )
+        agent.dev._last_type_info = {
+            "ref": "i0",
+            "label": "Title",
+            "text": "todo.md",
+            "rid": "com.example.app:id/title",
+            "bbox": [50, 200, 900, 320],
+        }
+        seen_decide = []
+        orig_decide = agent.vlm_controller.decide
+
+        def spy_decide(*args, **kwargs):
+            seen_decide.append(dict(kwargs))
+            return orig_decide(*args, **kwargs)
+
+        agent.vlm_controller.decide = spy_decide
+        agent._vlm_decide({"goal": "Create a note", "step": 2, "reason": "unresolved_action", "screen_hash": "H1"})
+        self.assertIn("Typed into 'Title'; field now reads 'wrong.md'.", seen_decide[-1]["post_type_feedback"])
+        self.assertNotIn("focus_hint", seen_decide[-1])
+        self.assertIn(
+            "Typed into 'Title'; field now reads 'wrong.md'.",
+            agent.vlm_client.calls[-1]["messages"][-1]["content"],
+        )
+
+        # 2. focus_hint when previous click hit an already-focused empty EditText & sigs unchanged.
+        empty_box = _Elem(
+            text="",
+            hint="Title",
+            rid="com.example.app:id/title",
+            cls="android.widget.EditText",
+            bbox=[50, 200, 900, 320],
+            editable=True,
+        )
+        empty_box.is_focused = True
+        agent.dev.els = [empty_box]
+        agent.dev.sigs = ["S1", "S1"]
+        agent.dev.prior = [{"action_type": "click", "x": 475, "y": 260}]
+        agent.dev._last_tap_focus_info = {
+            "ref": "i0",
+            "label": "Title",
+            "was_focused_empty_editable": True,
+        }
+        agent._vlm_decide({"goal": "Create a note", "step": 3, "reason": "unresolved_action", "screen_hash": "H2"})
+        self.assertIn("'Title' is already focused and empty", seen_decide[-1]["focus_hint"])
+        self.assertIn(
+            "'Title' is already focused and empty",
+            agent.vlm_client.calls[-1]["messages"][-1]["content"],
+        )
+
+        # 3. _timed_rank calls sync_external_step on non-fallback return and clears last_max_node_score on fallback.
+        agent2 = _make_stub_agent([empty_box], "Create a note", ["S1"])
+        cands = [{"kind": "node", "ref": "i0"}, {"kind": "finish", "id": "finish"}]
+
+        def rank_ok(req):
+            cov = {"step": req["step"]}
+            if len(agent2.dev.sigs) >= 3 and len(set(agent2.dev.sigs[-3:])) == 1:
+                cov["stuck"] = True
+            agent2.state.coverage.append(cov)
+            agent2.rank_log.append({"step": req["step"], "skill_v0": {}, "form_guard": {}, "skill_v1": {}})
+            agent2.state.last_max_node_score = -1.5
+            return [5.0, p3.NEG]
+
+        agent2._rank = rank_ok
+        agent2.vlm_controller._last_screen_hash = "H1"
+        orig_sync = agent2.vlm_controller.sync_external_step
+        sync_calls = []
+
+        def spy_sync(**kw):
+            sync_calls.append(kw)
+            return orig_sync(**kw)
+
+        agent2.vlm_controller.sync_external_step = spy_sync
+        out = agent2._timed_rank({"goal": "Create a note", "step": 4, "candidates": cands, "app": "com.example.app"})
+        self.assertEqual(out, [5.0, p3.NEG])
+        self.assertEqual(
+            sync_calls,
+            [{"screen_hash": "S1", "elements": agent2.dev.els, "foreground_pkg": "com.example.app"}],
+        )
+        self.assertEqual(agent2.vlm_controller._last_screen_hash, "S1")
+        self.assertEqual(agent2.state.last_max_node_score, -1.5)
+
+        # Returning to VLM on H1 after external mmbert step must NOT trigger false unchanged_screen.
+        agent2._vlm_decide({"goal": "Create a note", "step": 5, "reason": "low_confidence", "screen_hash": "H1"})
+        self.assertNotIn("The screen did not change", agent2.vlm_client.calls[-1]["messages"][-1]["content"])
+
+        # Fallback path clears last_max_node_score.
+        agent2.dev.sigs = ["S1", "S1", "S1"]
+        fb = agent2._timed_rank({"goal": "Create a note", "step": 6, "candidates": cands})
+        self.assertTrue(fb["fallback"])
+        self.assertIsNone(agent2.state.last_max_node_score)
 
 
 if __name__ == "__main__":

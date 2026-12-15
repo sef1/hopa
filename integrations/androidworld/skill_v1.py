@@ -272,8 +272,10 @@ class Tracker:
         delete_verify from declaring "holds" just because navigating into a detail screen
         changed the tree while the last action was not an actual delete/confirm."""
         for s, kind, lab in reversed(self.hist[-REPEAT_WINDOW:]):
-            if kind != "tap" or not lab:
+            if kind != "tap":
                 continue
+            if not lab:
+                return False
             if any(re.search(rf"\b{re.escape(w)}\b", lab) for w in CONFIRM_LABELS):
                 return s != sig
             # A later non-confirm tap intervened (e.g. tapping into a detail screen),

@@ -182,16 +182,31 @@ class Phase1PolicyTests(unittest.TestCase):
         self.assertTrue(st_vlm.coverage[-1]["stuck"])
         self.assertNotIn("stop", st_vlm.coverage[-1])
 
-        # Valid COMMIT still wins even if sigs[-3:] are identical and allow_stuck_finish=False.
+        # Valid COMMIT wins when the commit tap changed the screen signature, even if
+        # prior screens were identical and allow_stuck_finish=False.
         st_commit = p3.PolicyState()
         st_commit.allow_stuck_finish = False
-        st_commit.sigs = ["S1", "S1", "S1"]
+        st_commit.sigs = ["S1", "S1", "S2"]
         st_commit.typed_any = True
         st_commit.last_action_kind = "tap"
         st_commit.last_tap_label = "Save"
         sc_commit = p3.rank_scores({"candidates": cands, "step": 3}, st_commit, nodes, ranker, 15, "contacts")
         self.assertEqual(sc_commit[1], 1e9)
         self.assertEqual(st_commit.coverage[-1]["stop"], "commit")
+        self.assertIsNone(st_commit.last_max_node_score)
+
+        # No-op COMMIT tap (sigs[-1] == sigs[-2]) must suppress commit=1e9.
+        st_noop = p3.PolicyState()
+        st_noop.allow_stuck_finish = False
+        st_noop.sigs = ["S1", "S1", "S1"]
+        st_noop.typed_any = True
+        st_noop.last_action_kind = "tap"
+        st_noop.last_tap_label = "Save"
+        sc_noop = p3.rank_scores({"candidates": cands, "step": 3}, st_noop, nodes, ranker, 15, "contacts")
+        self.assertEqual(sc_noop[0], 2.0)
+        self.assertEqual(sc_noop[1], p3.NEG)
+        self.assertTrue(st_noop.coverage[-1]["stuck"])
+        self.assertNotEqual(st_noop.coverage[-1].get("stop"), "commit")
 
     def test_commit_suppressed_when_tap_was_ood(self):
         cands = [{"kind": "node", "ref": "i0"}, {"kind": "finish", "id": "finish"}]
@@ -200,6 +215,7 @@ class Phase1PolicyTests(unittest.TestCase):
 
         def st_commit_tap(last_score):
             st = p3.PolicyState()
+            st.sigs = ["S1", "S2"]
             st.typed_any = True
             st.last_action_kind = "tap"
             st.last_tap_label = "Save"
@@ -211,12 +227,91 @@ class Phase1PolicyTests(unittest.TestCase):
         sc = p3.rank_scores({"candidates": cands, "step": 3}, st, nodes, ranker, 15, "contacts")
         self.assertEqual(sc[1], 1e9)
         self.assertEqual(st.coverage[-1]["stop"], "commit")
+        self.assertIsNone(st.last_max_node_score)
 
         # OOD tap (top raw logit below the floor) -> commit suppressed, ranker runs.
         st2 = st_commit_tap(-16.17)
         sc2 = p3.rank_scores({"candidates": cands, "step": 3}, st2, nodes, ranker, 15, "contacts")
         self.assertEqual(sc2[0], 2.0)                     # ranker's node score, not finish
         self.assertNotEqual(st2.coverage[-1].get("stop"), "commit")
+
+    def test_two_step_rank_scores_propagates_max_score_same_sig_suppresses_and_search_list_passes(self):
+        cands = [{"kind": "node", "ref": "i0"}, {"kind": "finish", "id": "finish"}]
+
+        # 1. Step 1 OOD score (-16.5) propagates to st.last_max_node_score -> suppresses step 2 commit.
+        st_ood = p3.PolicyState()
+        st_ood.sigs = ["S1"]
+        st_ood.typed_any = True
+        nodes_save = {"i0": {"node_text": "Save", "scrollable": False, "tap_ok": True}}
+        p3.rank_scores({"candidates": cands, "step": 2}, st_ood, nodes_save, lambda cs: {"node": [-16.5], "fixed": [p3.NEG] * 7}, 15, "markor")
+        self.assertEqual(st_ood.last_max_node_score, -16.5)
+
+        st_ood.sigs.append("S2")
+        st_ood.last_action_kind = "tap"
+        st_ood.last_tap_label = "Save"
+        sc_ood_2 = p3.rank_scores({"candidates": cands, "step": 3}, st_ood, nodes_save, lambda cs: {"node": [1.5], "fixed": [p3.NEG] * 7}, 15, "markor")
+        self.assertEqual(sc_ood_2[0], 1.5)
+        self.assertNotEqual(st_ood.coverage[-1].get("stop"), "commit")
+
+        # 2. Step 1 in-distribution score (-2.0) propagates -> same-sig Save tap is suppressed.
+        st_same = p3.PolicyState()
+        st_same.sigs = ["S1"]
+        st_same.typed_any = True
+        p3.rank_scores({"candidates": cands, "step": 2}, st_same, nodes_save, lambda cs: {"node": [-2.0], "fixed": [p3.NEG] * 7}, 15, "markor")
+        self.assertEqual(st_same.last_max_node_score, -2.0)
+
+        st_same.sigs.append("S1")  # unchanged sig: Save button had no effect (e.g. in-place editor/subdialog)
+        st_same.last_action_kind = "tap"
+        st_same.last_tap_label = "Save"
+        sc_same_2 = p3.rank_scores({"candidates": cands, "step": 3}, st_same, nodes_save, lambda cs: {"node": [1.5], "fixed": [p3.NEG] * 7}, 15, "markor")
+        self.assertEqual(sc_same_2[0], 1.5)
+        self.assertNotEqual(st_same.coverage[-1].get("stop"), "commit")
+
+        # 3. Step 1 in-distribution score (-2.0) + changed sig onto list with Search EditText -> commit=1e9 passes!
+        st_list = p3.PolicyState()
+        st_list.sigs = ["S1"]
+        st_list.typed_any = True
+        p3.rank_scores({"candidates": cands, "step": 2}, st_list, nodes_save, lambda cs: {"node": [-2.0], "fixed": [p3.NEG] * 7}, 15, "markor")
+        self.assertEqual(st_list.last_max_node_score, -2.0)
+
+        st_list.sigs.append("S_LIST")
+        st_list.last_action_kind = "tap"
+        st_list.last_tap_label = "Save"
+        nodes_search_list = {"i0": {"node_text": "Search notes", "scrollable": False, "tap_ok": True, "editable": True}}
+        sc_list_2 = p3.rank_scores({"candidates": cands, "step": 3}, st_list, nodes_search_list, lambda cs: {"node": [1.5], "fixed": [p3.NEG] * 7}, 15, "markor")
+        self.assertEqual(sc_list_2[1], 1e9)
+        self.assertEqual(st_list.coverage[-1]["stop"], "commit")
+        self.assertIsNone(st_list.last_max_node_score)
+
+    def test_early_non_ranker_tiers_clear_last_max_node_score(self):
+        cands = [{"kind": "node", "ref": "i0"}, {"kind": "open_app", "id": "open_app"}, {"kind": "finish", "id": "finish"}]
+        nodes = {"i0": {"node_text": "Item", "scrollable": False, "tap_ok": True}}
+        ranker = lambda cs: {"node": [1.0], "fixed": [p3.NEG] * 7}
+
+        # obs_invalid, cap, stuck finish, open_app, empty_tree (relaunch + finish) all clear last_max_node_score.
+        cases = [
+            dict(step=2, sigs=["S1", "S2"], obs_invalid=True, n_elements=1, app_goal="markor"),
+            dict(step=14, sigs=["S1", "S2"], obs_invalid=False, n_elements=1, app_goal="markor"),
+            dict(step=3, sigs=["S1", "S1", "S1"], obs_invalid=False, n_elements=1, app_goal="markor"),
+            dict(step=0, sigs=["S0"], obs_invalid=False, n_elements=1, app_goal="markor"),
+            dict(step=2, sigs=["S1", "S2"], obs_invalid=False, n_elements=0, app_goal="markor"),
+            dict(step=2, sigs=["S1", "S2"], obs_invalid=False, n_elements=0, app_goal=None),
+        ]
+        for kw in cases:
+            st = p3.PolicyState()
+            st.sigs = list(kw["sigs"])
+            st.last_max_node_score = -16.5
+            p3.rank_scores(
+                {"candidates": cands, "step": kw["step"]},
+                st,
+                nodes,
+                ranker,
+                15,
+                kw["app_goal"],
+                n_elements=kw["n_elements"],
+                obs_invalid=kw["obs_invalid"],
+            )
+            self.assertIsNone(st.last_max_node_score, msg=f"failed to clear for {kw}")
 
     def test_timed_rank_routes_stuck_confident_wrong_to_vlm(self):
         els = [_Elem(text="Stopwatch", bbox=[10, 10, 200, 100])]
