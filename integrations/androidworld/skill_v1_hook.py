@@ -67,6 +67,21 @@ def _node_low_confidence(scores, candidates, env=None, conf=None, margin=None):
     return top_p < conf or (top_p - runner_up) < margin
 
 
+def _node_ood(scores, candidates, threshold):
+    """True when the top node's RAW logit is below `threshold`.
+
+    mmbert's shift-invariant softmax subtracts the max logit, so a screen whose raw
+    logits are all very negative (out-of-distribution) still produces a "confident"
+    distribution (e.g. (-16.17, -18.25) -> ~0.9). That confident-looking pick then
+    taps a random control. The raw-logit floor catches this: node-only (fixed rows'
+    own scores can mask it), and a screen with no viable node is treated as OOD."""
+    node_scores = [float(s) for k, s in enumerate(scores)
+                   if candidates[k]["kind"] == "node" and float(s) > -1e29]
+    if not node_scores:
+        return True                       # no viable node -> OOD
+    return max(node_scores) < threshold
+
+
 def dialog_texts_from_forest(forest_ctx, rows):
     """Texts of a dialog window, or []. Rule (revised after the real SIM-dialog forest was only 2.2 KB, i.e. a lone dialog
     window, so 'differs from the main window' cannot work): a dialog is present iff a cancel-like AND a confirm-like

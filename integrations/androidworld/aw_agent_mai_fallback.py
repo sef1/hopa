@@ -245,6 +245,11 @@ class HopaAWAgentWithMaiFallback(p6.HopaAWAgentP6):
             return "off"
         return "trigger"
 
+    @staticmethod
+    def _ood_floor() -> float:
+        """Raw-logit floor: route to the VLM when the top node's raw logit is below this."""
+        return float(os.environ.get("HOPA_MAI_UI_OOD_FLOOR", "-10.0"))
+
     def _should_latch_sticky(self, req) -> bool:
         mode = self._sticky_vlm_mode()
         if mode == "off":
@@ -647,11 +652,17 @@ class HopaAWAgentWithMaiFallback(p6.HopaAWAgentP6):
         if fg.get("vetoed_commit"):
             return {"fallback": True, "fallback_reason": "form_unfilled"}
         # When mmbert cannot confidently distinguish any node (flat/thin node-only
-        # softmax), route to the VLM instead of executing its raw fixed-row pick.
-        if scores and max(scores) < 1e6 and p6.hook._node_low_confidence(
-            scores, req["candidates"],
-            conf=self.mai_config.confidence_threshold,
-            margin=self.mai_config.min_margin,
+        # softmax) OR its raw node logits are out-of-distribution (shift-invariant
+        # softmax masks all-negative logits), route to the VLM instead of executing its
+        # raw pick. max(scores) < 1e6 skips when a rule tier (skill_v0/form_guard/
+        # slider_rule/open_app) already owns the step.
+        if scores and max(scores) < 1e6 and (
+            p6.hook._node_low_confidence(
+                scores, req["candidates"],
+                conf=self.mai_config.confidence_threshold,
+                margin=self.mai_config.min_margin,
+            )
+            or p6.hook._node_ood(scores, req["candidates"], self._ood_floor())
         ):
             return {"fallback": True, "fallback_reason": "low_confidence"}
         return scores

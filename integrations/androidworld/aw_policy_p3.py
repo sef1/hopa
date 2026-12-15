@@ -43,6 +43,13 @@ def _is_picker_or_subdialog_ok(st, nodes):
     return False
 
 
+def _form_still_open(nodes):
+    """True when an editable field is still on screen: the commit tap did not actually
+    close the form, so the commit finish would be a false positive (e.g. an OOD mmbert
+    tap on a Save-like control that did not navigate away)."""
+    return any(info.get("editable") for info in (nodes or {}).values())
+
+
 class PolicyState:
     def __init__(self):
         self.sigs, self.scrolled_on, self.typed_any, self.last_tap_label, self.coverage = [], set(), False, "", []
@@ -73,7 +80,9 @@ def rank_scores(req, st, nodes, ranker, max_steps, app_goal, n_elements=None, ob
         and st.last_action_kind == "tap"
         and bool(COMMIT.match(st.last_tap_label or ""))
         and not _is_picker_or_subdialog_ok(st, nodes)
-    )  # p2: the LAST action must be the commit tap (never a picker/sub-dialog OK)
+        and not _form_still_open(nodes)
+    )  # p2: the LAST action must be the commit tap (never a picker/sub-dialog OK),
+       # and the form must have actually closed (no editable field still on screen)
     if obs_invalid:  # observation not consistent with the foreground after the wait cap: never let the scorer act on it
         st.coverage[-1]["stop"] = "observation_invalid"; st.coverage[-1]["infra_failure"] = True
         setk("finish", val=1e10); return scores

@@ -510,7 +510,8 @@ class HopaAWAgent(base_agent.EnvironmentInteractingAgent):
             i = int(c["ref"][1:]); e = self.dev.els[i]
             out[c["ref"]] = dict(node_text=node_text({"text": e.text, "content_description": e.content_description,
                 "hint_text": e.hint_text, "tooltip_text": e.tooltip, "resource_id": e.resource_id}), scrollable=bool(e.is_scrollable),
-                tap_ok=(True if self.dev.CAND_MODE != "raw" else bool(e.is_clickable or e.is_long_clickable or e.is_editable)))
+                tap_ok=(True if self.dev.CAND_MODE != "raw" else bool(e.is_clickable or e.is_long_clickable or e.is_editable)),
+                editable=bool(e.is_editable))
         return out
     def _rank(self, req):
         nodes = self._nodes(req); goal = req["goal"]

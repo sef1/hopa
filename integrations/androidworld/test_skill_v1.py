@@ -313,6 +313,17 @@ class Hook(unittest.TestCase):
         sc = [s.NEG, s.NEG, -2.0, -17.0]                     # fixed row dominates, no node survives
         self.assertTrue(h._node_low_confidence(sc, c, {}))
 
+    def test_node_ood_catches_all_negative_logits(self):
+        # Raw node logits all very negative: the shift-invariant softmax looks
+        # confident (max subtracted), but node-only max is below the floor -> OOD.
+        c = [dict(kind="node", ref="i0"), dict(kind="node", ref="i1"),
+             dict(kind="scroll", id="scroll:down"), dict(kind="back", id="back")]
+        sc = [-16.0, -18.25, -2.0, -17.0]           # node max -16.0; fixed row -2.0 masks it
+        self.assertTrue(h._node_ood(sc, c, -10.0))
+        self.assertFalse(h._node_ood(sc, c, -20.0))        # floor lower than node max
+        self.assertFalse(h._node_ood([1.0, -18.25, -2.0, -17.0], c, -10.0))  # healthy top node
+        self.assertTrue(h._node_ood([s.NEG, s.NEG, -2.0, -17.0], c, -10.0))  # no viable node
+
     def test_low_confidence_reads_env_threshold(self):
         sc = [-15.0, -15.1, -15.2, -15.3]          # top_p ~0.29
         self.assertTrue(h._low_confidence(sc, {}))  # default 0.30 -> low confidence
