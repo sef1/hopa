@@ -37,6 +37,7 @@ object MaiUiOutputParser {
         """(["']coordinate["']\s*:\s*\[[^\]]*\])\s*,\s*""" +
             """["']coordinate["']\s*:\s*(\[[^\]]*\])""",
     )
+
     // Q8_0 occasionally writes a stray quote+space before the "arguments" key.
     private val STRAY_ARGS_QUOTE = Regex("""["']\s+(["'][Aa]rguments["'])""")
 
@@ -146,7 +147,7 @@ object MaiUiOutputParser {
         if (payload.isBlank()) return null
         val cleaned = payload
             .let { STRAY_ARGS_QUOTE.replace(it, "$1") }
-            .let { TRAILING_SLASH_COMMENT.replace(it, "") }
+            .let(::stripTrailingSlashComment)
             .trim()
         val direct = runCatching { HopaJson.element.parseToJsonElement(cleaned) as? JsonObject }.getOrNull()
         if (direct != null) return direct
@@ -188,6 +189,34 @@ object MaiUiOutputParser {
             if (obj != null) return obj
         }
         return null
+    }
+
+    private fun stripTrailingSlashComment(input: String): String {
+        val match = TRAILING_SLASH_COMMENT.find(input) ?: return input
+        val slashIdx = input.indexOf("//", startIndex = match.range.first)
+        if (slashIdx < 0) return input
+        var quote: Char? = null
+        var escaped = false
+        for (i in 0 until slashIdx) {
+            val ch = input[i]
+            if (escaped) {
+                escaped = false
+                continue
+            }
+            if (ch == '\\' && quote != null) {
+                escaped = true
+                continue
+            }
+            if (ch == '"' || ch == '\'') {
+                quote = when (quote) {
+                    null -> ch
+                    ch -> null
+                    else -> quote
+                }
+            }
+        }
+        // Only strip when `//` is outside any quoted string literal.
+        return if (quote == null) input.removeRange(match.range) else input
     }
 
     private fun extractArgumentsObject(

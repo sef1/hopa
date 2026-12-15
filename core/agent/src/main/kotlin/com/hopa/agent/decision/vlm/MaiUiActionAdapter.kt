@@ -87,7 +87,13 @@ object MaiUiActionAdapter {
             }
 
             MaiUiActionType.TYPE -> {
-                val hopaAction = Action(kind = ActionKind.UI_TYPE.wire, text = action.text.orEmpty())
+                val px = action.coordinate?.let { CoordinateMapper.toPixels(it, geometry) }
+                val hopaAction = Action(
+                    kind = ActionKind.UI_TYPE.wire,
+                    text = action.text.orEmpty(),
+                    x = px?.x,
+                    y = px?.y,
+                )
                 maybeGate(
                     hopaAction,
                     action,

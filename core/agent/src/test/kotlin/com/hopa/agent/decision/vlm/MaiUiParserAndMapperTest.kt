@@ -7,6 +7,7 @@ import com.hopa.contracts.wire.ActionKind
 import com.hopa.contracts.wire.ScreenSize
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
+import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 
@@ -281,5 +282,86 @@ class MaiUiParserAndMapperTest {
             assertEquals(swipeDx.compareTo(0), scrollDx.compareTo(0), "dx sign for $fingerDir")
             assertEquals(swipeDy.compareTo(0), scrollDy.compareTo(0), "dy sign for $fingerDir")
         }
+    }
+
+    @Test
+    fun repairs_q8_stray_arguments_quote_and_trailing_slash_comments() {
+        // STRAY_ARGS_QUOTE: `" "arguments"` before the arguments object.
+        val strayArgs = "<tool_call>{\"name\":\"mobile_use\", \" \"arguments\":" +
+            "{\"action\":\"click\",\"coordinate\":[250,500]}}</tool_call>"
+        val parsedStray = MaiUiOutputParser.parse(strayArgs)
+        assertEquals(MaiUiActionType.CLICK, parsedStray.action.action)
+        assertEquals(NormalizedPoint(250, 500), parsedStray.action.coordinate)
+
+        // TRAILING_SLASH_COMMENT: trailing `}}//}` stripped cleanly.
+        val trailingSlash = "<tool_call>{\"name\":\"mobile_use\",\"arguments\":" +
+            "{\"action\":\"type\",\"text\":\"hello\"}}//}</tool_call>"
+        val parsedSlash = MaiUiOutputParser.parse(trailingSlash)
+        assertEquals(MaiUiActionType.TYPE, parsedSlash.action.action)
+        assertEquals("hello", parsedSlash.action.text)
+
+        // A legitimate `//` URL inside `text` is preserved.
+        val urlInsideText = "<tool_call>{\"name\":\"mobile_use\",\"arguments\":" +
+            "{\"action\":\"type\",\"text\":\"https://example.com/a\"}}</tool_call>"
+        val parsedUrl = MaiUiOutputParser.parse(urlInsideText)
+        assertEquals(MaiUiActionType.TYPE, parsedUrl.action.action)
+        assertEquals("https://example.com/a", parsedUrl.action.text)
+
+        // `} // bar` inside `text` is preserved, even when a real trailing `//}` follows outside.
+        val braceSlashInsideText = "<tool_call>{\"name\":\"mobile_use\",\"arguments\":" +
+            "{\"action\":\"type\",\"text\":\"foo} // bar\"}}</tool_call>"
+        val parsedBraceSlash = MaiUiOutputParser.parse(braceSlashInsideText)
+        assertEquals(MaiUiActionType.TYPE, parsedBraceSlash.action.action)
+        assertEquals("foo} // bar", parsedBraceSlash.action.text)
+
+        val braceSlashAndTrailing = "<tool_call>{\"name\":\"mobile_use\",\"arguments\":" +
+            "{\"action\":\"type\",\"text\":\"foo} // bar\"}} //}</tool_call>"
+        val parsedBraceAndTrailing = MaiUiOutputParser.parse(braceSlashAndTrailing)
+        assertEquals(MaiUiActionType.TYPE, parsedBraceAndTrailing.action.action)
+        assertEquals("foo} // bar", parsedBraceAndTrailing.action.text)
+
+        // Single-quoted malformed JSON + trailing `//}` is repaired and sets repaired == true.
+        val singleQuoteWithTrailingSlash = "<tool_call>{'name':'mobile_use','arguments':" +
+            "{'action':'type','text':'hello'}}//}</tool_call>"
+        val parsedSingleSlash = MaiUiOutputParser.parse(singleQuoteWithTrailingSlash)
+        assertTrue(parsedSingleSlash.repaired)
+        assertEquals(MaiUiActionType.TYPE, parsedSingleSlash.action.action)
+        assertEquals("hello", parsedSingleSlash.action.text)
+    }
+
+    @Test
+    fun type_preserves_optional_coordinate_and_maps_pixels() {
+        val geometry = DisplayGeometry(width = 1000, height = 2000)
+
+        val withoutCoord = MaiUiActionAdapter.toDecision(
+            MaiUiParsedResponse(
+                thinking = "type query",
+                action = MaiUiAction(action = MaiUiActionType.TYPE, text = "pixel 9"),
+            ),
+            geometry,
+        )
+        val actNoCoord = (withoutCoord.decision as Decision.Act).action
+        assertEquals(ActionKind.UI_TYPE.wire, actNoCoord.kind)
+        assertEquals("pixel 9", actNoCoord.text)
+        assertNull(actNoCoord.x)
+        assertNull(actNoCoord.y)
+
+        val withCoord = MaiUiActionAdapter.toDecision(
+            MaiUiParsedResponse(
+                thinking = "type into search box",
+                action = MaiUiAction(
+                    action = MaiUiActionType.TYPE,
+                    coordinate = NormalizedPoint(500, 250),
+                    text = "pixel 9",
+                ),
+            ),
+            geometry,
+        )
+        val actWithCoord = (withCoord.decision as Decision.Act).action
+        assertEquals(ActionKind.UI_TYPE.wire, actWithCoord.kind)
+        assertEquals("pixel 9", actWithCoord.text)
+        // NormalizedPoint(500, 250) on 1000x2000 -> (500 / 999 * 999 = 500, 250 / 999 * 1999 = 500)
+        assertEquals(500, actWithCoord.x)
+        assertEquals(500, actWithCoord.y)
     }
 }
