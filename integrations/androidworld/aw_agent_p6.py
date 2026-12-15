@@ -8,6 +8,7 @@ import p4_set_toggle as st
 import skill_v1_hook as hook
 import skill_v1 as v1
 import form_guard
+from app_skills import controller as app_skills
 from aw_policy_p3 import NEG
 from p4_context import ForestCtx
 
@@ -15,15 +16,23 @@ from p4_context import ForestCtx
 class HopaAWAgentP6(p5.HopaAWAgentP5):
     def step(self, goal):
         self.tracker = v1.Tracker()
+        self._app_skills = app_skills.AppSkills() if app_skills.enabled() else None
+        proof = app_skills.MarkorProof(goal, getattr(self, 'markor_note_reader', None)) if self._app_skills else None
         if not hook.enabled():
-            return super().step(goal)
-        import goal_rules
-        orig = goal_rules.app_for_goal
-        goal_rules.app_for_goal = v1.with_hint(orig, getattr(goal_rules, '_vocab', None))   # controller column only
-        try:
-            return super().step(goal)
-        finally:
-            goal_rules.app_for_goal = orig
+            result = super().step(goal)
+        else:
+            import goal_rules
+            orig = goal_rules.app_for_goal
+            goal_rules.app_for_goal = v1.with_hint(orig, getattr(goal_rules, '_vocab', None))
+            try:
+                result = super().step(goal)
+            finally:
+                goal_rules.app_for_goal = orig
+        if proof is not None:
+            verdict = proof.finish()
+            if verdict is not None:
+                result.data['markor_verification'] = verdict
+        return result
 
     def _rank(self, req):
         if os.environ.get('HOPA_SKILLS_ALL_OFF') == '1':
@@ -32,7 +41,22 @@ class HopaAWAgentP6(p5.HopaAWAgentP5):
             if self.rank_log:
                 self.rank_log[-1]['skills'] = 'all_off'
             return scores
-        scores = super()._rank(req)                              # + skill_v0
+        skills = getattr(self, '_app_skills', None)
+        if skills is not None:
+            latest = self.dev.empty_retries[-1] if self.dev.empty_retries else {}
+            app_rows = app_skills.rows_from_elements(self.dev.els)
+            app_fg = self.dev.foreground()
+            fresh = latest.get('complete') and latest.get('fg_match') is True
+            before_allow_commit = getattr(self, 'allow_commit', True)
+            if skills.suppress_commit(req['goal'], app_rows, app_fg, self.dev.last_tap,
+                                      self.dev.prior, fresh=fresh):
+                self.allow_commit = False
+            try:
+                scores = super()._rank(req)
+            finally:
+                self.allow_commit = before_allow_commit
+        else:
+            scores = super()._rank(req)                          # + skill_v0
         forest = getattr(self.dev, 'last_forest', None)
         forest_ctx = ForestCtx(forest) if forest is not None else None
         nodes = self._nodes(req)
@@ -139,4 +163,22 @@ class HopaAWAgentP6(p5.HopaAWAgentP5):
                     # even when mmbert's tap_ok gate would have left it NEG.
                     self.dev.slider_target = {"ref": ref, "level": _lvl}
                     scores[sk] = max(scores[sk], 1e6)
+        if skills is not None:
+            scores, app_dec = skills.rank(
+                goal=req['goal'], step=req['step'], candidates=req['candidates'], scores=scores,
+                rows=app_rows, foreground=app_fg, prior=self.dev.prior, fresh=fresh,
+                settled_no_effect=(latest.get('guard') or {}).get('verdict') == 'no_effect',
+            )
+            if self.state.coverage:
+                self.state.coverage[-1]['app_skills'] = app_dec
         return scores
+
+    def _text(self, goal, ref):
+        skills = getattr(self, '_app_skills', None)
+        if skills is not None:
+            proposed = skills.text(ref)
+            if proposed is not None:
+                self.used.add(proposed)
+                self.state.typed_any = True
+                return proposed
+        return super()._text(goal, ref)

@@ -283,6 +283,9 @@ class HopaAWAgentWithMaiFallback(p6.HopaAWAgentP6):
         return res
 
     def _text(self, goal: str, ref: str):
+        skills = getattr(self, '_app_skills', None)
+        if skills is not None and ref in skills.offer:
+            return super()._text(goal, ref)
         if skill_v1.goal_verb(goal) == "delete":
             self.unsupported.append(dict(kind="text", ref=ref, label="delete_goal_no_type"))
             return None
@@ -512,7 +515,7 @@ class HopaAWAgentWithMaiFallback(p6.HopaAWAgentP6):
             return scores
         # If the form guard vetoed a commit control (editable fields still
         # unfilled), fall back to the VLM so it can locate and fill the field.
-        if fg.get("vetoed_commit"):
+        if fg.get("vetoed_commit") and not (getattr(self, "_app_skills", None) and self._app_skills.offer):
             return {"fallback": True, "fallback_reason": "form_unfilled"}
         # When mmbert cannot confidently distinguish any node (flat/thin node-only
         # softmax), route to the VLM instead of executing its raw fixed-row pick.
@@ -538,6 +541,7 @@ class HopaAWAgentWithMaiFallback(p6.HopaAWAgentP6):
         # app hint patch. HopaAWAgentP6.step() normally does this; we override
         # step(), so replicate it here.
         self.tracker = p6.v1.Tracker()
+        self._app_skills = p6.app_skills.AppSkills() if p6.app_skills.enabled() else None
         if p6.hook.enabled():
             orig = goal_rules.app_for_goal
             try:
@@ -560,6 +564,8 @@ class HopaAWAgentWithMaiFallback(p6.HopaAWAgentP6):
         self._last_step_was_vlm = False
         self._ensure_clipboard(goal)
 
+        proof = (p6.app_skills.MarkorProof(goal, getattr(self, 'markor_note_reader', None))
+                 if self._app_skills else None)
         r = hopa_rpc.run(
             self.bin,
             goal,
@@ -575,6 +581,7 @@ class HopaAWAgentWithMaiFallback(p6.HopaAWAgentP6):
             confidence_threshold=self.mai_config.confidence_threshold,
             min_margin=self.mai_config.min_margin,
         )
+        verdict = proof.finish() if proof is not None else None
         # Forward the final answer into the env's interaction_cache: AndroidWorld's
         # information-retrieval / QA graders read env.interaction_cache, which is only
         # set by execute_action(JSONAction(action_type="answer", text=...)).
@@ -603,5 +610,6 @@ class HopaAWAgentWithMaiFallback(p6.HopaAWAgentP6):
                 "events": r["events"],
                 "rc": r["rc"],
                 "telemetry": self.telemetry_logger.records,
+                **({"markor_verification": verdict} if verdict is not None else {}),
             },
         )
