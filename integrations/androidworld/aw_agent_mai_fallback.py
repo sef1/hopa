@@ -509,6 +509,22 @@ class HopaAWAgentWithMaiFallback(p6.HopaAWAgentP6):
         return cats
 
     @staticmethod
+    def _dropdown_label_blob(els: Any, visible_blob: str) -> str:
+        """Return text of visible dropdown/spinner selectors, falling back to `visible_blob`."""
+        selector_texts: list[str] = []
+        is_dd = getattr(form_guard, "is_dropdown_field", None)
+        if callable(is_dd):
+            for e in (els or ()):
+                vis = (e.get("visible", True) is not False) if isinstance(e, dict) else (getattr(e, "is_visible", True) is not False)
+                if not vis or not is_dd(e):
+                    continue
+                for attr in ("text", "content_description"):
+                    val = e.get(attr) if isinstance(e, dict) else getattr(e, attr, None)
+                    if val and str(val).strip():
+                        selector_texts.append(str(val).strip().lower())
+        return " | ".join(selector_texts) if selector_texts else visible_blob
+
+    @staticmethod
     def _visible_text_blob(els: Any) -> str:
         visible_texts: list[str] = []
         for e in (els or ()):
@@ -615,13 +631,23 @@ class HopaAWAgentWithMaiFallback(p6.HopaAWAgentP6):
                 if isinstance(a, dict) and a.get("action_type") == "input_text" and a.get("text")
             }
             pending_sel: list[str] = []
-            for cat in self._extracted_category_values(extracted):
-                if not is_value_used(cat, tapped_labels) and not is_value_used(cat, typed_used):
-                    pending_sel.append(cat)
             visible_blob = self._visible_text_blob(els)
+            label_blob = self._dropdown_label_blob(els, visible_blob)
+            pending_cats = [
+                cat for cat in self._extracted_category_values(extracted)
+                if not is_value_used(cat, tapped_labels) and not is_value_used(cat, typed_used)
+            ]
+            for cat in pending_cats:
+                if not re.search(rf"\b{re.escape(cat.lower())}\b", visible_blob):
+                    focus_hints.append(
+                        f"Category '{cat}' is NOT selected yet (not visible on screen — tap the "
+                        f"current category chip to open the list, select '{cat}', and only then tap Save)."
+                    )
+                    break
+                pending_sel.append(cat)
             for lk in ("phone_label", "label", "type"):
                 lv = str(extracted.get(lk) or "").strip()
-                if lv and not re.search(rf"\b{re.escape(lv.lower())}\b", visible_blob):
+                if lv and not re.search(rf"\b{re.escape(lv.lower())}\b", label_blob):
                     pending_sel.append(lv)
             if pending_sel:
                 focus_hints.append(f"Pending selection: tap/select '{pending_sel[0]}' before saving or finishing.")
@@ -1102,29 +1128,22 @@ class HopaAWAgentWithMaiFallback(p6.HopaAWAgentP6):
         ):
             return False
         els = getattr(self.dev, "els", None) or ()
-        visible_texts = []
-        for e in els:
-            if getattr(e, "is_visible", True) is False:
-                continue
-            for attr in ("text", "content_description", "hint_text"):
-                val = getattr(e, attr, None)
-                if val and str(val).strip():
-                    visible_texts.append(str(val).strip().lower())
-        visible_blob = " | ".join(visible_texts)
+        visible_blob = self._visible_text_blob(els)
+        label_blob = self._dropdown_label_blob(els, visible_blob)
         satisfied_label_vals = set()
         if self._extracted_params:
             for lk in ("phone_label", "label", "type"):
                 lv = self._extracted_params.get(lk)
                 if lv and str(lv).strip():
                     lv_str = str(lv).strip()
-                    if not re.search(rf"\b{re.escape(lv_str.lower())}\b", visible_blob):
+                    if not re.search(rf"\b{re.escape(lv_str.lower())}\b", label_blob):
                         return False
                     satisfied_label_vals.add(lv_str)
         else:
             m_lbl = self._EXPLICIT_PHONE_LABEL_RE.search(goal or "")
             if m_lbl:
                 req_lbl = (m_lbl.group(1) or m_lbl.group(2) or "").strip().lower()
-                if req_lbl and not re.search(rf"\b{re.escape(req_lbl)}\b", visible_blob):
+                if req_lbl and not re.search(rf"\b{re.escape(req_lbl)}\b", label_blob):
                     return False
         if self.param_extractor is not None and self._extracted_params:
             run_id = getattr(self, "_current_run_id", "aw-ep-0")
@@ -1258,6 +1277,16 @@ class HopaAWAgentWithMaiFallback(p6.HopaAWAgentP6):
             if self._is_markor_delete_stalled(req["goal"], step_idx, skill, last_log):
                 return self._return_vlm_fallback("unresolved_action")
             if self._is_prepend_header_on_nonempty_editor(req["goal"]):
+                return self._return_vlm_fallback("unresolved_action")
+            if (
+                skill is not None
+                and skill.name == "markor"
+                and not self._form_guard_has_pending_fill(fg)
+                and self._is_in_skill_foreground(skill, req=req)
+                and getattr(self.state, "last_max_node_score", None) is not None
+                and float(self.state.last_max_node_score) < -15.0
+                and max(scores or [0.0]) < 1e6
+            ):
                 return self._return_vlm_fallback("unresolved_action")
         # Stuck (3 identical sigs / no_change) or 2-state A-B-A-B ping-pong oscillation
         # (signature alternation OR alternating Start <-> Pause tap labels even when live

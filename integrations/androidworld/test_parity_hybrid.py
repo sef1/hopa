@@ -969,10 +969,10 @@ class Phase1AppSkillHybridHooksTests(unittest.TestCase):
         agent_s._prepare_param_slots({"goal": goal_single, "step": 4, "candidates": cands})
         self.assertFalse(agent_s.allow_commit)
 
-        # VLM on form screen sees Pending selection hint for "Health Care".
+        # VLM on form screen sees strong Category NOT-selected hint when "Health Care" is off-screen.
         agent_s.dev.els = [_Elem(text="Coffee", hint="Name", editable=True), _Elem(text="SAVE")]
         agent_s._vlm_decide({"goal": goal_single, "step": 4, "reason": "unresolved_action", "screen_hash": "H1"})
-        self.assertIn("Pending selection: tap/select 'Health Care'", agent_s.vlm_client.calls[-1]["messages"][-1]["content"])
+        self.assertIn("Category 'Health Care' is NOT selected yet", agent_s.vlm_client.calls[-1]["messages"][-1]["content"])
 
         agent_s.dev.els = [_Elem(text="Coffee", editable=False)]
         agent_s.dev.prior_labels = {2: "Health Care", 3: "SAVE"}
@@ -1049,6 +1049,46 @@ class Phase1AppSkillHybridHooksTests(unittest.TestCase):
         del_msg = agent_del.vlm_client.calls[-1]["messages"][-1]["content"]
         self.assertIn("Important: tap ONLY the exact target 'q2a8_fancy_banana.mp3'", del_msg)
         self.assertIn("edited_q2a8_fancy_banana.mp3", del_msg)
+
+    def test_contacts_draft_requires_selected_dropdown_not_open_popup_and_markor_ood(self):
+        # 1. Open dropdown popup ("Work" option visible in list) while Spinner still says "Mobile"
+        # must NOT satisfy _is_negative_commit_draft_satisfied.
+        goal_c = "Create a new contact for Hugo Pereira, phone +13920741751, label Work. Do not save."
+        fn = _Elem(text="Hugo", hint="First name", editable=True)
+        spinner_mobile = _Elem(text="Mobile", hint="Mobile Phone Label", cls="android.widget.Spinner", editable=True)
+        popup_work = _Elem(text="Work", cls="android.widget.TextView", editable=False)
+        agent_dd = _make_stub_agent(
+            [fn, spinner_mobile, popup_work],
+            goal_c,
+            ["S0", "S1"],
+            prior=[{"action_type": "input_text", "text": "Hugo"}],
+            param_extractor=_FakeParamExtractor({"first_name": "Hugo", "phone_label": "Work"}),
+        )
+        agent_dd.used = {"Hugo"}
+        self.assertFalse(agent_dd._is_negative_commit_draft_satisfied(goal_c, {"promote": {}}, step_idx=5))
+
+        # Once Spinner text updates to "Work", draft is satisfied cleanly.
+        spinner_work = _Elem(text="Work", hint="Mobile Phone Label", cls="android.widget.Spinner", editable=True)
+        agent_dd.dev.els = [fn, spinner_work]
+        self.assertTrue(agent_dd._is_negative_commit_draft_satisfied(goal_c, {"promote": {}}, step_idx=6))
+
+        # 2. Markor editor with OOD last_max_node_score (-16.17 < -15.0) and no pending fill routes to VLM.
+        goal_mk = "Create a new note in Markor named a.md with text: hello"
+        agent_mk = _make_stub_agent(
+            [_Elem(text="hello", editable=True), _Elem(text="Save", rid="net.gsantner.markor:id/action_save")],
+            goal_mk,
+            ["S0", "S1"],
+            param_extractor=_FakeParamExtractor({"filename": "a.md", "body": "hello"}),
+        )
+        agent_mk.dev.foreground = lambda: "net.gsantner.markor"
+        agent_mk.state.last_max_node_score = -16.17
+        agent_mk._rank = lambda req: [-16.17, -18.2, -19.0] + [-19.5] * 8
+        agent_mk.rank_log.append({"form_guard": {"promote": {}}, "skill_v0": {}, "skill_v1": {}})
+        res_mk = agent_mk._timed_rank({
+            "goal": goal_mk, "step": 5,
+            "candidates": [{"kind": "node", "ref": "i0"}, {"kind": "node", "ref": "i1"}, {"kind": "finish", "id": "finish"}],
+        })
+        self.assertEqual(res_mk, {"fallback": True, "fallback_reason": "unresolved_action"})
 
 
 if __name__ == "__main__":
