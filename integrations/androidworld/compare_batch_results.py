@@ -24,7 +24,7 @@ def load_results(paths_spec: str | Sequence[str]) -> List[Dict[str, Any]]:
     by_task: Dict[str, Dict[str, Any]] = {}
     order: List[str] = []
     for path in paths:
-        with open(path, "r", encoding="utf-8") as fh:
+        with open(path, "r", encoding="utf-8-sig") as fh:
             for lineno, raw in enumerate(fh, start=1):
                 line = raw.strip()
                 if not line:
