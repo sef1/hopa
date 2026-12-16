@@ -75,6 +75,7 @@ class ModelRuntimeLogger:
         tokens_per_sec: Optional[float] = None,
         fallback_triggered: bool = False,
         fallback_reason: Optional[str] = None,
+        extra_fields: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         payload_text = (
             redact_sensitive_text(
@@ -102,6 +103,8 @@ class ModelRuntimeLogger:
             "fallback_reason": fallback_reason,
             "model_response": payload_text,
         }
+        if extra_fields:
+            record.update(extra_fields)
         line = json.dumps(record, ensure_ascii=False)
         with self._lock:
             self.records.append(record)
@@ -128,6 +131,7 @@ class ModelRuntimeLogger:
         extract_metrics: Optional[Callable[[Any], Dict[str, Any]]] = None,
         fallback_triggered: bool = False,
         fallback_reason: Optional[str] = None,
+        extra_fields: Optional[Dict[str, Any]] = None,
     ) -> Any:
         t0 = time.perf_counter()
         try:
@@ -144,6 +148,7 @@ class ModelRuntimeLogger:
                 model_response=f"ERROR: {type(exc).__name__}: {exc}",
                 fallback_triggered=fallback_triggered,
                 fallback_reason=fallback_reason,
+                extra_fields=extra_fields,
             )
             raise
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
@@ -164,6 +169,7 @@ class ModelRuntimeLogger:
             tokens_per_sec=metrics.get("tokens_per_sec"),
             fallback_triggered=fallback_triggered,
             fallback_reason=fallback_reason,
+            extra_fields=extra_fields,
         )
         return result
 

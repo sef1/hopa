@@ -192,6 +192,16 @@ graded from `env.interaction_cache`, not app state. The agent answers them throu
 Live result (13 IR tasks sampled): **5 pass / 8 fail (~38%)**. The plumbing is complete; the residual failures are the
 4-bit MAI-UI-2B reading/counting accuracy on multi-item screens (e.g. counting to-dos, comparing events), not routing.
 
+## App guides (benchmark-only)
+
+The MAI-UI-2B fallback can append a short playbook for the foreground app to the user context message. Guides live under `integrations/androidworld/app_guides/` as one `<package>.md` per Android package (the 20 tracked apps are listed in `test_app_guide_catalog.py`), with no YAML front matter. Only the current foreground app's verified guide is injected; launcher/system UI/permission dialogs hold the last app's guide.
+
+- Metadata: the first line must be `<!-- verified: <device>, <YYYY-MM-DD> -->`. Files starting with `<!-- verified: pending -->` are never injected; missing, pending, malformed or bad-date metadata loads as an empty string. Guide text must stay within `MAX_GUIDE_TOKENS` (120) and the catalog tests' word budget.
+- Verification procedure: on `AndroidWorldAvd`, walk the guide's steps and match every accessibility label/control name. Only then replace the leading comment with the device name and date (for example `<!-- verified: AndroidWorldAvd, 2026-12-20 -->`) and rerun `test_app_guide_catalog.py`, which requires verified guides to load non-empty. Keep guide text free of checker/harness terms.
+- A/B disable switch: `HOPA_APP_GUIDES=0` disables injection for a control run (unset or `1` keeps it enabled).
+- Caching: `app_guides.load_guide` caches per process with an LRU cache keyed by package and guide directory, so editing a guide file requires a process restart (or cache clear) to take effect.
+- Diagnostics: resolution errors print one `[app_guides] ...` line to stderr and fall back to no guide; each `fallback_vlm` telemetry record carries `app_guide_pkg` and `app_guide_tokens` (`0` when no guide was injected).
+
 ## Known limits
 
 - 68.1% is offline top-1 on one validation split. Live success on AndroidWorld is much lower; we have not yet run a broad set and will publish it with sample sizes.

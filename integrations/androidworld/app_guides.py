@@ -43,12 +43,9 @@ def package_from_activity(activity: str) -> str:
 
 
 @lru_cache(maxsize=1)
-def _pattern_packages() -> dict:
-    try:
-        from android_world.env import adb_utils
-        table = adb_utils._PATTERN_TO_ACTIVITY
-    except Exception:
-        return {}
+def _load_pattern_packages() -> dict:
+    from android_world.env import adb_utils
+    table = adb_utils._PATTERN_TO_ACTIVITY
     packages = {}
     for patterns, activity in table.items():
         pkg = package_from_activity(activity)
@@ -59,6 +56,16 @@ def _pattern_packages() -> dict:
             if key:
                 packages.setdefault(key, pkg)
     return packages
+
+
+def _pattern_packages() -> dict:
+    try:
+        return _load_pattern_packages()
+    except Exception:
+        return {}
+
+
+_pattern_packages.cache_clear = _load_pattern_packages.cache_clear
 
 
 def package_for_app_name(app_name: str) -> str:
@@ -89,7 +96,10 @@ def _trim_to_budget(text: str) -> str:
         lines.pop()
         while lines and not lines[-1].strip():
             lines.pop()
-    return "\n".join(lines).strip()
+    trimmed = "\n".join(lines).strip()
+    if not any(line.lstrip().startswith("- ") for line in trimmed.splitlines()):
+        return ""
+    return trimmed
 
 
 @lru_cache(maxsize=512)

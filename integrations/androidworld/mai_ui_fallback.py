@@ -16,6 +16,7 @@ import time
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
+import app_guides
 import skill_v1
 from runtime_logger import ModelRuntimeLogger
 
@@ -991,6 +992,7 @@ class MaiUiFallbackController:
         last_tap: Optional[str] = None,
         clipboard_text: str = "",
         app_guide: str = "",
+        app_guide_pkg: str = "",
     ) -> Dict[str, Any]:
         if step >= self.config.max_steps:
             return {
@@ -1029,6 +1031,8 @@ class MaiUiFallbackController:
                 top_k=self.config.top_k,
             )
 
+        guide_text = (app_guide or "").strip()
+        guide_tokens = app_guides.estimate_tokens(guide_text) if guide_text else 0
         if self.telemetry is not None:
             completion = self.telemetry.measure_call(
                 request_id=request_id,
@@ -1048,6 +1052,10 @@ class MaiUiFallbackController:
                 },
                 fallback_triggered=True,
                 fallback_reason=fallback_reason,
+                extra_fields={
+                    "app_guide_pkg": (app_guide_pkg or "").strip(),
+                    "app_guide_tokens": guide_tokens,
+                },
             )
         else:
             completion = _invoke()

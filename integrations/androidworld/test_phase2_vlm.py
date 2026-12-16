@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import base64
+import contextlib
 import io
 import json
 import os
@@ -121,6 +122,8 @@ def _make_stub_agent(els, goal, sigs, prior=None, last_tap="", vlm_replies=None,
     agent.allow_commit = True
     agent._clipboard_text = ""
     agent._clipboard_loaded = False
+    agent._last_app_guide = ""
+    agent._last_app_guide_pkg = ""
     agent._current_run_id = "test-p2"
     agent.state = p3.PolicyState()
     agent.state.allow_stuck_finish = False
@@ -405,7 +408,7 @@ class Phase2AppGuideInjectionTests(unittest.TestCase):
 
     def test_agent_vlm_decide_injects_guide_for_foreground_and_qa_stays_guide_free(self):
         agent = _make_stub_agent([], "Add expense in Pro Expense", ["S1"], vlm_replies=[self.WAIT_REPLY, "7"])
-        agent.dev.foreground = lambda: "com.arduia.expense/com.arduia.expense.ui.MainActivity"
+        agent.dev.foreground = lambda: "com.arduia.expense"
         with mock.patch("app_guides.load_guide", side_effect=lambda pkg, guides_dir=None: f"GUIDE[{pkg}]") as loader, \
                 mock.patch.dict(os.environ, {"HOPA_APP_GUIDES": "1"}, clear=False):
             agent._vlm_decide({"goal": "Add expense in Pro Expense", "step": 0, "reason": "low_confidence"})
@@ -500,13 +503,14 @@ class Phase2AppGuideInjectionTests(unittest.TestCase):
     def test_agent_guide_disabled_by_env_switch(self):
         agent = _make_stub_agent([], "Add expense in Pro Expense", ["S1"], vlm_replies=[self.WAIT_REPLY])
         agent.dev.foreground = lambda: "com.arduia.expense/.Main"
-        with mock.patch("app_guides.load_guide", side_effect=lambda pkg, guides_dir=None: f"GUIDE[{pkg}]"), \
+        with mock.patch("app_guides.load_guide", side_effect=lambda pkg, guides_dir=None: f"GUIDE[{pkg}]") as loader, \
                 mock.patch.dict(os.environ, {"HOPA_APP_GUIDES": "0"}, clear=False):
             agent._vlm_decide({"goal": "Add expense in Pro Expense", "step": 1, "reason": "low_confidence"})
+        loader.assert_not_called()
         ctx = agent.vlm_client.calls[0]["messages"][-1]["content"]
         self.assertNotIn("## App playbook", ctx)
         self.assertNotIn("GUIDE[", ctx)
-        self.assertEqual(getattr(agent, "_last_app_guide", ""), "")
+        self.assertEqual(agent._last_app_guide, "")
 
     def test_agent_guide_survives_foreground_read_error(self):
         agent = _make_stub_agent([], "Add expense in Pro Expense", ["S1"], vlm_replies=[self.WAIT_REPLY])
@@ -515,14 +519,106 @@ class Phase2AppGuideInjectionTests(unittest.TestCase):
             raise RuntimeError("foreground unavailable")
 
         agent.dev.foreground = _boom
+        err = io.StringIO()
         with mock.patch("app_guides.load_guide", side_effect=lambda pkg, guides_dir=None: f"GUIDE[{pkg}]"), \
-                mock.patch.dict(os.environ, {"HOPA_APP_GUIDES": "1"}, clear=False):
+                mock.patch.dict(os.environ, {"HOPA_APP_GUIDES": "1"}, clear=False), \
+                contextlib.redirect_stderr(err):
             res = agent._vlm_decide(
                 {"goal": "Add expense in Pro Expense", "step": 0, "reason": "low_confidence"}
             )
         self.assertFalse(res.get("stop"))
         ctx = agent.vlm_client.calls[0]["messages"][-1]["content"]
         self.assertIn("## App playbook\nGUIDE[com.arduia.expense]", ctx)
+        lines = [line for line in err.getvalue().splitlines() if line.strip()]
+        self.assertEqual(len(lines), 1)
+        self.assertIn("foreground", lines[0].lower())
+        self.assertIn("RuntimeError", lines[0])
+
+    def test_agent_guide_resolution_failure_logs_stderr_and_keeps_fallback(self):
+        agent = _make_stub_agent([], "Add expense in Pro Expense", ["S1"], vlm_replies=[self.WAIT_REPLY])
+        agent.dev.foreground = lambda: "com.arduia.expense"
+        err = io.StringIO()
+        with mock.patch("app_guides.guide_for_foreground", side_effect=RuntimeError("bad resolver")), \
+                mock.patch.dict(os.environ, {"HOPA_APP_GUIDES": "1"}, clear=False), \
+                contextlib.redirect_stderr(err):
+            res = agent._vlm_decide(
+                {"goal": "Add expense in Pro Expense", "step": 0, "reason": "low_confidence"}
+            )
+        self.assertFalse(res.get("stop"))
+        lines = [line for line in err.getvalue().splitlines() if line.strip()]
+        self.assertEqual(len(lines), 1)
+        self.assertIn("guide", lines[0].lower())
+        self.assertIn("RuntimeError", lines[0])
+        self.assertIn("bad resolver", lines[0])
+        ctx = agent.vlm_client.calls[0]["messages"][-1]["content"]
+        self.assertNotIn("## App playbook", ctx)
+
+    def test_agent_fallback_vlm_telemetry_records_guide_pkg_and_tokens(self):
+        agent = _make_stub_agent(
+            [], "Add expense in Pro Expense", ["S1"], vlm_replies=[self.WAIT_REPLY, self.WAIT_REPLY]
+        )
+        agent.telemetry_logger = amf.ModelRuntimeLogger()
+        agent.vlm_controller.telemetry = agent.telemetry_logger
+        agent.dev.foreground = lambda: "com.arduia.expense"
+        side_effect = lambda pkg, guides_dir=None: f"GUIDE[{pkg}]" if pkg == "com.arduia.expense" else ""
+        with mock.patch("app_guides.load_guide", side_effect=side_effect), \
+                mock.patch.dict(os.environ, {"HOPA_APP_GUIDES": "1"}, clear=False):
+            agent._vlm_decide({"goal": "Add expense in Pro Expense", "step": 0, "reason": "low_confidence"})
+            agent.dev.foreground = lambda: "com.unknown.realapp"
+            agent._vlm_decide({"goal": "Add expense in Pro Expense", "step": 1, "reason": "low_confidence"})
+        records = agent.telemetry_logger.records
+        self.assertEqual(len(records), 2)
+        self.assertEqual(records[0]["model_role"], "fallback_vlm")
+        self.assertEqual(records[0]["app_guide_pkg"], "com.arduia.expense")
+        self.assertEqual(records[0]["app_guide_tokens"], ag.estimate_tokens("GUIDE[com.arduia.expense]"))
+        self.assertEqual(records[1]["model_role"], "fallback_vlm")
+        self.assertEqual(records[1]["app_guide_pkg"], "com.unknown.realapp")
+        self.assertEqual(records[1]["app_guide_tokens"], 0)
+
+    def test_decide_threads_app_guide_pkg_to_telemetry(self):
+        vlm = _StubVlm([self.WAIT_REPLY])
+        logger = amf.ModelRuntimeLogger()
+        ctrl = MaiUiFallbackController(vlm, config=MaiUiConfig(), telemetry=logger)
+        ctrl.decide(
+            request_id="r1",
+            goal="Add expense",
+            step=0,
+            screenshot_bytes=b"\x89PNG\r\n\x1a\n",
+            screen_width=1080,
+            screen_height=2400,
+            screen_hash="h0",
+            app_guide=self.GUIDE,
+            app_guide_pkg="com.arduia.expense",
+        )
+        record = logger.records[-1]
+        self.assertEqual(record["model_role"], "fallback_vlm")
+        self.assertEqual(record["app_guide_pkg"], "com.arduia.expense")
+        self.assertEqual(record["app_guide_tokens"], ag.estimate_tokens(self.GUIDE))
+
+    def test_step_resets_app_guide_state_per_episode(self):
+        agent = _make_stub_agent(
+            [], "Add expense in Pro Expense", ["S1"],
+            env=types.SimpleNamespace(hide_automation_ui=lambda: None),
+        )
+        agent.telemetry_logger = amf.ModelRuntimeLogger()
+        agent._last_app_guide = "STALE_GUIDE"
+        agent._last_app_guide_pkg = "com.stale.pkg"
+        captured = {}
+
+        class _FakeDevice:
+            def __init__(self, env):
+                self.env = env
+
+        def fake_run(*args, **kwargs):
+            captured["guide"] = agent._last_app_guide
+            captured["pkg"] = agent._last_app_guide_pkg
+            return {"done": {}, "events": [], "rc": 0}
+
+        with mock.patch.object(amf, "AWDeviceWithScreenshot", _FakeDevice), \
+                mock.patch.object(amf.hopa_rpc, "run", side_effect=fake_run):
+            agent.step("Add expense in Pro Expense")
+
+        self.assertEqual(captured, {"guide": "", "pkg": ""})
 
 
 class Phase2PingPongAndClipboardTests(unittest.TestCase):

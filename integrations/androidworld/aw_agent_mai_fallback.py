@@ -54,6 +54,18 @@ def _is_ping_pong_taps(tap_trace: Any) -> bool:
     return labels[0] == labels[2] and labels[1] == labels[3] and labels[0] != labels[1]
 
 
+def _guide_diagnostic(label: str, exc: BaseException) -> None:
+    """Print one safe stderr line when guide resolution fails instead of going silent."""
+    detail = " ".join(str(exc).split())
+    if len(detail) > 200:
+        detail = detail[:197] + "..."
+    print(
+        f"[app_guides] {label} ({type(exc).__name__}): {detail}",
+        file=sys.stderr,
+        flush=True,
+    )
+
+
 def _read_device_clipboard(env: Any) -> str:
     """Safely read device clipboard via `adb_utils` without crashing when unavailable."""
     ctrl = getattr(env, "controller", None)
@@ -261,10 +273,12 @@ class HopaAWAgentWithMaiFallback(p6.HopaAWAgentP6):
         prior_actions_text = format_prior_actions(prior, last_tap=last_tap)
         clipboard_text = self._ensure_clipboard(goal)
         app_guide = ""
+        app_guide_pkg = ""
         if os.environ.get("HOPA_APP_GUIDES", "1").strip() != "0":
             try:
                 foreground = self.dev.foreground() or ""
-            except Exception:
+            except Exception as exc:
+                _guide_diagnostic("foreground read failed", exc)
                 foreground = ""
             try:
                 resolved, pkg = app_guides.guide_for_foreground(
@@ -274,9 +288,11 @@ class HopaAWAgentWithMaiFallback(p6.HopaAWAgentP6):
                     last_package=getattr(self, "_last_app_guide_pkg", ""),
                 )
                 app_guide = (resolved or "").strip()
+                app_guide_pkg = pkg or ""
                 self._last_app_guide = app_guide
-                self._last_app_guide_pkg = pkg or ""
-            except Exception:
+                self._last_app_guide_pkg = app_guide_pkg
+            except Exception as exc:
+                _guide_diagnostic("guide resolution failed", exc)
                 app_guide = ""
         # For read-only query goals, use a query-specific system prompt so the VLM emits
         # the "answer" action (which maps to Decision.Say -> done.answer) once the answer
@@ -298,6 +314,7 @@ class HopaAWAgentWithMaiFallback(p6.HopaAWAgentP6):
             last_tap=last_tap,
             clipboard_text=clipboard_text,
             app_guide=app_guide,
+            app_guide_pkg=app_guide_pkg,
         )
         if not res.get("stop"):
             act = res.get("action") or {}
