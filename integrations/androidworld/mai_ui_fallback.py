@@ -36,12 +36,35 @@ DESTRUCTIVE_KEYWORDS = (
 )
 
 
+def load_env_file(path: Optional[str] = None) -> None:
+    """Load KEY=VALUE lines from `integrations/androidworld/.env` if present.
+
+    Existing process env vars win, so a shell export overrides the file.
+    """
+    env_path = path or os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env")
+    if not os.path.isfile(env_path):
+        return
+    with open(env_path, encoding="utf-8") as fh:
+        for raw in fh:
+            line = raw.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            if line.startswith("export "):
+                line = line[len("export "):].strip()
+            key, value = line.split("=", 1)
+            key, value = key.strip(), value.strip()
+            if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+                value = value[1:-1]
+            os.environ.setdefault(key, value)
+
+
 @dataclass
 class MaiUiConfig:
     llm_gguf_path: str = ""
     mmproj_gguf_path: str = ""
     server_bin: str = ""
     openai_base_url: str = ""
+    openai_api_key: str = ""
     model_name: str = "MAI-UI-2B"
     quantization: str = "Q4_K_M"
     threads: int = 4
@@ -66,12 +89,14 @@ class MaiUiConfig:
 
     @classmethod
     def from_env(cls) -> "MaiUiConfig":
+        load_env_file()
         env = os.environ
         return cls(
             llm_gguf_path=env.get("HOPA_MAI_UI_LLM_GGUF", ""),
             mmproj_gguf_path=env.get("HOPA_MAI_UI_MMPROJ_GGUF", ""),
             server_bin=env.get("HOPA_MAI_UI_SERVER", ""),
             openai_base_url=env.get("HOPA_MAI_UI_OPENAI_URL", ""),
+            openai_api_key=env.get("HOPA_MAI_UI_API_KEY", ""),
             model_name=env.get("HOPA_MAI_UI_MODEL_NAME", "MAI-UI-2B"),
             quantization=env.get("HOPA_MAI_UI_QUANTIZATION", "Q4_K_M"),
             threads=int(env.get("HOPA_MAI_UI_THREADS", "4")),
@@ -246,6 +271,73 @@ def map_coordinates(
 
 _THINK_RE = re.compile(r"<think(?:ing)?>(.*?)</think(?:ing)?>", re.S | re.I)
 _CALL_RE = re.compile(r"<tool_call>(.*?)(?:</tool_call>|$)", re.S | re.I)
+_DSML_INVOKE_RE = re.compile(
+    r"<｜｜DSML｜｜\s*invoke\b[^>]*>(.*?)</｜｜DSML｜｜\s*invoke>", re.S
+)
+_DSML_INVOKE_NAME_RE = re.compile(r'name="([^"]+)"')
+_DSML_PARAM_RE = re.compile(
+    r"<｜｜DSML｜｜\s*parameter\s+name=\"([^\"]+)\"[^>]*>(.*?)</｜｜DSML｜｜\s*parameter>",
+    re.S,
+)
+
+
+def _dsml_payload(text: str) -> Optional[str]:
+    """Convert DeepSeek DSML tool-call markup into a MAI-UI JSON payload."""
+    m_invoke = _DSML_INVOKE_RE.search(text)
+    if not m_invoke:
+        return None
+    open_tag_start = text.rfind("<｜｜DSML｜｜", 0, m_invoke.start(1))
+    open_tag = text[open_tag_start:m_invoke.start(1)] if open_tag_start >= 0 else ""
+    m_name = _DSML_INVOKE_NAME_RE.search(open_tag)
+    invoke_name = m_name.group(1).strip().lower() if m_name else ""
+    params: Dict[str, str] = {}
+    for m_param in _DSML_PARAM_RE.finditer(m_invoke.group(1)):
+        params[m_param.group(1)] = m_param.group(2).strip()
+    nested_args: Optional[Dict[str, Any]] = None
+    for key in ("input", "arguments"):
+        raw = params.get(key)
+        if not raw:
+            continue
+        try:
+            candidate = json.loads(raw)
+        except Exception:
+            candidate = None
+        if isinstance(candidate, dict) and "action" in candidate:
+            nested_args = candidate
+            break
+    if nested_args is not None:
+        return json.dumps(nested_args, ensure_ascii=False)
+    if not params and invoke_name not in ("", "mobile_use"):
+        return json.dumps({"action": invoke_name}, ensure_ascii=False)
+    if not params:
+        return None
+    args: Dict[str, Any] = {}
+    if "action" in params:
+        args["action"] = params["action"].lower()
+    if "arguments" in params:
+        try:
+            parsed_args = json.loads(params["arguments"])
+        except Exception:
+            parsed_args = None
+        if isinstance(parsed_args, dict):
+            args.update(parsed_args)
+    generic = ("", "mobile_use", "tool_call", "thinking")
+    if "action" not in args and invoke_name not in generic:
+        # DeepSeek sometimes puts the action in the invoke name:
+        # <invoke name="open"><parameter name="text">Markor</parameter></invoke>
+        args = {k: v for k, v in params.items() if k not in ("arguments", "input")}
+        args["action"] = invoke_name
+    if "action" not in args:
+        # Parameters may name fields directly (e.g. action="click" text="...").
+        args = {k: v for k, v in params.items() if k not in ("arguments", "input")}
+        if "action" in args:
+            args["action"] = args["action"].lower()
+    if "action" not in args and set(args.keys()) == {"text"}:
+        # DeepSeek omitted the action entirely; the only usable hint is the text.
+        args["action"] = "open"
+    if "action" not in args:
+        return None
+    return json.dumps(args, ensure_ascii=False)
 _TRAILING_COMMA_RE = re.compile(r",\s*([}\]])")
 _UNQUOTED_KEY_RE = re.compile(r"([{,]\s*)([A-Za-z_][A-Za-z0-9_]*)\s*:")
 _SINGLE_KEY_RE = re.compile(r"([{,]\s*)'([^'\\]+)'\s*:")
@@ -301,7 +393,12 @@ def parse_mai_ui_output(raw_text: str) -> Dict[str, Any]:
         thinking = ""
 
     m_call = _CALL_RE.search(text)
-    if m_call:
+    dsml = _dsml_payload(text)
+    if dsml is not None:
+        payload = dsml
+        repaired = True
+        warnings.append("converted DeepSeek DSML tool call")
+    elif m_call:
         payload = m_call.group(1).strip()
         if "</tool_call>" not in text:
             repaired = True
@@ -341,13 +438,34 @@ def parse_mai_ui_output(raw_text: str) -> Dict[str, Any]:
             obj = None
 
     if isinstance(obj, dict):
-        args = obj.get("arguments", obj)
-        if isinstance(args, str):
-            args = json.loads(args)
-        if not isinstance(args, dict) or "action" not in args:
+        raw_args = obj.get("arguments", obj)
+        if isinstance(raw_args, str):
+            raw_args = json.loads(raw_args)
+        call_name = obj.get("name")
+        if (
+            isinstance(raw_args, dict)
+            and "action" not in raw_args
+            and isinstance(call_name, str)
+            and call_name.strip().lower() not in ("", "mobile_use", "tool_call", "thinking")
+        ):
+            # DeepSeek sometimes emits {"name": "open", "arguments": {"text": "Camera"}}.
+            action = dict(raw_args)
+            action["action"] = call_name.strip().lower()
+            repaired = True
+            warnings.append("used tool name as action")
+        elif (
+            isinstance(raw_args, dict)
+            and "action" not in raw_args
+            and set(raw_args.keys()) == {"text"}
+        ):
+            action = dict(raw_args)
+            action["action"] = "open"
+            repaired = True
+            warnings.append("inferred open action from text-only arguments")
+        elif not isinstance(raw_args, dict) or "action" not in raw_args:
             obj = None
         else:
-            action = dict(args)
+            action = dict(raw_args)
             if "arguments" not in obj:
                 repaired = True
                 warnings.append("parsed flat action object")

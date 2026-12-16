@@ -38,6 +38,15 @@ object MaiUiOutputParser {
             """["']coordinate["']\s*:\s*(\[[^\]]*\])""",
     )
 
+    // DeepSeek-style DSML tool calls when the model is the VLM backend.
+    private val DSML_INVOKE_BLOCK = Regex(
+        """<｜｜DSML｜｜\s*invoke\b([^>]*)>([\s\S]*?)</｜｜DSML｜｜\s*invoke>""",
+    )
+    private val DSML_PARAM_BLOCK = Regex(
+        """<｜｜DSML｜｜\s*parameter\s+name="([^"]+)"[^>]*>([\s\S]*?)</｜｜DSML｜｜\s*parameter>""",
+    )
+    private val NAME_ATTR = Regex("""name="([^"]+)"""")
+
     private val ACTION_REGEX = Regex("""["']?action["']?\s*[:=]\s*["']([a-zA-Z_]+)["']""")
     private val COORD_REGEX = Regex("""["']?coordinate["']?\s*[:=]\s*\[([^\]]+)\]""")
     private val START_COORD_REGEX = Regex("""["']?start_coordinate["']?\s*[:=]\s*\[([^\]]+)\]""")
@@ -62,7 +71,7 @@ object MaiUiOutputParser {
         var repaired = false
 
         val thinking = extractThinking(text)
-        val rawToolPayload = extractToolPayload(text)
+        val rawToolPayload = dsmlPayload(text, warnings) { repaired = true } ?: extractToolPayload(text)
         if (!text.contains("</tool_call>") && text.contains("<tool_call>")) {
             repaired = true
             warnings += "missing </tool_call> closing tag"
@@ -103,6 +112,59 @@ object MaiUiOutputParser {
         }
         UNCLOSED_THINK_BEFORE_CALL.find(text)?.let { return it.groupValues[1].trim() }
         return ""
+    }
+
+    private fun dsmlPayload(
+        text: String,
+        warnings: MutableList<String>,
+        markRepaired: () -> Unit,
+    ): String? {
+        val invoke = DSML_INVOKE_BLOCK.find(text) ?: return null
+        val invokeName = NAME_ATTR.find(invoke.groupValues[1])?.groupValues?.get(1)
+            ?.trim()?.lowercase().orEmpty()
+        val params = linkedMapOf<String, String>()
+        for (m in DSML_PARAM_BLOCK.findAll(invoke.groupValues[2])) {
+            params[m.groupValues[1]] = m.groupValues[2].trim()
+        }
+        // `input` / `arguments` often carry the JSON action payload as a string.
+        val nested = listOf("input", "arguments")
+            .mapNotNull { params[it] }
+            .mapNotNull { runCatching { HopaJson.element.parseToJsonElement(it) as? JsonObject }.getOrNull() }
+            .firstOrNull { it.containsKey("action") }
+        if (nested != null) {
+            warnings += "converted DeepSeek DSML tool call"
+            markRepaired()
+            return nested.toString()
+        }
+        val args = linkedMapOf<String, JsonElement>()
+        val rawArguments = params["arguments"]?.let {
+            runCatching { HopaJson.element.parseToJsonElement(it) as? JsonObject }.getOrNull()
+        }
+        if (rawArguments != null) {
+            for ((k, v) in rawArguments) args[k] = v
+        }
+        val actionParam = params["action"]?.lowercase()
+        if (actionParam != null) {
+            args["action"] = JsonPrimitive(actionParam)
+        }
+        for ((k, v) in params) {
+            if (k !in setOf("action", "arguments", "input")) args[k] = JsonPrimitive(v)
+        }
+        if ("action" !in args) {
+            val genericNames = setOf("", "mobile_use", "tool_call", "thinking")
+            if (invokeName !in genericNames && MaiUiActionType.fromWire(invokeName) != null) {
+                args["action"] = JsonPrimitive(invokeName)
+            } else if (args.keys == setOf("text")) {
+                // Model omitted the action; treat a bare app-name text as `open`.
+                args["action"] = JsonPrimitive("open")
+            } else {
+                return null
+            }
+        }
+        if (!args.containsKey("action")) return null
+        warnings += "converted DeepSeek DSML tool call"
+        markRepaired()
+        return JsonObject(args).toString()
     }
 
     private fun extractToolPayload(text: String): String {
@@ -167,14 +229,35 @@ object MaiUiOutputParser {
         warnings: MutableList<String>,
         markRepaired: () -> Unit,
     ): JsonObject? {
+        val callName = obj["name"]?.jsonPrimitive?.contentOrNull?.trim()?.lowercase()
+        fun withToolName(args: JsonObject): JsonObject {
+            if (args.containsKey("action")) return args
+            if (
+                callName != null &&
+                callName != "mobile_use" &&
+                callName != "tool_call" &&
+                MaiUiActionType.fromWire(callName) != null
+            ) {
+                warnings += "used tool name '$callName' as action"
+                markRepaired()
+                return JsonObject(args + ("action" to JsonPrimitive(callName)))
+            }
+            if (args.keys == setOf("text")) {
+                warnings += "inferred open action from text-only arguments"
+                markRepaired()
+                return JsonObject(args + ("action" to JsonPrimitive("open")))
+            }
+            return args
+        }
+
         val argsEl = obj["arguments"]
-        if (argsEl is JsonObject) return argsEl
+        if (argsEl is JsonObject) return withToolName(argsEl)
         if (argsEl is JsonPrimitive && argsEl.isString) {
             val inner = parseJsonObjectWithRepair(argsEl.content, warnings, markRepaired)
             if (inner != null) {
                 warnings += "unwrapped stringified arguments JSON"
                 markRepaired()
-                return inner
+                return withToolName(inner)
             }
         }
         if (obj.containsKey("action")) {

@@ -145,11 +145,21 @@ class MaiUiServerClient:
 
 
 class MaiUiOpenAiClient:
-    """Optional client for `llama-server` OpenAI-compatible multimodal endpoint."""
+    """Optional client for an OpenAI-compatible multimodal endpoint.
 
-    def __init__(self, base_url: str, model_name: str = "MAI-UI-2B", timeout_s: float = 60.0) -> None:
+    Works with a local `llama-server` (no key) or a hosted API (set `api_key`).
+    """
+
+    def __init__(
+        self,
+        base_url: str,
+        model_name: str = "MAI-UI-2B",
+        api_key: str = "",
+        timeout_s: float = 60.0,
+    ) -> None:
         self.base_url = base_url.rstrip("/")
         self.model_name = model_name
+        self.api_key = api_key.strip()
         self.timeout_s = timeout_s
 
     def complete(
@@ -187,10 +197,13 @@ class MaiUiOpenAiClient:
             "top_p": float(top_p),
             "top_k": int(top_k),
         }).encode("utf-8")
+        headers = {"Content-Type": "application/json"}
+        if self.api_key:
+            headers["Authorization"] = f"Bearer {self.api_key}"
         req = urllib.request.Request(
             f"{self.base_url}/chat/completions",
             data=payload,
-            headers={"Content-Type": "application/json"},
+            headers=headers,
             method="POST",
         )
         with urllib.request.urlopen(req, timeout=self.timeout_s) as resp:

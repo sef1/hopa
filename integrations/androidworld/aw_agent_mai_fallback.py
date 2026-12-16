@@ -154,6 +154,7 @@ class HopaAWAgentWithMaiFallback(p6.HopaAWAgentP6):
                 vlm_client = MaiUiOpenAiClient(
                     self.mai_config.openai_base_url,
                     model_name=self.mai_config.model_name,
+                    api_key=self.mai_config.openai_api_key,
                 )
             elif self.mai_config.server_bin and self.mai_config.llm_gguf_path and self.mai_config.mmproj_gguf_path:
                 vlm_client = MaiUiServerClient(

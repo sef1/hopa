@@ -9,6 +9,8 @@ AndroidWorld's task checker is only used to print the result after the run. It i
 """
 import argparse, os, signal, sys, time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from mai_ui_fallback import load_env_file
+load_env_file()
 from android_world import registry, suite_utils
 from android_world.env import env_launcher, adb_utils
 from aw_agent_p5 import make_setting_transport
