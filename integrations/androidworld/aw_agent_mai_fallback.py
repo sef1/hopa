@@ -10,6 +10,7 @@ from typing import Any, Optional
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import answer_forward
+import app_guides
 import aw_agent_p6 as p6
 import form_guard
 import goal_rules
@@ -205,6 +206,8 @@ class HopaAWAgentWithMaiFallback(p6.HopaAWAgentP6):
         self._tap_trace: list[tuple[str, str]] = []
         self._tap_trace_prior_len = 0
         self._last_step_was_vlm = False
+        self._last_app_guide = ""
+        self._last_app_guide_pkg = ""
 
     def _sync_tap_trace(self) -> list[tuple[str, str]]:
         if not hasattr(self, "_tap_trace"):
@@ -257,6 +260,24 @@ class HopaAWAgentWithMaiFallback(p6.HopaAWAgentP6):
         screen_text = format_a11y_tree(els, w, h)
         prior_actions_text = format_prior_actions(prior, last_tap=last_tap)
         clipboard_text = self._ensure_clipboard(goal)
+        app_guide = ""
+        if os.environ.get("HOPA_APP_GUIDES", "1").strip() != "0":
+            try:
+                foreground = self.dev.foreground() or ""
+            except Exception:
+                foreground = ""
+            try:
+                resolved, pkg = app_guides.guide_for_foreground(
+                    foreground,
+                    goal,
+                    last_guide=getattr(self, "_last_app_guide", ""),
+                    last_package=getattr(self, "_last_app_guide_pkg", ""),
+                )
+                app_guide = (resolved or "").strip()
+                self._last_app_guide = app_guide
+                self._last_app_guide_pkg = pkg or ""
+            except Exception:
+                app_guide = ""
         # For read-only query goals, use a query-specific system prompt so the VLM emits
         # the "answer" action (which maps to Decision.Say -> done.answer) once the answer
         # is visible, instead of tapping around or "terminate" (whose text is thinking prose).
@@ -276,6 +297,7 @@ class HopaAWAgentWithMaiFallback(p6.HopaAWAgentP6):
             prior_actions_text=prior_actions_text,
             last_tap=last_tap,
             clipboard_text=clipboard_text,
+            app_guide=app_guide,
         )
         if not res.get("stop"):
             act = res.get("action") or {}
@@ -559,6 +581,8 @@ class HopaAWAgentWithMaiFallback(p6.HopaAWAgentP6):
         self._tap_trace = []
         self._tap_trace_prior_len = 0
         self._last_step_was_vlm = False
+        self._last_app_guide = ""
+        self._last_app_guide_pkg = ""
         self._ensure_clipboard(goal)
 
         r = hopa_rpc.run(

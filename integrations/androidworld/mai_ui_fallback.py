@@ -929,6 +929,8 @@ class MaiUiFallbackController:
         prior_actions_text: str = "",
         fallback_reason: str = "",
         clipboard_text: str = "",
+        *,
+        app_guide: str = "",
     ) -> Tuple[List[Dict[str, str]], List[str]]:
         window = max(1, min(3, self.config.max_history_images))
         prior_imgs = window - 1
@@ -961,6 +963,9 @@ class MaiUiFallbackController:
             ctx_parts.append(f"Prior actions:\n{prior_actions_text}")
         if screen_text:
             ctx_parts.append(f"Visible UI elements (0-999 normalized):\n{screen_text}")
+        guide = (app_guide or "").strip()
+        if guide:
+            ctx_parts.append(f"## App playbook\n{guide}")
         if ctx_parts:
             messages.append({"role": "user", "content": "\n\n".join(ctx_parts)})
         return messages, images
@@ -985,6 +990,7 @@ class MaiUiFallbackController:
         prior_actions_text: str = "",
         last_tap: Optional[str] = None,
         clipboard_text: str = "",
+        app_guide: str = "",
     ) -> Dict[str, Any]:
         if step >= self.config.max_steps:
             return {
@@ -1010,6 +1016,7 @@ class MaiUiFallbackController:
             prior_actions_text=prior_text,
             fallback_reason=fallback_reason,
             clipboard_text=clipboard_text,
+            app_guide=app_guide,
         )
 
         def _invoke():

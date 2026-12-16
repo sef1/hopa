@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import base64
 import io
+import json
 import os
 import sys
 import types
@@ -11,6 +12,7 @@ from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
+import app_guides as ag
 import aw_agent_mai_fallback as amf
 import aw_policy_p3 as p3
 import form_guard
@@ -333,6 +335,194 @@ class Phase2ContextInjectionTests(unittest.TestCase):
         qa_msgs = agent.vlm_client.calls[1]["messages"]
         self.assertIn("Total: 15", qa_msgs[-1]["content"])
         self.assertIn("click(350,360) 'Expenses'", qa_msgs[-1]["content"])
+
+
+class Phase2AppGuideInjectionTests(unittest.TestCase):
+    GUIDE = "# Pro Expense\n\n- Tap + to add an expense."
+    WAIT_REPLY = '<thinking>wait</thinking><tool_call>{"name":"mobile_use","arguments":{"action":"wait"}}</tool_call>'
+
+    def test_build_messages_appends_guide_once_to_context_and_keeps_system_prompt(self):
+        ctrl = MaiUiFallbackController(_StubVlm([]), config=MaiUiConfig())
+        base_msgs, base_imgs = ctrl.build_messages("Add expense", "b64")
+        guided_msgs, guided_imgs = ctrl.build_messages(
+            "Add expense",
+            "b64",
+            screen_text="[i0] TextView: Add",
+            app_guide=f"  \n{self.GUIDE}\n  ",
+        )
+        self.assertEqual(guided_msgs[0]["content"], build_system_prompt())
+        self.assertEqual(guided_msgs[0], base_msgs[0])
+        self.assertNotIn("## App playbook", json.dumps(guided_msgs[0]))
+        self.assertEqual(guided_imgs, base_imgs)
+        ctx = guided_msgs[-1]["content"]
+        self.assertEqual(ctx.count("## App playbook"), 1)
+        self.assertIn("Visible UI elements (0-999 normalized):\n[i0] TextView: Add", ctx)
+        self.assertTrue(ctx.endswith("## App playbook\n" + self.GUIDE))
+        prior_text = "\n".join(m["content"] for m in guided_msgs[:-1])
+        self.assertNotIn("## App playbook", prior_text)
+        self.assertNotIn(self.GUIDE, prior_text)
+
+        empty_msgs, empty_imgs = ctrl.build_messages("Add expense", "b64", app_guide="   ")
+        self.assertEqual(empty_msgs, base_msgs)
+        self.assertEqual(empty_imgs, base_imgs)
+        self.assertNotIn("## App playbook", "\n".join(m["content"] for m in empty_msgs))
+
+    def test_decide_threads_app_guide_and_qa_call_stays_guide_free(self):
+        vlm = _StubVlm([
+            '<thinking>wait</thinking><tool_call>{"name":"mobile_use","arguments":{"action":"wait"}}</tool_call>',
+            "7",
+        ])
+        ctrl = MaiUiFallbackController(vlm, config=MaiUiConfig())
+        ctrl.decide(
+            request_id="r1",
+            goal="Add expense",
+            step=0,
+            screenshot_bytes=b"\x89PNG\r\n\x1a\n",
+            screen_width=1080,
+            screen_height=2400,
+            screen_hash="h0",
+            app_guide=self.GUIDE,
+        )
+        msgs = vlm.calls[0]["messages"]
+        self.assertEqual(msgs[0], {"role": "system", "content": build_system_prompt()})
+        self.assertNotIn("## App playbook", msgs[0]["content"])
+        ctx = msgs[-1]["content"]
+        self.assertEqual(ctx.count("## App playbook"), 1)
+        self.assertIn("## App playbook\n" + self.GUIDE, ctx)
+
+        ans = ctrl.answer_query(
+            "r1",
+            "How many expenses?",
+            b"\x89PNG\r\n\x1a\n",
+            qa_screen_text="[i0] (500,500) TextView: 7",
+        )
+        self.assertEqual(ans, "7")
+        qa_msgs = vlm.calls[1]["messages"]
+        self.assertEqual(qa_msgs[0], {"role": "system", "content": QA_SYSTEM_PROMPT})
+        for m in qa_msgs:
+            self.assertNotIn("## App playbook", m["content"])
+            self.assertNotIn(self.GUIDE, m["content"])
+
+    def test_agent_vlm_decide_injects_guide_for_foreground_and_qa_stays_guide_free(self):
+        agent = _make_stub_agent([], "Add expense in Pro Expense", ["S1"], vlm_replies=[self.WAIT_REPLY, "7"])
+        agent.dev.foreground = lambda: "com.arduia.expense/com.arduia.expense.ui.MainActivity"
+        with mock.patch("app_guides.load_guide", side_effect=lambda pkg, guides_dir=None: f"GUIDE[{pkg}]") as loader, \
+                mock.patch.dict(os.environ, {"HOPA_APP_GUIDES": "1"}, clear=False):
+            agent._vlm_decide({"goal": "Add expense in Pro Expense", "step": 0, "reason": "low_confidence"})
+        loader.assert_called_with("com.arduia.expense")
+        msgs = agent.vlm_client.calls[0]["messages"]
+        self.assertEqual(msgs[0], {"role": "system", "content": build_system_prompt()})
+        ctx = msgs[-1]["content"]
+        self.assertEqual(ctx.count("## App playbook"), 1)
+        self.assertIn("## App playbook\nGUIDE[com.arduia.expense]", ctx)
+        self.assertEqual(agent._last_app_guide, "GUIDE[com.arduia.expense]")
+        self.assertEqual(agent._last_app_guide_pkg, "com.arduia.expense")
+
+        with mock.patch.dict(os.environ, {"HOPA_APP_GUIDES": "1"}, clear=False):
+            qa = agent._qa_answer("Add expense in Pro Expense")
+        self.assertEqual(qa, "7")
+        qa_msgs = agent.vlm_client.calls[1]["messages"]
+        self.assertEqual(qa_msgs[0], {"role": "system", "content": QA_SYSTEM_PROMPT})
+        for m in qa_msgs:
+            self.assertNotIn("## App playbook", m["content"])
+            self.assertNotIn("GUIDE[", m["content"])
+
+    def test_agent_guide_holds_across_transient_packages(self):
+        for transient in sorted(ag.TRANSIENT_PACKAGES):
+            with self.subTest(transient=transient):
+                agent = _make_stub_agent(
+                    [], "Add expense in Pro Expense", ["S1"], vlm_replies=[self.WAIT_REPLY, self.WAIT_REPLY]
+                )
+                agent.dev.foreground = lambda: "com.arduia.expense/.Main"
+                with mock.patch("app_guides.load_guide", side_effect=lambda pkg, guides_dir=None: f"GUIDE[{pkg}]"), \
+                        mock.patch.dict(os.environ, {"HOPA_APP_GUIDES": "1"}, clear=False):
+                    agent._vlm_decide({"goal": "Add expense in Pro Expense", "step": 1, "reason": "low_confidence"})
+                    agent.dev.foreground = lambda t=transient: f"{t}/.SomeActivity"
+                    agent._vlm_decide({"goal": "Add expense in Pro Expense", "step": 2, "reason": "low_confidence"})
+                ctx = agent.vlm_client.calls[1]["messages"][-1]["content"]
+                self.assertEqual(ctx.count("## App playbook"), 1)
+                self.assertIn("## App playbook\nGUIDE[com.arduia.expense]", ctx)
+                self.assertEqual(agent._last_app_guide_pkg, "com.arduia.expense")
+
+    def test_agent_guide_falls_back_to_goal_app_on_launcher_step_zero(self):
+        agent = _make_stub_agent([], "Add expense in Pro Expense", ["S1"], vlm_replies=[self.WAIT_REPLY])
+        agent.dev.foreground = lambda: "com.google.android.apps.nexuslauncher/.NexusLauncherActivity"
+        with mock.patch("app_guides.load_guide", side_effect=lambda pkg, guides_dir=None: f"GUIDE[{pkg}]") as loader, \
+                mock.patch.dict(os.environ, {"HOPA_APP_GUIDES": "1"}, clear=False):
+            agent._vlm_decide({"goal": "Add expense in Pro Expense", "step": 0, "reason": "low_confidence"})
+        loader.assert_called_with("com.arduia.expense")
+        ctx = agent.vlm_client.calls[0]["messages"][-1]["content"]
+        self.assertIn("## App playbook\nGUIDE[com.arduia.expense]", ctx)
+        self.assertEqual(agent._last_app_guide_pkg, "com.arduia.expense")
+
+    def test_agent_guide_clears_on_unknown_real_package(self):
+        agent = _make_stub_agent(
+            [], "Add expense in Pro Expense", ["S1"], vlm_replies=[self.WAIT_REPLY, self.WAIT_REPLY]
+        )
+        agent.dev.foreground = lambda: "com.arduia.expense/.Main"
+        side_effect = lambda pkg, guides_dir=None: f"GUIDE[{pkg}]" if pkg == "com.arduia.expense" else ""
+        with mock.patch("app_guides.load_guide", side_effect=side_effect), \
+                mock.patch.dict(os.environ, {"HOPA_APP_GUIDES": "1"}, clear=False):
+            agent._vlm_decide({"goal": "Add expense in Pro Expense", "step": 1, "reason": "low_confidence"})
+            agent.dev.foreground = lambda: "com.unknown.realapp/.Main"
+            agent._vlm_decide({"goal": "Add expense in Pro Expense", "step": 2, "reason": "low_confidence"})
+        ctx = agent.vlm_client.calls[1]["messages"][-1]["content"]
+        self.assertNotIn("## App playbook", ctx)
+        self.assertEqual(agent._last_app_guide, "")
+        self.assertEqual(agent._last_app_guide_pkg, "com.unknown.realapp")
+
+    def test_agent_guide_switches_on_multi_app_foreground(self):
+        agent = _make_stub_agent(
+            [], "Add expense in Pro Expense then check Clock", ["S1"],
+            vlm_replies=[self.WAIT_REPLY, self.WAIT_REPLY, self.WAIT_REPLY],
+        )
+        agent.dev.foreground = lambda: "com.arduia.expense/.Main"
+        with mock.patch("app_guides.load_guide", side_effect=lambda pkg, guides_dir=None: f"GUIDE[{pkg}]"), \
+                mock.patch.dict(os.environ, {"HOPA_APP_GUIDES": "1"}, clear=False):
+            agent._vlm_decide(
+                {"goal": "Add expense in Pro Expense then check Clock", "step": 1, "reason": "low_confidence"}
+            )
+            agent.dev.foreground = lambda: "com.google.android.apps.nexuslauncher/.NexusLauncherActivity"
+            agent._vlm_decide(
+                {"goal": "Add expense in Pro Expense then check Clock", "step": 2, "reason": "low_confidence"}
+            )
+            agent.dev.foreground = lambda: "com.google.android.deskclock/com.android.deskclock.DeskClock"
+            agent._vlm_decide(
+                {"goal": "Add expense in Pro Expense then check Clock", "step": 3, "reason": "low_confidence"}
+            )
+        launcher_ctx = agent.vlm_client.calls[1]["messages"][-1]["content"]
+        self.assertIn("GUIDE[com.arduia.expense]", launcher_ctx)
+        clock_ctx = agent.vlm_client.calls[2]["messages"][-1]["content"]
+        self.assertIn("GUIDE[com.google.android.deskclock]", clock_ctx)
+        self.assertNotIn("GUIDE[com.arduia.expense]", clock_ctx)
+        self.assertEqual(agent._last_app_guide_pkg, "com.google.android.deskclock")
+
+    def test_agent_guide_disabled_by_env_switch(self):
+        agent = _make_stub_agent([], "Add expense in Pro Expense", ["S1"], vlm_replies=[self.WAIT_REPLY])
+        agent.dev.foreground = lambda: "com.arduia.expense/.Main"
+        with mock.patch("app_guides.load_guide", side_effect=lambda pkg, guides_dir=None: f"GUIDE[{pkg}]"), \
+                mock.patch.dict(os.environ, {"HOPA_APP_GUIDES": "0"}, clear=False):
+            agent._vlm_decide({"goal": "Add expense in Pro Expense", "step": 1, "reason": "low_confidence"})
+        ctx = agent.vlm_client.calls[0]["messages"][-1]["content"]
+        self.assertNotIn("## App playbook", ctx)
+        self.assertNotIn("GUIDE[", ctx)
+        self.assertEqual(getattr(agent, "_last_app_guide", ""), "")
+
+    def test_agent_guide_survives_foreground_read_error(self):
+        agent = _make_stub_agent([], "Add expense in Pro Expense", ["S1"], vlm_replies=[self.WAIT_REPLY])
+
+        def _boom():
+            raise RuntimeError("foreground unavailable")
+
+        agent.dev.foreground = _boom
+        with mock.patch("app_guides.load_guide", side_effect=lambda pkg, guides_dir=None: f"GUIDE[{pkg}]"), \
+                mock.patch.dict(os.environ, {"HOPA_APP_GUIDES": "1"}, clear=False):
+            res = agent._vlm_decide(
+                {"goal": "Add expense in Pro Expense", "step": 0, "reason": "low_confidence"}
+            )
+        self.assertFalse(res.get("stop"))
+        ctx = agent.vlm_client.calls[0]["messages"][-1]["content"]
+        self.assertIn("## App playbook\nGUIDE[com.arduia.expense]", ctx)
 
 
 class Phase2PingPongAndClipboardTests(unittest.TestCase):
