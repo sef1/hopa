@@ -75,23 +75,36 @@ def test_load_guide_verified_returns_comment_stripped_text(tmp_path):
     assert "- Tap add." in text
 
 
-def test_load_guide_rejects_bad_metadata(tmp_path):
+def test_load_guide_valid_metadata_returns_text(tmp_path):
+    pkg = "com.example.validmeta"
+    _write(tmp_path / f"{pkg}.md", _guide(body="# App\n- Tap add."))
+
+    text = ag.load_guide(pkg, str(tmp_path))
+
+    assert "verified" not in text
+    assert "# App" in text
+    assert "- Tap add." in text
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        pytest.param(_guide(device="pending"), id="pending-lower"),
+        pytest.param(_guide(device="PENDING"), id="pending-upper"),
+        pytest.param("# No metadata\n\n- Tap add.", id="missing-metadata"),
+        pytest.param("<!-- verified emulator-5554, 2026-12-15 -->\n# App", id="missing-colon"),
+        pytest.param("<!-- verified: emulator-5554 -->\n# App", id="date-less"),
+        pytest.param("<!-- verified: pending -->\n# App", id="pending-date-less"),
+        pytest.param(_guide(day="2026-13-01"), id="month-13"),
+        pytest.param(_guide(day="2026-02-30"), id="feb-30"),
+        pytest.param(_guide(day="not-a-date"), id="non-date"),
+    ],
+)
+def test_load_guide_rejects_bad_metadata(tmp_path, content):
     pkg = "com.example.meta"
-    path = tmp_path / f"{pkg}.md"
-    bad_contents = [
-        _guide(device="pending"),
-        _guide(device="PENDING"),
-        "# No metadata\n\n- Tap add.",
-        "<!-- verified emulator-5554, 2026-12-15 -->\n# App",
-        "<!-- verified: emulator-5554 -->\n# App",
-        "<!-- verified: pending -->\n# App",
-        _guide(day="2026-13-01"),
-        _guide(day="2026-02-30"),
-        _guide(day="not-a-date"),
-    ]
-    for content in bad_contents:
-        _write(path, content)
-        assert ag.load_guide(pkg, str(tmp_path)) == "", content
+    _write(tmp_path / f"{pkg}.md", content)
+
+    assert ag.load_guide(pkg, str(tmp_path)) == ""
 
 
 def test_load_guide_missing_and_unreadable(tmp_path):
