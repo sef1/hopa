@@ -83,7 +83,7 @@ class AppSkillsCatalogTests(unittest.TestCase):
     def test_routing_flags_on_catalog(self):
         by_name = {s.name: s for s in app_skills.load_skills()}
         for name, skill in by_name.items():
-            self.assertEqual(skill.vlm_first, name == "clock", name)
+            self.assertEqual(skill.vlm_first, name in {"clock", "markor", "files"}, name)
             self.assertEqual(skill.multi_item, name in {"pro_expense", "retro_music"}, name)
             self.assertEqual(
                 skill.suppress_early_commit,

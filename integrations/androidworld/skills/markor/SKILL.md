@@ -7,7 +7,7 @@ app_names:
   - markor
 keywords:
   - markor note
-vlm_first: false
+vlm_first: true
 multi_item: false
 suppress_early_commit: false
 ---
