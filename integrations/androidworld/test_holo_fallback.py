@@ -28,16 +28,26 @@ def _completion(text="", reasoning="", tool_calls=None):
     return HoloCompletion(text=text, reasoning=reasoning, tool_calls=tool_calls or [])
 
 
+# Authoritative MAI-UI action vocabulary (MaiUiActionType: CLICK/LONG_PRESS/TYPE/
+# SWIPE/DRAG/OPEN/SYSTEM_BUTTON/WAIT/ASK_USER/ANSWER/TERMINATE). Hardcoded here so
+# the test cannot drift into a tautology with the in-file HOLO_ACTION_NAMES.
+AUTHORITATIVE_ACTION_NAMES = frozenset({
+    "click", "long_press", "type", "swipe", "drag", "open",
+    "system_button", "wait", "ask_user", "answer", "terminate",
+})
+
+
 class HoloToolsTests(unittest.TestCase):
     def test_tool_names_cover_full_action_vocabulary_exactly(self):
         names = sorted(t["function"]["name"] for t in HOLO_TOOLS)
-        self.assertEqual(names, sorted(HOLO_ACTION_NAMES))
+        self.assertEqual(names, sorted(AUTHORITATIVE_ACTION_NAMES))
+        self.assertEqual(sorted(HOLO_ACTION_NAMES), sorted(AUTHORITATIVE_ACTION_NAMES))
 
     def test_tool_schemas_have_required_params(self):
         for t in HOLO_TOOLS:
             self.assertEqual(t["type"], "function")
             fn = t["function"]
-            self.assertIn(fn["name"], HOLO_ACTION_NAMES)
+            self.assertIn(fn["name"], AUTHORITATIVE_ACTION_NAMES)
             params = fn["parameters"]
             self.assertEqual(params["type"], "object")
             self.assertIsInstance(params.get("required"), list)
@@ -89,8 +99,38 @@ class HoloParserTests(unittest.TestCase):
         r = parse_holo_reply(c)
         self.assertEqual(r["action"]["action"], "answer")
         self.assertEqual(r["action"]["text"], "Wi-Fi is off.")
-        self.assertTrue(r["action"]["stop"])
+        self.assertTrue(r["stop"])
+        self.assertNotIn("stop", r["action"])
         self.assertFalse(r["repaired"])
+
+    def test_ask_user_tool_maps_to_ask_user_shape(self):
+        c = _completion(tool_calls=[{"name": "ask_user", "arguments": '{"text": "Confirm delete?"}'}])
+        r = parse_holo_reply(c)
+        self.assertEqual(r["action"], {"action": "ask_user", "text": "Confirm delete?"})
+        self.assertFalse(r["stop"])
+
+    def test_terminate_tool_maps_success_and_fail(self):
+        ok = _completion(tool_calls=[{"name": "terminate", "arguments": '{"status": "success"}'}])
+        r1 = parse_holo_reply(ok)
+        self.assertEqual(r1["action"], {"action": "terminate", "status": "success"})
+        self.assertTrue(r1["stop"])
+
+        bad = _completion(tool_calls=[{"name": "terminate", "arguments": '{"status": "fail"}'}])
+        r2 = parse_holo_reply(bad)
+        self.assertEqual(r2["action"], {"action": "terminate", "status": "fail"})
+        self.assertTrue(r2["stop"])
+
+    def test_terminate_tool_defaults_status_to_success(self):
+        c = _completion(tool_calls=[{"name": "terminate", "arguments": '{}'}])
+        r = parse_holo_reply(c)
+        self.assertEqual(r["action"], {"action": "terminate", "status": "success"})
+        self.assertTrue(r["stop"])
+
+    def test_click_returns_no_top_level_stop(self):
+        c = _completion(tool_calls=[{"name": "click", "arguments": '{"coordinate": [100, 100]}'}])
+        r = parse_holo_reply(c)
+        self.assertEqual(r["action"]["action"], "click")
+        self.assertFalse(r["stop"])
 
     def test_swipe_direction_inferred_from_start_end(self):
         right = _completion(tool_calls=[
@@ -135,6 +175,13 @@ class HoloParserTests(unittest.TestCase):
         self.assertEqual(r["action"]["action"], "terminate")
         self.assertEqual(r["action"]["status"], "fail")
         self.assertTrue(r["repaired"])
+        self.assertTrue(r["stop"])
+
+    def test_fallback_text_answer_yields_top_level_stop(self):
+        c = _completion(text='{"action": "answer", "text": "done"}', tool_calls=[])
+        r = parse_holo_reply(c)
+        self.assertEqual(r["action"]["action"], "answer")
+        self.assertTrue(r["stop"])
 
 
 if __name__ == "__main__":

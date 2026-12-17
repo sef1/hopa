@@ -3,7 +3,8 @@
 Holo3.1-4B (H Company, Apache 2.0, Qwen3.5-4B base, 262k ctx) is the tool-calling
 VLM fallback backend. Unlike the MAI-UI-2B backend (which parses ``<thinking>`` /
 ``<tool_call>`` XML out of a plain-text completion), Holo is driven through OpenAI
-tool-calling: the model must end the loop ONLY by calling the ``answer`` tool.
+tool-calling: the model must end the loop by calling the ``answer`` or
+``terminate`` tool.
 
 This module is intentionally self-contained (stdlib only, no ``android_world``
 import, no network) so it stays importable standalone for offline unit testing.
@@ -18,8 +19,13 @@ It maps Holo tool calls back onto the *same* normalized action contract emitted 
     {"action": "open", "text": "app_name"}
     {"action": "system_button", "button": "back|home|menu|enter"}
     {"action": "wait", "seconds": 1.0}
-    {"action": "answer", "text": "...", "stop": True}
+    {"action": "answer", "text": "..."}
+    {"action": "ask_user", "text": "..."}
     {"action": "terminate", "status": "success|fail"}
+
+The parsed reply additionally carries a TOP-LEVEL ``stop`` flag (``True`` only when
+the chosen action is ``answer`` or ``terminate``); it is not embedded in the action
+dict itself.
 
 Coordinate convention: Holo emits integers in [0, 1000]; they are rescaled to the
 [0, 999] space used by the MAI-UI contract (``int(v * 999 / 1000)``, clamped to
@@ -46,11 +52,11 @@ DEFAULT_AVAILABLE_APPS = [
     "OpenTracks", "Simple Calendar Pro",
 ]
 
-# The Holo tool vocabulary (a subset of the MAI-UI action vocabulary: `answer`
-# is the only terminating tool, so `ask_user` and `terminate` are not exposed).
+# The full MAI-UI action vocabulary: 11 actions (CLICK/LONG_PRESS/TYPE/SWIPE/
+# DRAG/OPEN/SYSTEM_BUTTON/WAIT/ASK_USER/ANSWER/TERMINATE).
 HOLO_ACTION_NAMES = (
     "click", "long_press", "swipe", "drag", "type", "open",
-    "system_button", "wait", "answer",
+    "system_button", "wait", "answer", "ask_user", "terminate",
 )
 
 _COORD_PROP: Dict[str, Any] = {
@@ -101,6 +107,11 @@ HOLO_TOOLS: List[Dict[str, Any]] = [
           ["seconds"]),
     _tool("answer", "Provide the final answer and end the task.",
           {"text": {"type": "string", "description": "The final answer text."}}, ["text"]),
+    _tool("ask_user", "Ask the user for missing information or confirmation.",
+          {"text": {"type": "string", "description": "The question to ask the user."}}, ["text"]),
+    _tool("terminate", "End the task with a final status.",
+          {"status": {"type": "string", "enum": ["success", "fail"],
+                      "description": "The task outcome."}}, ["status"]),
 ]
 
 
@@ -123,12 +134,15 @@ def build_holo_system_prompt(available_apps: Optional[List[str]] = None) -> str:
         "- open: open an app by name\n"
         "- system_button: press a system button (back, home, menu, enter)\n"
         "- wait: wait for the given number of seconds\n"
-        "- answer: provide the final answer and end the task\n\n"
+        "- answer: provide the final answer and end the task\n"
+        "- ask_user: ask the user for missing information or confirmation\n"
+        "- terminate: end the task with a final status (success or fail)\n\n"
         "Coordinates are normalized integers in the 0-1000 range "
         "([0, 0] top-left to [1000, 1000] bottom-right).\n\n"
         f"Available apps: {apps_json}.\n\n"
-        "End the task by calling the `answer` tool with the final text. Only call "
-        "`answer` once the requested result is visible on screen."
+        "End the task by calling the `answer` tool with the final text or the "
+        "`terminate` tool with a status. Only call `answer` once the requested "
+        "result is visible on screen."
     )
 
 
@@ -276,7 +290,11 @@ def _map_tool_action(name: str, args: Dict[str, Any], warnings: List[str]) -> Di
     """Map a Holo tool call (name + args) to the normalized action dict."""
     kind = (name or "").strip().lower()
     if kind == "answer":
-        return {"action": "answer", "text": str(args.get("text", "")), "stop": True}
+        return {"action": "answer", "text": str(args.get("text", ""))}
+    if kind == "ask_user":
+        return {"action": "ask_user", "text": str(args.get("text", ""))}
+    if kind == "terminate":
+        return {"action": "terminate", "status": str(args.get("status") or "success")}
     if kind in ("click", "long_press"):
         return {"action": kind, "coordinate": _scale_point(args.get("coordinate"), warnings)}
     if kind in ("swipe", "drag"):
@@ -412,8 +430,10 @@ def _fallback_parse_text(text: str, warnings: List[str]) -> Tuple[str, Dict[str,
 def parse_holo_reply(completion: Any) -> Dict[str, Any]:
     """Parse a ``HoloCompletion`` (or duck-typed object) into the normalized reply.
 
-    Returns ``{"thinking", "action", "repaired", "warnings"}`` mirroring
-    ``parse_mai_ui_output``. Never raises for empty input: an empty/indecipherable
+    Returns ``{"thinking", "action", "repaired", "warnings", "stop"}`` mirroring
+    ``parse_mai_ui_output`` plus a TOP-LEVEL ``stop`` flag that is ``True`` only
+    when the chosen action is ``answer`` or ``terminate`` (mirroring the MAI-UI
+    ``decide`` result). Never raises for empty input: an empty/indecipherable
     reply becomes a ``terminate`` action.
     """
     thinking = str(getattr(completion, "reasoning", None) or "")
@@ -460,4 +480,5 @@ def parse_holo_reply(completion: Any) -> Dict[str, Any]:
         "action": action,
         "repaired": repaired,
         "warnings": warnings,
+        "stop": action.get("action") in ("answer", "terminate"),
     }
