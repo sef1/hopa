@@ -18,6 +18,7 @@ if _HERE not in sys.path:
     sys.path.insert(0, _HERE)
 
 from holo_client import HoloConfig, HoloOpenAiClient
+from holo_fallback import HOLO_TOOLS, build_holo_messages
 
 
 class _FakeResp:
@@ -539,6 +540,80 @@ class HoloOpenAiClientTests(unittest.TestCase):
             parts[3]["image_url"]["url"],
             f"data:image/png;base64,{png_b64}",
         )
+
+
+class HoloReplayRoundTripTests(unittest.TestCase):
+    """Round-trip: build_holo_messages -> _expand_media_messages survives replay.
+
+    Guards the two defects where replayed assistant turns carried ``None`` content
+    (crashing media expansion) and normalized ``open``/``swipe`` argument names
+    disagreed with the Holo tool schemas.
+    """
+
+    def _build(self):
+        trajectory = [
+            ("h_open", {"action": "open", "text": "Settings"}),
+            ("h_swipe", {
+                "action": "swipe",
+                "start_coordinate": [100, 200],
+                "end_coordinate": [300, 500],
+                "direction": "down",
+            }),
+        ]
+        return build_holo_messages(
+            goal="Open Settings", step=3, screen_width=1080, screen_height=2400,
+            trajectory=trajectory,
+        )
+
+    def test_replay_messages_round_trip_through_media_expansion(self):
+        messages = self._build()
+
+        # Standalone shape: replayed assistant turns carry "" content, never None.
+        assistant_src = [m for m in messages if m["role"] == "assistant"]
+        self.assertEqual(len(assistant_src), 2)
+        for m in assistant_src:
+            self.assertIsNotNone(m["content"])
+            self.assertEqual(m["content"], "")
+            self.assertIn("tool_calls", m)
+
+        client = HoloOpenAiClient("http://127.0.0.1:8080/v1")
+        expanded = client._expand_media_messages(messages, ["<fake-b64>"])
+
+        # (a) no message content is None.
+        for m in expanded:
+            self.assertIsNotNone(m.get("content"), f"None content: {m}")
+
+        # (b) assistant tool_calls survive verbatim.
+        assistant = [m for m in expanded if m["role"] == "assistant"]
+        self.assertEqual(len(assistant), 2)
+        for m in assistant:
+            self.assertIn("tool_calls", m)
+            self.assertEqual(m["content"], "")
+
+        # (c) every replayed arguments key exists in the matching schema properties.
+        schema_props = {
+            t["function"]["name"]: t["function"]["parameters"]["properties"]
+            for t in HOLO_TOOLS
+        }
+        for m in assistant:
+            fn = m["tool_calls"][0]["function"]
+            name = fn["name"]
+            args = json.loads(fn["arguments"])
+            for k in args:
+                self.assertIn(k, schema_props[name], f"{name!r} arg {k!r} not in schema")
+
+        # open -> app present (and no `text` leak).
+        open_args = json.loads(assistant[0]["tool_calls"][0]["function"]["arguments"])
+        self.assertEqual(assistant[0]["tool_calls"][0]["function"]["name"], "open")
+        self.assertEqual(open_args, {"app": "Settings"})
+        self.assertNotIn("text", open_args)
+
+        # swipe -> no direction key.
+        swipe_args = json.loads(assistant[1]["tool_calls"][0]["function"]["arguments"])
+        self.assertEqual(assistant[1]["tool_calls"][0]["function"]["name"], "swipe")
+        self.assertNotIn("direction", swipe_args)
+        self.assertIn("start_coordinate", swipe_args)
+        self.assertIn("end_coordinate", swipe_args)
 
 
 class HoloConfigTests(unittest.TestCase):

@@ -155,14 +155,26 @@ def _action_to_assistant_tool_call(index: int, action: Any) -> Dict[str, Any]:
     if not isinstance(action, dict):
         action = {"action": str(action)}
     name = str(action.get("action") or "")
+    # `status` is stripped below (terminate); terminal actions (answer/terminate)
+    # never appear in a prior trajectory, so that strip is correct as-is.
     args = {
         k: v for k, v in action.items()
         if k not in ("action", "stop", "status", "repaired", "warnings")
         and not k.startswith("pixel_")
     }
+    # Map normalized action keys back to the Holo tool-schema parameter names so
+    # the replayed tool call stays schema-valid.
+    if name == "open":
+        # Normalized contract stores the app under `text`; the `open` param is `app`.
+        args = {"app": args.get("text", "")}
+    elif name in ("swipe", "drag") and "direction" in args:
+        # swipe/drag schemas accept only start_coordinate/end_coordinate.
+        del args["direction"]
     return {
         "role": "assistant",
-        "content": None,
+        # Replayed assistant turns carry empty text content (never None): the action
+        # lives in `tool_calls`, and None would crash the client's media expansion.
+        "content": "",
         "tool_calls": [{
             "id": f"call_{index}",
             "type": "function",

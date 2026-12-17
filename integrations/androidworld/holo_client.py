@@ -65,19 +65,26 @@ class HoloOpenAiClient:
         self.timeout_s = timeout_s
 
     def _expand_media_messages(
-        self, messages: List[Dict[str, str]], images_b64: List[str]
+        self, messages: List[Dict[str, Any]], images_b64: List[str]
     ) -> List[Dict[str, Any]]:
         """Expand each `<__media__>` placeholder into an OpenAI image content part.
 
         Mirrors `MaiUiOpenAiClient.complete` exactly: text segments are stripped
         of surrounding newlines, and images are consumed from `images_b64` in
         order as `image_url` parts (JPEG detected by its `/9j/` base64 prefix,
-        otherwise PNG).
+        otherwise PNG). Replayed assistant history turns already carry a
+        ``tool_calls`` key and are forwarded verbatim (their empty text content is
+        not a media slot).
         """
         img_idx = 0
         api_messages: List[Dict[str, Any]] = []
         for msg in messages:
-            content_str = msg["content"]
+            # Replayed assistant tool-call turns must pass through untouched;
+            # rebuilding them as {role, content} would drop their tool_calls.
+            if "tool_calls" in msg:
+                api_messages.append(msg)
+                continue
+            content_str = msg.get("content") or ""
             if "<__media__>" in content_str and img_idx < len(images_b64):
                 parts: List[Dict[str, Any]] = []
                 segments = content_str.split("<__media__>")
