@@ -1,0 +1,141 @@
+"""Offline unit tests for the Holo3.1-4B fallback prompt builder, tool schemas, and reply parser.
+
+No network, no external deps: stdlib ``unittest`` only. Completions are built with
+``HoloCompletion`` from ``holo_client`` (task 1.1) so the parser is exercised against
+the exact object shape it will see in production.
+"""
+from __future__ import annotations
+
+import os
+import sys
+import unittest
+
+_HERE = os.path.dirname(os.path.abspath(__file__))
+if _HERE not in sys.path:
+    sys.path.insert(0, _HERE)
+
+from holo_client import HoloCompletion
+from holo_fallback import (
+    HOLO_ACTION_NAMES,
+    HOLO_TOOLS,
+    build_holo_messages,
+    build_holo_system_prompt,
+    parse_holo_reply,
+)
+
+
+def _completion(text="", reasoning="", tool_calls=None):
+    return HoloCompletion(text=text, reasoning=reasoning, tool_calls=tool_calls or [])
+
+
+class HoloToolsTests(unittest.TestCase):
+    def test_tool_names_cover_full_action_vocabulary_exactly(self):
+        names = sorted(t["function"]["name"] for t in HOLO_TOOLS)
+        self.assertEqual(names, sorted(HOLO_ACTION_NAMES))
+
+    def test_tool_schemas_have_required_params(self):
+        for t in HOLO_TOOLS:
+            self.assertEqual(t["type"], "function")
+            fn = t["function"]
+            self.assertIn(fn["name"], HOLO_ACTION_NAMES)
+            params = fn["parameters"]
+            self.assertEqual(params["type"], "object")
+            self.assertIsInstance(params.get("required"), list)
+            self.assertTrue(params["required"], f"{fn['name']} missing required params")
+
+
+class HoloMessagesTests(unittest.TestCase):
+    def test_build_messages_wraps_screenshot_in_observation_with_media(self):
+        msgs = build_holo_messages(
+            goal="Turn on Wi-Fi", step=0, screen_width=1080, screen_height=2400,
+        )
+        self.assertEqual(msgs[0]["role"], "system")
+        self.assertEqual(msgs[0]["content"], build_holo_system_prompt())
+        user = msgs[-1]
+        self.assertEqual(user["role"], "user")
+        content = user["content"]
+        self.assertTrue(content.startswith("<observation>\n"), content)
+        self.assertTrue(content.endswith("</observation>"), content)
+        self.assertIn("<__media__>", content)
+        self.assertIn("Goal: Turn on Wi-Fi", content)
+
+    def test_trajectory_replay_caps_screenshots_at_three(self):
+        trajectory = [
+            (f"h{i}", {"action": "click", "coordinate": [100, 100]}) for i in range(5)
+        ]
+        msgs = build_holo_messages(
+            goal="Goal", step=5, screen_width=1080, screen_height=2400,
+            trajectory=trajectory,
+        )
+        screenshot_turns = [
+            m for m in msgs if m["role"] == "user" and "<__media__>" in m["content"]
+        ]
+        self.assertEqual(len(screenshot_turns), 3)
+        assistant = [m for m in msgs if m["role"] == "assistant"]
+        self.assertEqual(len(assistant), 2)
+        self.assertIn("tool_calls", assistant[0])
+        self.assertEqual(assistant[0]["tool_calls"][0]["function"]["name"], "click")
+
+
+class HoloParserTests(unittest.TestCase):
+    def test_click_coordinates_rescaled_from_1000_to_999(self):
+        c = _completion(tool_calls=[{"name": "click", "arguments": '{"coordinate": [500, 1000]}'}])
+        r = parse_holo_reply(c)
+        self.assertEqual(r["action"]["action"], "click")
+        self.assertEqual(r["action"]["coordinate"], [499, 999])
+
+    def test_answer_tool_maps_to_answer_stop_contract(self):
+        c = _completion(tool_calls=[{"name": "answer", "arguments": '{"text": "Wi-Fi is off."}'}])
+        r = parse_holo_reply(c)
+        self.assertEqual(r["action"]["action"], "answer")
+        self.assertEqual(r["action"]["text"], "Wi-Fi is off.")
+        self.assertTrue(r["action"]["stop"])
+        self.assertFalse(r["repaired"])
+
+    def test_swipe_direction_inferred_from_start_end(self):
+        right = _completion(tool_calls=[
+            {"name": "swipe",
+             "arguments": '{"start_coordinate": [100, 100], "end_coordinate": [500, 110]}'},
+        ])
+        r1 = parse_holo_reply(right)
+        self.assertEqual(r1["action"]["direction"], "right")
+
+        down = _completion(tool_calls=[
+            {"name": "swipe",
+             "arguments": '{"start_coordinate": [500, 100], "end_coordinate": [500, 400]}'},
+        ])
+        r2 = parse_holo_reply(down)
+        self.assertEqual(r2["action"]["direction"], "down")
+
+    def test_remaining_action_mappings(self):
+        cases = [
+            ('{"text": "pixel 9"}', "type", {"action": "type", "text": "pixel 9"}),
+            ('{"app": "Settings"}', "open", {"action": "open", "text": "Settings"}),
+            ('{"button": "back"}', "system_button", {"action": "system_button", "button": "back"}),
+            ('{"seconds": 2}', "wait", {"action": "wait", "seconds": 2}),
+            ('{"coordinate": [250, 500]}', "long_press",
+             {"action": "long_press", "coordinate": [249, 499]}),
+            ('{"start_coordinate": [100, 500], "end_coordinate": [800, 500]}', "drag",
+             {"action": "drag", "start_coordinate": [99, 499], "end_coordinate": [799, 499]}),
+        ]
+        for args, name, expected in cases:
+            r = parse_holo_reply(_completion(tool_calls=[{"name": name, "arguments": args}]))
+            self.assertEqual(r["action"], expected, f"tool={name}")
+
+    def test_malformed_reply_falls_back_to_text_parse_with_repair(self):
+        c = _completion(text='{"action": "type", "text": "hello"}', tool_calls=[])
+        r = parse_holo_reply(c)
+        self.assertEqual(r["action"]["action"], "type")
+        self.assertEqual(r["action"]["text"], "hello")
+        self.assertTrue(r["repaired"])
+        self.assertTrue(r["warnings"])
+
+    def test_empty_reply_yields_terminate_action(self):
+        r = parse_holo_reply(_completion(text="", tool_calls=[]))
+        self.assertEqual(r["action"]["action"], "terminate")
+        self.assertEqual(r["action"]["status"], "fail")
+        self.assertTrue(r["repaired"])
+
+
+if __name__ == "__main__":
+    unittest.main()

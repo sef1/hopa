@@ -1,0 +1,463 @@
+"""Holo3.1-4B prompt builder, OpenAI tool schemas, and reply parser.
+
+Holo3.1-4B (H Company, Apache 2.0, Qwen3.5-4B base, 262k ctx) is the tool-calling
+VLM fallback backend. Unlike the MAI-UI-2B backend (which parses ``<thinking>`` /
+``<tool_call>`` XML out of a plain-text completion), Holo is driven through OpenAI
+tool-calling: the model must end the loop ONLY by calling the ``answer`` tool.
+
+This module is intentionally self-contained (stdlib only, no ``android_world``
+import, no network) so it stays importable standalone for offline unit testing.
+It maps Holo tool calls back onto the *same* normalized action contract emitted by
+``mai_ui_fallback.parse_mai_ui_output`` so the downstream executor is unchanged:
+
+    {"action": "click", "coordinate": [x, y]}            # 0-999 normalized
+    {"action": "long_press", "coordinate": [x, y]}
+    {"action": "swipe", "start_coordinate": [x1, y1], "end_coordinate": [x2, y2], "direction": "up|down|left|right"}
+    {"action": "drag", "start_coordinate": [x1, y1], "end_coordinate": [x2, y2]}
+    {"action": "type", "text": "..."}
+    {"action": "open", "text": "app_name"}
+    {"action": "system_button", "button": "back|home|menu|enter"}
+    {"action": "wait", "seconds": 1.0}
+    {"action": "answer", "text": "...", "stop": True}
+    {"action": "terminate", "status": "success|fail"}
+
+Coordinate convention: Holo emits integers in [0, 1000]; they are rescaled to the
+[0, 999] space used by the MAI-UI contract (``int(v * 999 / 1000)``, clamped to
+[0, 999], so [500, 1000] -> [499, 999]).
+"""
+from __future__ import annotations
+
+import json
+import re
+from typing import Any, Dict, List, Optional, Tuple
+
+# Normalized output coordinate scale (MAI-UI contract).
+SCALE_MAX = 999
+# Holo's input coordinate convention.
+HOLO_SCALE_MAX = 1000
+# Maximum number of screenshot user turns kept in a single request (incl. current).
+MAX_SCREENSHOTS = 3
+
+DEFAULT_AVAILABLE_APPS = [
+    "Camera", "Chrome", "Clock", "Contacts", "Dialer", "Files", "Settings",
+    "Markor", "Tasks", "Simple Draw Pro", "Simple Gallery Pro",
+    "Simple SMS Messenger", "Audio Recorder", "Pro Expense",
+    "Broccoli APP", "OSMand", "VLC", "Joplin", "Retro Music",
+    "OpenTracks", "Simple Calendar Pro",
+]
+
+# The Holo tool vocabulary (a subset of the MAI-UI action vocabulary: `answer`
+# is the only terminating tool, so `ask_user` and `terminate` are not exposed).
+HOLO_ACTION_NAMES = (
+    "click", "long_press", "swipe", "drag", "type", "open",
+    "system_button", "wait", "answer",
+)
+
+_COORD_PROP: Dict[str, Any] = {
+    "type": "array",
+    "description": "Normalized [x, y] integer coordinates in the 0-1000 range "
+                   "([0, 0] top-left to [1000, 1000] bottom-right).",
+    "items": {"type": "integer", "minimum": 0, "maximum": 1000},
+    "minItems": 2,
+    "maxItems": 2,
+}
+
+def _tool(name: str, description: str, properties: Dict[str, Any],
+          required: List[str]) -> Dict[str, Any]:
+    return {
+        "type": "function",
+        "function": {
+            "name": name,
+            "description": description,
+            "parameters": {
+                "type": "object",
+                "properties": properties,
+                "required": required,
+            },
+        },
+    }
+
+
+HOLO_TOOLS: List[Dict[str, Any]] = [
+    _tool("click", "Tap the element at the given coordinate.",
+          {"coordinate": _COORD_PROP}, ["coordinate"]),
+    _tool("long_press", "Press and hold the element at the given coordinate.",
+          {"coordinate": _COORD_PROP}, ["coordinate"]),
+    _tool("swipe", "Drag your finger from start_coordinate to end_coordinate.",
+          {"start_coordinate": _COORD_PROP, "end_coordinate": _COORD_PROP},
+          ["start_coordinate", "end_coordinate"]),
+    _tool("drag", "Drag an element from start_coordinate to end_coordinate.",
+          {"start_coordinate": _COORD_PROP, "end_coordinate": _COORD_PROP},
+          ["start_coordinate", "end_coordinate"]),
+    _tool("type", "Enter text into the focused field.",
+          {"text": {"type": "string", "description": "The text to type."}}, ["text"]),
+    _tool("open", "Open an app by name.",
+          {"app": {"type": "string", "description": "The app name to open."}}, ["app"]),
+    _tool("system_button", "Press a system button (back, home, menu, enter).",
+          {"button": {"type": "string", "enum": ["back", "home", "menu", "enter"]}},
+          ["button"]),
+    _tool("wait", "Wait for the given number of seconds.",
+          {"seconds": {"type": "number", "minimum": 0, "description": "Seconds to wait."}},
+          ["seconds"]),
+    _tool("answer", "Provide the final answer and end the task.",
+          {"text": {"type": "string", "description": "The final answer text."}}, ["text"]),
+]
+
+
+def build_holo_system_prompt(available_apps: Optional[List[str]] = None) -> str:
+    """System prompt describing the Holo agent loop, action vocabulary, and conventions."""
+    apps = list(dict.fromkeys(available_apps or DEFAULT_AVAILABLE_APPS))
+    apps_json = json.dumps(apps, ensure_ascii=False)
+    return (
+        "You are a GUI agent controlling an Android device. You are given a task and "
+        "your history of screenshots and executed actions. Decide the next action to "
+        "complete the task.\n\n"
+        "Each screenshot is shown inside <observation>...</observation> tags in a user "
+        "message. Respond ONLY by calling one of the provided tools.\n\n"
+        "## Action Space\n"
+        "- click: tap the element at coordinate [x, y]\n"
+        "- long_press: press and hold the element at coordinate [x, y]\n"
+        "- swipe: drag your finger from start_coordinate to end_coordinate\n"
+        "- drag: drag an element from start_coordinate to end_coordinate\n"
+        "- type: enter text into the focused field\n"
+        "- open: open an app by name\n"
+        "- system_button: press a system button (back, home, menu, enter)\n"
+        "- wait: wait for the given number of seconds\n"
+        "- answer: provide the final answer and end the task\n\n"
+        "Coordinates are normalized integers in the 0-1000 range "
+        "([0, 0] top-left to [1000, 1000] bottom-right).\n\n"
+        f"Available apps: {apps_json}.\n\n"
+        "End the task by calling the `answer` tool with the final text. Only call "
+        "`answer` once the requested result is visible on screen."
+    )
+
+
+def _observation(content: str) -> str:
+    return "<observation>\n" + content + "\n</observation>"
+
+
+def _action_to_assistant_tool_call(index: int, action: Any) -> Dict[str, Any]:
+    """Render a prior executed action as an assistant tool-call-shaped message."""
+    if not isinstance(action, dict):
+        action = {"action": str(action)}
+    name = str(action.get("action") or "")
+    args = {
+        k: v for k, v in action.items()
+        if k not in ("action", "stop", "status", "repaired", "warnings")
+        and not k.startswith("pixel_")
+    }
+    return {
+        "role": "assistant",
+        "content": None,
+        "tool_calls": [{
+            "id": f"call_{index}",
+            "type": "function",
+            "function": {"name": name, "arguments": json.dumps(args, ensure_ascii=False)},
+        }],
+    }
+
+
+def build_holo_messages(
+    *,
+    goal: str,
+    step: int,
+    fallback_reason: str = "",
+    screen_width: int,
+    screen_height: int,
+    rotation_degrees: int = 0,
+    available_apps: Optional[List[str]] = None,
+    trajectory: Optional[List[Any]] = None,
+    app_skill_text: str = "",
+    a11y_text: str = "",
+    prior_actions_text: str = "",
+    loop_warning: str = "",
+    note: str = "",
+) -> List[Dict[str, Any]]:
+    """Build the OpenAI message list for a Holo tool-calling step.
+
+    The current screenshot becomes the final user turn, wrapped in
+    ``<observation>`` tags and carrying the ``<__media__>`` placeholder that
+    ``HoloOpenAiClient`` expands with the image. Prior trajectory steps are
+    replayed as (user screenshot, assistant tool-call) pairs, capped so the total
+    number of screenshot user turns never exceeds ``MAX_SCREENSHOTS``.
+    """
+    messages: List[Dict[str, Any]] = [
+        {"role": "system", "content": build_holo_system_prompt(available_apps)}
+    ]
+
+    ctx: List[str] = []
+    ctx.append(f"Goal: {goal}")
+    ctx.append(f"Step: {step}")
+    if fallback_reason:
+        ctx.append(f"Fallback reason: {fallback_reason}")
+    ctx.append(f"Screen size: {screen_width}x{screen_height}, rotation: {rotation_degrees} degrees")
+    if app_skill_text:
+        ctx.append(app_skill_text)
+    if a11y_text:
+        ctx.append(f"Visible UI elements:\n{a11y_text}")
+    if prior_actions_text:
+        ctx.append(f"Prior actions:\n{prior_actions_text}")
+    if loop_warning:
+        ctx.append(loop_warning)
+    if note:
+        ctx.append(f"Note: {note}")
+
+    # Replay at most (MAX_SCREENSHOTS - 1) prior steps so the current screenshot
+    # keeps the total number of screenshot turns <= MAX_SCREENSHOTS.
+    prior_entries: List[Any] = []
+    if trajectory:
+        prior_entries = list(trajectory)[-(MAX_SCREENSHOTS - 1):]
+
+    for idx, entry in enumerate(prior_entries):
+        if isinstance(entry, (tuple, list)) and len(entry) >= 2:
+            _shot_hash, action = entry[0], entry[1]
+        else:
+            action = entry
+        messages.append({"role": "user", "content": _observation("<__media__>")})
+        messages.append(_action_to_assistant_tool_call(idx, action))
+
+    messages.append({"role": "user", "content": _observation("<__media__>\n" + "\n".join(ctx))})
+    return messages
+
+
+# --------------------------------------------------------------------------- #
+# Reply parsing
+# --------------------------------------------------------------------------- #
+
+_CURLY_QUOTES = str.maketrans({
+    "\u201c": '"',  # "
+    "\u201d": '"',  # "
+    "\u201e": '"',  # "
+    "\u2018": "'",  # '
+    "\u2019": "'",  # '
+    "\u201a": "'",  # '
+})
+_TRAILING_COMMA_RE = re.compile(r",\s*([}\]])")
+_UNQUOTED_KEY_RE = re.compile(r"([{,]\s*)([A-Za-z_][A-Za-z0-9_]*)\s*:")
+_SINGLE_KEY_RE = re.compile(r"([{,]\s*)'([^'\\]+)'\s*:")
+_SINGLE_VAL_RE = re.compile(r":\s*'([^'\\]*)'")
+_TOOL_CALL_TAG_RE = re.compile(r"<tool_call>(.*?)(?:</tool_call>|$)", re.S | re.I)
+_STATUS_RE = re.compile(r"""["']?status["']?\s*[:=]\s*["']((?:\\.|[^"'\\])*)["']""")
+
+
+def _scale_coord(v: Any) -> int:
+    """Rescale a Holo [0, 1000] coordinate to the normalized [0, 999] space."""
+    try:
+        fv = float(v)
+    except (TypeError, ValueError):
+        fv = 0.0
+    return max(0, min(SCALE_MAX, int(fv * SCALE_MAX / HOLO_SCALE_MAX)))
+
+
+def _scale_point(raw: Any, warnings: List[str]) -> List[int]:
+    """Rescale a [x, y] coordinate pair, warning when a value was out of range."""
+    if not isinstance(raw, (list, tuple)) or len(raw) != 2:
+        raise ValueError("coordinate must be a [x, y] list")
+    out = [_scale_coord(raw[0]), _scale_coord(raw[1])]
+    for v in (raw[0], raw[1]):
+        try:
+            fv = float(v)
+        except (TypeError, ValueError):
+            fv = 0.0
+        if fv < 0.0 or fv > HOLO_SCALE_MAX:
+            warnings.append(f"clamped out-of-range coordinate {fv} to [0,{SCALE_MAX}]")
+    return out
+
+
+def _infer_direction(start: List[int], end: List[int]) -> str:
+    dx = end[0] - start[0]
+    dy = end[1] - start[1]
+    if abs(dy) >= abs(dx):
+        return "down" if dy >= 0 else "up"
+    return "right" if dx >= 0 else "left"
+
+
+def _map_tool_action(name: str, args: Dict[str, Any], warnings: List[str]) -> Dict[str, Any]:
+    """Map a Holo tool call (name + args) to the normalized action dict."""
+    kind = (name or "").strip().lower()
+    if kind == "answer":
+        return {"action": "answer", "text": str(args.get("text", "")), "stop": True}
+    if kind in ("click", "long_press"):
+        return {"action": kind, "coordinate": _scale_point(args.get("coordinate"), warnings)}
+    if kind in ("swipe", "drag"):
+        start = _scale_point(args.get("start_coordinate"), warnings)
+        end = _scale_point(args.get("end_coordinate"), warnings)
+        action: Dict[str, Any] = {
+            "action": kind, "start_coordinate": start, "end_coordinate": end,
+        }
+        if kind == "swipe":
+            action["direction"] = _infer_direction(start, end)
+        return action
+    if kind == "type":
+        return {"action": "type", "text": str(args.get("text", ""))}
+    if kind == "open":
+        # The tool parameter is `app`; the normalized contract stores it under `text`.
+        app = args.get("app") or args.get("text") or ""
+        return {"action": "open", "text": str(app)}
+    if kind == "system_button":
+        return {"action": "system_button", "button": str(args.get("button", ""))}
+    if kind == "wait":
+        try:
+            seconds = float(args.get("seconds", 1))
+        except (TypeError, ValueError):
+            seconds = 1.0
+        return {"action": "wait", "seconds": seconds}
+    warnings.append(f"unknown Holo tool {name!r}; terminated")
+    return {"action": "terminate", "status": "fail"}
+
+
+def _extract_tool_call(tc: Any) -> Tuple[str, Dict[str, Any]]:
+    """Normalize a single OpenAI tool-call entry to (name, args)."""
+    if not isinstance(tc, dict):
+        return "", {}
+    name = str(tc.get("name") or "")
+    arguments = tc.get("arguments", "{}")
+    if isinstance(arguments, str):
+        try:
+            args = json.loads(arguments) if arguments.strip() else {}
+        except Exception:
+            args = {}
+    elif isinstance(arguments, dict):
+        args = arguments
+    else:
+        args = {}
+    if not isinstance(args, dict):
+        args = {}
+    return name, args
+
+
+def _extract_json_payload(text: str) -> Optional[str]:
+    """Extract the first balanced ``{...}`` JSON object from tool-call-ish text."""
+    t = text.strip()
+    m = _TOOL_CALL_TAG_RE.search(t)
+    if m:
+        t = m.group(1).strip()
+    t = re.sub(r"^```(?:json)?\s*|\s*```$", "", t, flags=re.I)
+    start = t.find("{")
+    if start < 0:
+        return None
+    depth = 0
+    in_str = False
+    escaped = False
+    for i in range(start, len(t)):
+        ch = t[i]
+        if in_str:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_str = False
+            continue
+        if ch == '"':
+            in_str = True
+        elif ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return t[start:i + 1]
+    return None
+
+
+def _repair_json(payload: str) -> Any:
+    """Parse JSON with the same lightweight repairs as the MAI-UI parser."""
+    p = payload.strip().translate(_CURLY_QUOTES)
+    try:
+        return json.loads(p)
+    except Exception:
+        pass
+    cand = p
+    if cand.count("{") > cand.count("}"):
+        cand += "}" * (cand.count("{") - cand.count("}"))
+    cand = (
+        cand.replace(": True", ": true")
+        .replace(": False", ": false")
+        .replace(": None", ": null")
+    )
+    cand = _SINGLE_KEY_RE.sub(r'\1"\2":', cand)
+    cand = _SINGLE_VAL_RE.sub(r': "\1"', cand)
+    cand = _UNQUOTED_KEY_RE.sub(r'\1"\2":', cand)
+    cand = _TRAILING_COMMA_RE.sub(r"\1", cand)
+    try:
+        return json.loads(cand)
+    except Exception:
+        return None
+
+
+def _fallback_parse_text(text: str, warnings: List[str]) -> Tuple[str, Dict[str, Any]]:
+    """Attempt to recover a tool call from plain text; (name, args) or ("", {})."""
+    payload = _extract_json_payload(text)
+    if payload is None:
+        return "", {}
+    obj = _repair_json(payload)
+    if not isinstance(obj, dict):
+        return "", {}
+    name = str(obj.get("name") or "")
+    args: Any = obj.get("arguments", obj)
+    if isinstance(args, str):
+        try:
+            args = json.loads(args)
+        except Exception:
+            args = obj
+    if not isinstance(args, dict):
+        args = obj if isinstance(obj, dict) else {}
+    if not name:
+        name = str(args.get("action") or obj.get("action") or "")
+    if name:
+        warnings.append("recovered tool call from plain-text fallback")
+    return name, args
+
+
+def parse_holo_reply(completion: Any) -> Dict[str, Any]:
+    """Parse a ``HoloCompletion`` (or duck-typed object) into the normalized reply.
+
+    Returns ``{"thinking", "action", "repaired", "warnings"}`` mirroring
+    ``parse_mai_ui_output``. Never raises for empty input: an empty/indecipherable
+    reply becomes a ``terminate`` action.
+    """
+    thinking = str(getattr(completion, "reasoning", None) or "")
+    tool_calls = getattr(completion, "tool_calls", None) or []
+    text = str(getattr(completion, "text", None) or "")
+
+    warnings: List[str] = []
+    repaired = False
+
+    if tool_calls:
+        name, args = _extract_tool_call(tool_calls[0])
+        if name:
+            before = len(warnings)
+            try:
+                action = _map_tool_action(name, args, warnings)
+            except ValueError as exc:
+                warnings.append(str(exc))
+                action = {"action": "terminate", "status": "fail"}
+            # A warning during mapping (e.g. out-of-range coordinate clamped) is a repair.
+            if len(warnings) > before:
+                repaired = True
+        else:
+            warnings.append("empty tool call; terminated")
+            action = {"action": "terminate", "status": "fail"}
+            repaired = True
+    else:
+        name, args = _fallback_parse_text(text, warnings)
+        if name:
+            repaired = True
+            try:
+                action = _map_tool_action(name, args, warnings)
+            except ValueError as exc:
+                warnings.append(str(exc))
+                action = {"action": "terminate", "status": "fail"}
+        else:
+            m = _STATUS_RE.search(text)
+            status = m.group(1) if m else "fail"
+            warnings.append("no tool call; terminated")
+            action = {"action": "terminate", "status": status}
+            repaired = True
+
+    return {
+        "thinking": thinking,
+        "action": action,
+        "repaired": repaired,
+        "warnings": warnings,
+    }
