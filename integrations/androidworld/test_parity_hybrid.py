@@ -1291,7 +1291,12 @@ class NonGenericFlagGatingTests(unittest.TestCase):
 
             agent = _make_stub_agent([_Elem(text="foo.md")], goal, ["S1"], rank_fn=rank)
             agent.app = "markor"
-            agent.dev.foreground = lambda: "net.gsantner.markor"
+            # Leave dev.foreground at the stub default ("com.example.app") so
+            # _is_in_skill_foreground(skill) is False: the vlm_first intent branch
+            # (L1452) returns the same {"fallback": "unresolved_action"} dict and
+            # would otherwise fire first and mask the delete-stalled branch. Markor
+            # is still resolved via agent.app / skill.name, so the delete-stalled
+            # branch (L1461) is what genuinely fires in the ON case.
             return agent
 
         with mock.patch.dict(os.environ, self._flag_clean_env(), clear=True):
@@ -1303,8 +1308,13 @@ class NonGenericFlagGatingTests(unittest.TestCase):
         enabled["HOPA_NON_GENERIC"] = "1"
         with mock.patch.dict(os.environ, enabled, clear=True):
             agent = build()
-            out = agent._timed_rank({"goal": goal, "step": 3, "candidates": cands})
+            with mock.patch.object(
+                agent, "_is_markor_delete_stalled", wraps=agent._is_markor_delete_stalled
+            ) as stalled_spy:
+                out = agent._timed_rank({"goal": goal, "step": 3, "candidates": cands})
             self.assertEqual(out, {"fallback": True, "fallback_reason": "unresolved_action"})
+            self.assertTrue(stalled_spy.called, "_is_markor_delete_stalled must be reached")
+            self.assertTrue(stalled_spy.return_value, "delete-stalled branch must fire")
 
     def test_markor_ood_handoff_gated_by_flag(self):
         goal_mk = "Create a new note in Markor named a.md with text: hello"
