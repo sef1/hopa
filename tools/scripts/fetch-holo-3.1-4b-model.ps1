@@ -11,9 +11,9 @@
     skipped. Pass -Force to re-download, and -DryRun to print what would happen
     without downloading anything.
 
-    The expected sizes below are the Hugging Face reported sizes (3.59 GB and
-    367 MB, decimal). If a future upload changes the byte count, update the Size
-    values in $files.
+    The expected sizes below are the exact Hugging Face reported byte counts
+    (3,589,885,984 bytes for the GGUF and 366,895,360 bytes for the mmproj). If
+    a future upload changes the byte count, update the Size values in $files.
 
 .PARAMETER DryRun
     Print the URL, target path and expected size of each file, then exit without
@@ -45,10 +45,10 @@ $root = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 $targetDir = Join-Path $root 'integrations/androidworld/build/models/holo-3.1-4b'
 $baseUrl = 'https://huggingface.co/Mungert/Holo-3.1-4B-GGUF/resolve/main'
 
-# Name = remote filename, Size = expected byte count (HF-reported 3.59 GB / 367 MB).
+# Name = remote filename, Size = exact expected byte count from Hugging Face.
 $files = @(
-    @{ Name = 'Holo-3.1-4B-q4_k_m.gguf'; Size = 3590000000L }
-    @{ Name = 'Holo-3.1-4B-q8_0.mmproj';  Size = 367000000L }
+    @{ Name = 'Holo-3.1-4B-q4_k_m.gguf'; Size = 3589885984L }
+    @{ Name = 'Holo-3.1-4B-q8_0.mmproj';  Size = 366895360L }
 )
 
 function Format-Bytes([long]$Bytes) {
@@ -93,6 +93,7 @@ foreach ($file in $files) {
 
     $actual = (Get-Item -LiteralPath $path).Length
     if ($actual -ne $file.Size) {
+        Remove-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue
         throw ("Size mismatch for {0}: downloaded {1} bytes, expected {2} bytes." -f `
             $file.Name, $actual, $file.Size)
     }
