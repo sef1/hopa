@@ -53,6 +53,21 @@ def non_generic_enabled() -> bool:
     return bool(app_skills.is_enabled())
 
 
+def apply_holo_config(mai_config: MaiUiConfig, holo_config: HoloConfig) -> None:
+    """Copy Holo3.1-4B runtime settings onto a bare ``MaiUiConfig``.
+
+    The Holo backend reuses the MAI-UI controller/telemetry/ParamExtractor shape,
+    so only the Holo-specific fields are copied. Every other ``MaiUiConfig``
+    default (top_p, top_k, pixel limits, history images, thresholds, ...) is left
+    untouched so the mai_ui runtime behavior stays intact.
+    """
+    mai_config.model_name = holo_config.model_name
+    mai_config.quantization = holo_config.quantization
+    mai_config.temperature = holo_config.temperature
+    mai_config.max_tokens = holo_config.max_tokens
+    mai_config.context_size = holo_config.context_size
+
+
 _TAP_ACTION_TYPES = frozenset(("click", "tap", "double_tap", "long_press"))
 
 
@@ -272,11 +287,13 @@ class HopaAWAgentWithMaiFallback(p6.HopaAWAgentP6):
 
         if backend == "holo":
             holo_config = HoloConfig.from_env()
-            # The controller shares the MaiUiConfig shape; label it for the Holo
-            # backend so telemetry and ParamExtractor report the right identifiers.
+            # The controller shares the MaiUiConfig shape; copy the Holo runtime
+            # settings onto a bare config so telemetry and ParamExtractor report the
+            # right identifiers and Holo's temperature/max_tokens/context flow
+            # through (instead of being silently ignored in favor of the MAI-UI
+            # defaults).
             self.mai_config = MaiUiConfig()
-            self.mai_config.model_name = "Holo3.1-4B"
-            self.mai_config.quantization = "Q4_K_M"
+            apply_holo_config(self.mai_config, holo_config)
             self.mai_config.max_steps = int(self.max_steps)
             if vlm_client is None:
                 vlm_client = HoloOpenAiClient(
