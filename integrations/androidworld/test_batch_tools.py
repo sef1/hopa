@@ -12,6 +12,7 @@ _HERE = os.path.dirname(os.path.abspath(__file__))
 if _HERE not in sys.path:
     sys.path.insert(0, _HERE)
 
+import app_skills
 import compare_batch_results as cbr
 import launch_batch as lb
 import run_batch
@@ -192,6 +193,22 @@ class LaunchBatchTests(unittest.TestCase):
         self.assertEqual(ov["HOPA_NON_GENERIC"], "1")
         self.assertEqual(ov["HOPA_VLM_BACKEND"], "holo")
         self.assertEqual(ov["HOPA_HOLO_OPENAI_URL"], "http://127.0.0.1:8080/v1")
+
+    def test_app_skills_is_enabled_from_build_batch_env(self):
+        env_default, _ = lb.build_batch_env(quant="Q4_K_M", telemetry_path="build/q4.tel.jsonl")
+        env_non_generic, _ = lb.build_batch_env(
+            quant="Q4_K_M", telemetry_path="build/q4.tel.jsonl", non_generic=True
+        )
+        env_app_skills, _ = lb.build_batch_env(
+            quant="Q4_K_M", telemetry_path="build/q4.tel.jsonl", app_skills=True
+        )
+
+        with mock.patch.dict(os.environ, env_default, clear=True):
+            self.assertFalse(app_skills.is_enabled())
+        with mock.patch.dict(os.environ, env_non_generic, clear=True):
+            self.assertTrue(app_skills.is_enabled())
+        with mock.patch.dict(os.environ, env_app_skills, clear=True):
+            self.assertTrue(app_skills.is_enabled())
 
     def test_build_batch_env_holo_url_omitted_without_holo(self):
         _, ov = lb.build_batch_env(

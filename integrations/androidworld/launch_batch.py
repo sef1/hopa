@@ -130,13 +130,14 @@ def build_batch_env(
 ) -> Tuple[Dict[str, str], Dict[str, str]]:
     """Build subprocess env and explicit override dict for run_batch.py."""
     llm_gguf = resolve_quant_gguf(quant, mai_ui_gguf)
+    effective = bool(app_skills or non_generic)
     overrides: Dict[str, str] = {
         "NO_PROXY": "127.0.0.1,localhost",
         "no_proxy": "127.0.0.1,localhost",
         "PYTHONUTF8": "1",
         "HOPA_SKILLS_V1": "1" if skills_v1 else "0",
-        "HOPA_APP_SKILLS": "1" if app_skills else "0",
-        "HOPA_NON_GENERIC": "1" if non_generic else "0",
+        "HOPA_APP_SKILLS": "1" if effective else "0",
+        "HOPA_NON_GENERIC": "1" if effective else "0",
         "HOPA_VLM_BACKEND": vlm_backend,
         "HOPA_MAI_UI_STICKY_VLM": str(sticky_vlm),
         "HOPA_MAI_UI_SERVER": mai_ui_server,

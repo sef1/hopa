@@ -225,8 +225,8 @@ launch flags. The non-generic optimization is **OFF by default** — a plain
 
 | Flag | Env emitted | Default |
 | --- | --- | --- |
-| `--app-skills` | `HOPA_APP_SKILLS=1` | off (`0`) |
-| `--non-generic` | `HOPA_NON_GENERIC=1` | off (`0`) |
+| `--app-skills` | `HOPA_APP_SKILLS=1`, `HOPA_NON_GENERIC=1` | off (`0`) |
+| `--non-generic` | `HOPA_APP_SKILLS=1`, `HOPA_NON_GENERIC=1` | off (`0`) |
 | `--vlm-backend {mai_ui,holo}` | `HOPA_VLM_BACKEND=<value>` | `mai_ui` |
 | `--holo-openai-url <url>` | `HOPA_HOLO_OPENAI_URL=<url>` (only when `--vlm-backend holo`) | omitted |
 
