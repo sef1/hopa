@@ -108,7 +108,14 @@ class HoloOpenAiClient:
         )
         try:
             with urllib.request.urlopen(req, timeout=self.timeout_s) as resp:
-                return json.loads(resp.read().decode("utf-8"))
+                raw = resp.read()
+                text = raw.decode("utf-8", errors="replace") if isinstance(raw, bytes) else str(raw)
+                try:
+                    return json.loads(text)
+                except json.JSONDecodeError as exc:
+                    raise RuntimeError(
+                        f"HoloOpenAiClient invalid JSON response: {text.strip()[:500]}"
+                    ) from exc
         except urllib.error.HTTPError as exc:
             snippet = ""
             try:
@@ -120,6 +127,8 @@ class HoloOpenAiClient:
             raise RuntimeError(f"HoloOpenAiClient HTTP {exc.code}: {snippet}") from exc
         except urllib.error.URLError as exc:
             raise RuntimeError(f"HoloOpenAiClient connection error: {exc}") from exc
+        except OSError as exc:
+            raise RuntimeError(f"HoloOpenAiClient read error: {exc}") from exc
 
     @staticmethod
     def _extract_tool_calls(message: Dict[str, Any]) -> List[Dict[str, Any]]:

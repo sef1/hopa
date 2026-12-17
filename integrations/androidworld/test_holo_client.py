@@ -458,6 +458,64 @@ class HoloOpenAiClientTests(unittest.TestCase):
                 )
         self.assertIn("HoloOpenAiClient connection error:", str(cm_tools.exception))
 
+    def test_read_timeout_raises_runtime_error(self):
+        class _TimeoutResp:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self):
+                raise TimeoutError("timed out")
+
+        def _fake_urlopen(req, timeout=600.0):
+            return _TimeoutResp()
+
+        client = HoloOpenAiClient("http://127.0.0.1:8080/v1")
+        with mock.patch("urllib.request.urlopen", side_effect=_fake_urlopen):
+            with self.assertRaises(RuntimeError) as cm:
+                client.complete(messages=[{"role": "user", "content": "Hi"}], images_b64=[])
+        self.assertIn("read error", str(cm.exception))
+
+        with mock.patch("urllib.request.urlopen", side_effect=_fake_urlopen):
+            with self.assertRaises(RuntimeError) as cm_tools:
+                client.complete_tools(
+                    messages=[{"role": "user", "content": "Hi"}],
+                    images_b64=[],
+                    tools=[],
+                )
+        self.assertIn("read error", str(cm_tools.exception))
+
+    def test_invalid_json_response_raises_runtime_error(self):
+        class _BadJsonResp:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self):
+                return b'{"choices": [{"message": {"content": "'
+
+        def _fake_urlopen(req, timeout=600.0):
+            return _BadJsonResp()
+
+        client = HoloOpenAiClient("http://127.0.0.1:8080/v1")
+        with mock.patch("urllib.request.urlopen", side_effect=_fake_urlopen):
+            with self.assertRaises(RuntimeError) as cm:
+                client.complete(messages=[{"role": "user", "content": "Hi"}], images_b64=[])
+        self.assertIn("invalid JSON response", str(cm.exception))
+
+        with mock.patch("urllib.request.urlopen", side_effect=_fake_urlopen):
+            with self.assertRaises(RuntimeError) as cm_tools:
+                client.complete_tools(
+                    messages=[{"role": "user", "content": "Hi"}],
+                    images_b64=[],
+                    tools=[],
+                )
+        self.assertIn("invalid JSON response", str(cm_tools.exception))
+
     def test_jpeg_prefix_detected_as_image_jpeg_mime(self):
         captured = {}
         payload = {"choices": [{"message": {"content": "ok"}}]}
