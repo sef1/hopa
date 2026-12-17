@@ -26,6 +26,11 @@ EXPECTED_PACKAGES = {
     "simple_sms_messenger": "com.simplemobiletools.smsmessenger",
     "joplin": "net.cozic.joplin",
     "audio_recorder": "com.dimowner.audiorecorder",
+    "vlc": "org.videolan.vlc",
+    "osmand": "net.osmand",
+    "camera": "com.android.camera2",
+    "simple_gallery_pro": "com.simplemobiletools.gallery.pro",
+    "simple_draw_pro": "com.simplemobiletools.draw.pro",
 }
 
 EXPECTED_GOALS = {
@@ -43,6 +48,11 @@ EXPECTED_GOALS = {
     "simple_sms_messenger": "Send an SMS to +15551234567 saying On my way.",
     "joplin": "Open Joplin and count unchecked items in Ideas.",
     "audio_recorder": "Open Audio Recorder and record a short clip.",
+    "vlc": "Create a playlist titled Highlights in VLC.",
+    "osmand": "Add a location marker for Planken, Liechtenstein in the OsmAnd maps app.",
+    "camera": "Take one photo.",
+    "simple_gallery_pro": "In Simple Gallery Pro, copy receipt.jpg in DCIM and save a copy in Download.",
+    "simple_draw_pro": "Create a new drawing in Simple Draw Pro. Name it sketch.png.",
 }
 
 
@@ -59,9 +69,9 @@ class AppSkillsCatalogTests(unittest.TestCase):
             os.environ["HOPA_APP_SKILLS"] = self._orig_env
         app_skills.clear_cache()
 
-    def test_all_14_skills_load_and_cards_within_limit(self):
+    def test_all_19_skills_load_and_cards_within_limit(self):
         skills = app_skills.load_skills()
-        self.assertEqual(len(skills), 14)
+        self.assertEqual(len(skills), 19)
         by_name = {s.name: s for s in skills}
         self.assertEqual(set(by_name.keys()), set(EXPECTED_PACKAGES.keys()))
 
@@ -82,12 +92,23 @@ class AppSkillsCatalogTests(unittest.TestCase):
 
     def test_routing_flags_on_catalog(self):
         by_name = {s.name: s for s in app_skills.load_skills()}
+        vlm_first_apps = {
+            "clock",
+            "markor",
+            "files",
+            "vlc",
+            "osmand",
+            "camera",
+            "simple_gallery_pro",
+            "simple_draw_pro",
+        }
+        multi_item_apps = {"pro_expense", "retro_music", "vlc"}
         for name, skill in by_name.items():
-            self.assertEqual(skill.vlm_first, name in {"clock", "markor", "files"}, name)
-            self.assertEqual(skill.multi_item, name in {"pro_expense", "retro_music"}, name)
+            self.assertEqual(skill.vlm_first, name in vlm_first_apps, name)
+            self.assertEqual(skill.multi_item, name in multi_item_apps, name)
             self.assertEqual(
                 skill.suppress_early_commit,
-                name in {"pro_expense", "retro_music"},
+                name in multi_item_apps,
                 name,
             )
 
@@ -209,7 +230,15 @@ class AppSkillsCatalogTests(unittest.TestCase):
             )
         os.environ["HOPA_APP_SKILLS"] = "1"
         self.assertTrue(app_skills.is_enabled())
-        self.assertEqual(len(app_skills.load_skills()), 14)
+        self.assertEqual(len(app_skills.load_skills()), 19)
+
+        # Explicit app name ('VLC') must beat generic keyword ('playlist' on retro_music)
+        self.assertEqual(
+            app_skills.resolve_skill(
+                goal='Create a playlist titled "Ultimate Fails Series" with the following files in VLC: a.mp4'
+            ).name,
+            "vlc",
+        )
 
     def test_custom_dir_inline_yaml_and_card_truncation(self):
         long_card = "word " * 120  # 600 chars > MAX_CARD_CHARS (440)

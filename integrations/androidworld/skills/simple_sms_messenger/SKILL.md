@@ -15,7 +15,7 @@ suppress_early_commit: false
 ---
 
 ## Card
-Open target thread or `+` (`Start a conversation`), enter exact recipient phone/number -> message text -> tap Send/SMS button.
+New/Send: thread or `+` (`Start a conversation`), enter recipient -> message -> Send/SMS. Resend: open target thread -> long-press last sent message -> `Copy` -> paste into input box & Send. Forwarded info: open sender thread to read address first -> Back -> open/start recipient thread -> type that address -> Send.
 
 ## Pitfalls
 - Verify both the recipient number and the message body are placed in their distinct fields before tapping Send.

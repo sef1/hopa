@@ -330,14 +330,14 @@ def resolve_skill(
         for a in skill.app_names:
             span = _word_match_span(goal_lower, a)
             if span is not None:
-                rank = (span[0], 1, span[1])
+                rank = (1, span[0], span[1])
                 if best_rank is None or rank > best_rank:
                     best_rank = rank
                     best_skill = skill
         for kw in skill.keywords:
             span = _word_match_span(goal_lower, kw)
             if span is not None:
-                rank = (span[0], 0, span[1])
+                rank = (0, span[0], span[1])
                 if best_rank is None or rank > best_rank:
                     best_rank = rank
                     best_skill = skill
