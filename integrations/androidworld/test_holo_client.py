@@ -590,6 +590,17 @@ class HoloReplayRoundTripTests(unittest.TestCase):
             self.assertIn("tool_calls", m)
             self.assertEqual(m["content"], "")
 
+        # (b2) tool-result messages survive verbatim with tool_call_id intact.
+        tool_msgs = [m for m in expanded if m["role"] == "tool"]
+        self.assertEqual(len(tool_msgs), 2)
+        self.assertEqual(
+            [m["tool_call_id"] for m in tool_msgs],
+            ["call_0", "call_1"],
+        )
+        for m in tool_msgs:
+            self.assertEqual(m["content"], "ok")
+            self.assertNotIn("<__media__>", m["content"])
+
         # (c) every replayed arguments key exists in the matching schema properties.
         schema_props = {
             t["function"]["name"]: t["function"]["parameters"]["properties"]

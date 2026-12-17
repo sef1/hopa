@@ -79,9 +79,10 @@ class HoloOpenAiClient:
         img_idx = 0
         api_messages: List[Dict[str, Any]] = []
         for msg in messages:
-            # Replayed assistant tool-call turns must pass through untouched;
-            # rebuilding them as {role, content} would drop their tool_calls.
-            if "tool_calls" in msg:
+            # Replayed assistant tool-call turns and tool-result turns must pass
+            # through untouched; rebuilding them as {role, content} would drop
+            # their tool_calls / tool_call_id.
+            if "tool_calls" in msg or msg.get("role") == "tool":
                 api_messages.append(msg)
                 continue
             content_str = msg.get("content") or ""

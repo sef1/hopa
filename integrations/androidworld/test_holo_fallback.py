@@ -94,6 +94,67 @@ class HoloMessagesTests(unittest.TestCase):
         self.assertIn("tool_calls", assistant[0])
         self.assertEqual(assistant[0]["tool_calls"][0]["function"]["name"], "click")
 
+    def test_trajectory_replay_interleaves_assistant_tool_and_user_strictly(self):
+        trajectory = [
+            ("h0", {"action": "click", "coordinate": [100, 100]}),
+            ("h1", {"action": "type", "text": "pixel 9"}),
+        ]
+        msgs = build_holo_messages(
+            goal="Goal", step=2, screen_width=1080, screen_height=2400,
+            trajectory=trajectory,
+        )
+        # Drop the leading system message: the replay is user -> assistant ->
+        # tool -> user -> assistant -> tool -> final user.
+        replay = msgs[1:]
+        self.assertEqual(replay[-1]["role"], "user")
+        # The final current-screen user turn is a user turn, so the sequence of
+        # non-final turns must alternate user/assistant/tool and end right before
+        # the final user turn.
+        body = replay[:-1]
+        self.assertTrue(body, "expected prior replay turns before the final user")
+        expected_roles = ["user", "assistant", "tool"] * len(trajectory)
+        self.assertEqual([m["role"] for m in body], expected_roles)
+        # Every assistant with tool_calls is immediately followed by a matching
+        # tool message carrying tool_call_id f"call_<idx>" and content "ok".
+        for i in range(0, len(body), 3):
+            user, assistant, tool = body[i], body[i + 1], body[i + 2]
+            self.assertEqual(user["role"], "user")
+            self.assertIn("<__media__>", user["content"])
+            self.assertEqual(assistant["role"], "assistant")
+            self.assertIn("tool_calls", assistant)
+            call_id = assistant["tool_calls"][0]["id"]
+            self.assertEqual(tool["role"], "tool")
+            self.assertEqual(tool["tool_call_id"], call_id)
+            self.assertEqual(tool["content"], "ok")
+            self.assertNotIn("<__media__>", tool["content"])
+        # No trailing assistant/tool messages after the final user turn.
+        self.assertEqual(msgs[-1]["role"], "user")
+
+    def test_tool_result_messages_use_matching_call_ids(self):
+        trajectory = [
+            ("h0", {"action": "click", "coordinate": [100, 100]}),
+            ("h1", {"action": "open", "text": "Settings"}),
+        ]
+        msgs = build_holo_messages(
+            goal="Goal", step=2, screen_width=1080, screen_height=2400,
+            trajectory=trajectory,
+        )
+        assistant_ids = [
+            m["tool_calls"][0]["id"]
+            for m in msgs if m["role"] == "assistant"
+        ]
+        tool_ids = [
+            m["tool_call_id"]
+            for m in msgs if m["role"] == "tool"
+        ]
+        self.assertEqual(assistant_ids, ["call_0", "call_1"])
+        self.assertEqual(tool_ids, ["call_0", "call_1"])
+        # No <__media__> placeholder ever appears in a tool message.
+        for m in msgs:
+            if m["role"] == "tool":
+                self.assertNotIn("<__media__>", m.get("content", ""))
+                self.assertEqual(m.get("content"), "ok")
+
     def test_has_screenshot_false_omits_final_media(self):
         msgs = build_holo_messages(
             goal="Goal", step=0, screen_width=1080, screen_height=2400,

@@ -239,9 +239,9 @@ def build_holo_messages(
     ``HoloOpenAiClient`` expands with the image — unless ``has_screenshot`` is
     ``False``, in which case the final ``<__media__>`` placeholder is omitted so
     the placeholder count stays aligned with the caller's image list. Prior
-    trajectory steps are replayed as (user screenshot, assistant tool-call)
-    pairs, capped so the total number of screenshot user turns never exceeds
-    ``MAX_SCREENSHOTS``.
+    trajectory steps are replayed as (user screenshot, assistant tool-call,
+    tool-result) triples, capped so the total number of screenshot user turns
+    never exceeds ``MAX_SCREENSHOTS``.
     """
     messages: List[Dict[str, Any]] = [
         {"role": "system", "content": build_holo_system_prompt(available_apps)}
@@ -277,6 +277,15 @@ def build_holo_messages(
             action = entry
         messages.append({"role": "user", "content": _observation("<__media__>")})
         messages.append(_action_to_assistant_tool_call(idx, action))
+        # OpenAI/llama-server tool templates require a tool message after every
+        # assistant tool_call. Emit a matching {"role": "tool", ...} turn with a
+        # plain "ok" result (no <__media__>) so the replayed trajectory stays
+        # schema-valid for the --jinja tool template.
+        messages.append({
+            "role": "tool",
+            "tool_call_id": f"call_{idx}",
+            "content": "ok",
+        })
 
     media = "<__media__>\n" if has_screenshot else ""
     messages.append({"role": "user", "content": _observation(media + "\n".join(ctx))})
