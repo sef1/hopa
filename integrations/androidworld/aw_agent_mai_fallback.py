@@ -41,6 +41,18 @@ from param_extractor import ParamExtractor, is_value_used
 from runtime_logger import ModelRuntimeLogger, TimedScorer
 
 
+def non_generic_enabled() -> bool:
+    """True when the non-generic/app-specific optimization flag is enabled.
+
+    Mirrors ``app_skills.is_enabled()`` so every app-specific hint/veto/routing
+    branch in this module is controlled by the same flag (``HOPA_NON_GENERIC``,
+    default OFF; ``HOPA_APP_SKILLS`` kept as a backward-compatible alias).
+    """
+    if app_skills is None:
+        return False
+    return bool(app_skills.is_enabled())
+
+
 _TAP_ACTION_TYPES = frozenset(("click", "tap", "double_tap", "long_press"))
 
 
@@ -655,32 +667,33 @@ class HopaAWAgentWithMaiFallback(p6.HopaAWAgentP6):
                         lbl = hit if isinstance(hit, str) else ((side_lbl or last_act.get("label") or last_tap or "").strip() or "The input field")
                         focus_hints.append(f"'{lbl}' is already focused and empty — emit type(...) now instead of clicking it again.")
 
-        goal_low = (goal or "").lower()
-        is_clock = (skill is not None and getattr(skill, "name", "") == "clock") or "clock" in (getattr(self, "app", None) or "").lower()
-        if is_clock and "stopwatch" in goal_low and els:
-            has_pause = False
-            has_start = False
-            for e in els:
-                vis = (e.get("visible", True) is not False) if isinstance(e, dict) else (getattr(e, "is_visible", True) is not False)
-                if not vis:
-                    continue
-                txt = (e.get("text") if isinstance(e, dict) else getattr(e, "text", None)) or ""
-                desc = (e.get("description") or e.get("content_description") if isinstance(e, dict) else getattr(e, "content_description", None)) or ""
-                tok = str(txt or desc).strip().lower()
-                if tok == "pause":
-                    has_pause = True
-                elif tok == "start":
-                    has_start = True
-            if has_pause:
-                focus_hints.append(
-                    "Stopwatch button currently reads 'Pause', meaning it IS RUNNING right now — "
-                    "emit terminate('success') immediately; DO NOT click Pause."
-                )
-            elif has_start:
-                focus_hints.append(
-                    "Stopwatch button currently reads 'Start' (PAUSED) — "
-                    "tap 'Start' once so it changes to 'Pause'."
-                )
+        if non_generic_enabled():
+            goal_low = (goal or "").lower()
+            is_clock = (skill is not None and getattr(skill, "name", "") == "clock") or "clock" in (getattr(self, "app", None) or "").lower()
+            if is_clock and "stopwatch" in goal_low and els:
+                has_pause = False
+                has_start = False
+                for e in els:
+                    vis = (e.get("visible", True) is not False) if isinstance(e, dict) else (getattr(e, "is_visible", True) is not False)
+                    if not vis:
+                        continue
+                    txt = (e.get("text") if isinstance(e, dict) else getattr(e, "text", None)) or ""
+                    desc = (e.get("description") or e.get("content_description") if isinstance(e, dict) else getattr(e, "content_description", None)) or ""
+                    tok = str(txt or desc).strip().lower()
+                    if tok == "pause":
+                        has_pause = True
+                    elif tok == "start":
+                        has_start = True
+                if has_pause:
+                    focus_hints.append(
+                        "Stopwatch button currently reads 'Pause', meaning it IS RUNNING right now — "
+                        "emit terminate('success') immediately; DO NOT click Pause."
+                    )
+                elif has_start:
+                    focus_hints.append(
+                        "Stopwatch button currently reads 'Start' (PAUSED) — "
+                        "tap 'Start' once so it changes to 'Pause'."
+                    )
 
         extracted = getattr(self, "_extracted_params", None)
         if extracted and els:
@@ -694,20 +707,21 @@ class HopaAWAgentWithMaiFallback(p6.HopaAWAgentP6):
             pending_sel: list[str] = []
             visible_blob = self._visible_text_blob(els)
             label_blob = self._dropdown_label_blob(els, visible_blob)
-            pending_cats = [
-                cat for cat in self._extracted_category_values(extracted)
-                if not is_value_used(cat, tapped_labels) and not is_value_used(cat, typed_used)
-            ]
-            for cat in pending_cats:
-                if not re.search(rf"\b{re.escape(cat.lower())}\b", visible_blob):
-                    chip_loc = self._category_chip_location_hint(els)
-                    focus_hints.append(
-                        f"Category '{cat}' is NOT selected yet (scrolled off-screen — swipe left "
-                        f"horizontally on the category chip row{chip_loc} to reveal '{cat}', select it, "
-                        f"and only then tap Save)."
-                    )
-                    break
-                pending_sel.append(cat)
+            if non_generic_enabled():
+                pending_cats = [
+                    cat for cat in self._extracted_category_values(extracted)
+                    if not is_value_used(cat, tapped_labels) and not is_value_used(cat, typed_used)
+                ]
+                for cat in pending_cats:
+                    if not re.search(rf"\b{re.escape(cat.lower())}\b", visible_blob):
+                        chip_loc = self._category_chip_location_hint(els)
+                        focus_hints.append(
+                            f"Category '{cat}' is NOT selected yet (scrolled off-screen — swipe left "
+                            f"horizontally on the category chip row{chip_loc} to reveal '{cat}', select it, "
+                            f"and only then tap Save)."
+                        )
+                        break
+                    pending_sel.append(cat)
             for lk in ("phone_label", "label", "type"):
                 lv = str(extracted.get(lk) or "").strip()
                 if lv and not re.search(rf"\b{re.escape(lv.lower())}\b", label_blob):
@@ -1221,7 +1235,7 @@ class HopaAWAgentWithMaiFallback(p6.HopaAWAgentP6):
                 tapped_low = [v.lower() for v in tapped_labels]
                 last_tap_low = (getattr(self.dev, "last_tap", None) or "").strip().lower()
                 multi_cnt = getattr(self.param_extractor, "_multi_item_count", 0) or 0
-                if last_tap_low == "create" and not any("add to playlist" in lb for lb in tapped_low):
+                if non_generic_enabled() and last_tap_low == "create" and not any("add to playlist" in lb for lb in tapped_low):
                     if multi_cnt >= 2 or self._PLAYLIST_ITEMS_GOAL_RE.search(goal or ""):
                         self.allow_commit = False
                 if getattr(skill, "multi_item", False) and multi_cnt >= 2:
@@ -1243,7 +1257,7 @@ class HopaAWAgentWithMaiFallback(p6.HopaAWAgentP6):
                     for c in cats
                 ):
                     self.allow_commit = False
-            if self._is_calendar_end_time_missing(goal, typed_used, skill):
+            if non_generic_enabled() and self._is_calendar_end_time_missing(goal, typed_used, skill):
                 self.allow_commit = False
             if self._is_prepend_header_on_nonempty_editor(goal) and (not typed_any or pending):
                 self.allow_commit = False
@@ -1418,7 +1432,7 @@ class HopaAWAgentWithMaiFallback(p6.HopaAWAgentP6):
             and not self._skill_v0_owns_flow(req["goal"], v0_dec)
             and not self._slider_owns_flow(req["goal"])
         ):
-            if (
+            if non_generic_enabled() and (
                 step_idx >= 1
                 and skill is not None
                 and generic_guards.goal_requires_vlm_first(
@@ -1427,11 +1441,11 @@ class HopaAWAgentWithMaiFallback(p6.HopaAWAgentP6):
                 and self._is_in_skill_foreground(skill, req=req)
             ):
                 return self._return_vlm_fallback("unresolved_action")
-            if self._is_markor_delete_stalled(req["goal"], step_idx, skill, last_log):
+            if non_generic_enabled() and self._is_markor_delete_stalled(req["goal"], step_idx, skill, last_log):
                 return self._return_vlm_fallback("unresolved_action")
             if self._is_prepend_header_on_nonempty_editor(req["goal"]):
                 return self._return_vlm_fallback("unresolved_action")
-            if (
+            if non_generic_enabled() and (
                 skill is not None
                 and skill.name == "markor"
                 and not self._form_guard_has_pending_fill(fg)

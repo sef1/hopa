@@ -747,6 +747,23 @@ class HarnessSkillUpgradesTests(unittest.TestCase):
 
 
 class Phase1AppSkillHybridHooksTests(unittest.TestCase):
+    def setUp(self):
+        # These tests exercise app-specific hint/veto/routing branches, which are now
+        # gated on the non-generic flag (default OFF). Enable it so they keep testing
+        # the flag-ON behavior; NonGenericFlagGatingTests covers the OFF path.
+        self._orig_env = {
+            k: os.environ.get(k) for k in ("HOPA_NON_GENERIC", "HOPA_APP_SKILLS")
+        }
+        os.environ["HOPA_NON_GENERIC"] = "1"
+        os.environ.pop("HOPA_APP_SKILLS", None)
+
+    def tearDown(self):
+        for k, v in self._orig_env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
     def test_app_skill_card_passed_to_vlm_and_disabled_by_env(self):
         goal = "Run the stopwatch."
         pause_btn = _Elem(text="Start", bbox=[400, 1800, 680, 2000])
@@ -1095,6 +1112,55 @@ class Phase1AppSkillHybridHooksTests(unittest.TestCase):
             "candidates": [{"kind": "node", "ref": "i0"}, {"kind": "node", "ref": "i1"}, {"kind": "finish", "id": "finish"}],
         })
         self.assertEqual(res_mk, {"fallback": True, "fallback_reason": "unresolved_action"})
+
+
+class NonGenericFlagGatingTests(unittest.TestCase):
+    """HOPA_NON_GENERIC (default OFF) gates the app-specific hint/veto/routing branches."""
+
+    @staticmethod
+    def _flag_clean_env():
+        return {k: v for k, v in os.environ.items() if k not in ("HOPA_NON_GENERIC", "HOPA_APP_SKILLS")}
+
+    def test_resolve_active_skill_transitively_gated_by_flag(self):
+        goal = "Run the stopwatch."
+
+        def build():
+            agent = _make_stub_agent([_Elem(text="Start", bbox=[400, 1800, 680, 2000])], goal, ["S0", "S1"])
+            agent.dev.foreground = lambda: "com.google.android.deskclock"
+            return agent
+
+        with mock.patch.dict(os.environ, self._flag_clean_env(), clear=True):
+            self.assertIsNone(build()._resolve_active_skill(goal))
+
+        enabled = self._flag_clean_env()
+        enabled["HOPA_NON_GENERIC"] = "1"
+        with mock.patch.dict(os.environ, enabled, clear=True):
+            skill = build()._resolve_active_skill(goal)
+            self.assertIsNotNone(skill)
+            self.assertEqual(skill.name, "clock")
+
+    def test_clock_stopwatch_hint_gated_by_flag(self):
+        goal = "Run the stopwatch."
+        pause_btn = _Elem(text="Pause", bbox=[400, 1800, 680, 2000])
+
+        def build():
+            agent = _make_stub_agent([pause_btn], goal, ["S0", "S1"])
+            agent.dev.foreground = lambda: "com.google.android.deskclock"
+            return agent
+
+        with mock.patch.dict(os.environ, self._flag_clean_env(), clear=True):
+            agent = build()
+            agent._vlm_decide({"goal": goal, "step": 2, "reason": "unresolved_action", "screen_hash": "H1"})
+            content = agent.vlm_client.calls[-1]["messages"][-1]["content"]
+            self.assertNotIn("Stopwatch button currently reads", content)
+
+        enabled = self._flag_clean_env()
+        enabled["HOPA_NON_GENERIC"] = "1"
+        with mock.patch.dict(os.environ, enabled, clear=True):
+            agent = build()
+            agent._vlm_decide({"goal": goal, "step": 2, "reason": "unresolved_action", "screen_hash": "H2"})
+            content = agent.vlm_client.calls[-1]["messages"][-1]["content"]
+            self.assertIn("Stopwatch button currently reads 'Pause', meaning it IS RUNNING right now", content)
 
 
 if __name__ == "__main__":

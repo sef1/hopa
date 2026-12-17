@@ -2,6 +2,8 @@
 """Offline tests for skill_v1 + hook. Evidence classes printed separately: RECORDED (real Settings-home screen and real
 scores from the 29 Nov P5 run, obs02) and SYNTHETIC (hand-built, labelled). No device, no scorer, no network."""
 import json, os, unittest
+from unittest import mock
+
 import skill_v1 as s
 import skill_v1_hook as h
 
@@ -82,6 +84,23 @@ class Recorded(unittest.TestCase):
         self.assertNotIn(len(cands) - 1, dec["overrides"])  # finish never vetoed (cap must end the episode)
 
 class Synthetic(unittest.TestCase):
+    def setUp(self):
+        # The edited_<target> distractor guard is an app-specific optimization gated
+        # on the non-generic flag; enable it so these offline logic tests exercise
+        # the exact-boundary behavior (a dedicated test covers OFF/ON gating).
+        self._orig_env = {
+            k: os.environ.get(k) for k in ("HOPA_NON_GENERIC", "HOPA_APP_SKILLS")
+        }
+        os.environ["HOPA_NON_GENERIC"] = "1"
+        os.environ.pop("HOPA_APP_SKILLS", None)
+
+    def tearDown(self):
+        for k, v in self._orig_env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
     def test_tokens_verb_target(self):
         self.assertEqual(s.goal_verb("Delete the note named Budget"), "delete")
         self.assertEqual(s.goal_verb("Create a folder called X"), "create")
@@ -194,6 +213,18 @@ class Synthetic(unittest.TestCase):
             )["state"],
             "not_holds",
         )
+
+    def test_edited_filename_distractor_guard_gated_by_flag(self):
+        # The edited_<target> distractor guard is app-specific: it is inert when the
+        # non-generic flag is OFF (plain substring match) and active when ON (exact
+        # token boundary rejects the prefixed variant).
+        target = "q2a8_fancy_banana.mp3"
+        edited = "edited_q2a8_fancy_banana.mp3"
+        with mock.patch.dict(os.environ, {"HOPA_NON_GENERIC": "0", "HOPA_APP_SKILLS": "0"}):
+            self.assertTrue(s._target_in_text(target, edited))
+        with mock.patch.dict(os.environ, {"HOPA_NON_GENERIC": "1", "HOPA_APP_SKILLS": "1"}):
+            self.assertFalse(s._target_in_text(target, edited))
+            self.assertTrue(s._target_in_text(target, target))
 
     def test_tracker_delete_triggered(self):
         t = s.Tracker()
