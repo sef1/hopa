@@ -352,7 +352,7 @@ class _FakeToolClient:
         self.calls = []
 
     def complete_tools(self, messages, images_b64, tools, tool_choice="required",
-                       max_tokens=1024, temperature=0.8):
+                       max_tokens=1024, temperature=0.8, top_p=None, top_k=None):
         self.calls.append({
             "messages": messages,
             "images_b64": images_b64,
@@ -360,6 +360,8 @@ class _FakeToolClient:
             "tool_choice": tool_choice,
             "max_tokens": max_tokens,
             "temperature": temperature,
+            "top_p": top_p,
+            "top_k": top_k,
         })
         return self.completion
 
@@ -486,6 +488,8 @@ class HoloConfigCopyTests(unittest.TestCase):
         self.assertEqual(len(client.calls), 1)
         self.assertEqual(client.calls[0]["temperature"], 0.8)
         self.assertEqual(client.calls[0]["max_tokens"], 1024)
+        self.assertEqual(client.calls[0]["top_p"], mai.top_p)
+        self.assertEqual(client.calls[0]["top_k"], mai.top_k)
 
 
 class HoloControllerTests(unittest.TestCase):

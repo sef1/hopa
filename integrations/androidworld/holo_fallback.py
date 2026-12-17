@@ -682,6 +682,8 @@ class HoloFallbackController(MaiUiFallbackController):
             tool_choice="required",
             max_tokens=max_tokens,
             temperature=temperature,
+            top_p=self.config.top_p,
+            top_k=self.config.top_k,
         )
 
     def _invoke_vlm_qa(
