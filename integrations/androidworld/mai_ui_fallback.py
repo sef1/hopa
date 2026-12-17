@@ -1164,7 +1164,7 @@ class MaiUiFallbackController:
         images = [shot_b64] if shot_b64 else []
 
         def _invoke():
-            return self._invoke_vlm(messages, images, self.config.temperature, self.config.max_tokens)
+            return self._invoke_vlm_qa(messages, images, self.config.temperature, self.config.max_tokens)
 
         if self.telemetry is not None:
             completion = self.telemetry.measure_call(
@@ -1397,6 +1397,30 @@ class MaiUiFallbackController:
         Mirrors the exact ``vlm_client.complete`` call that ``decide``/``answer_query``
         used before the hook split (same kwargs, same values). Overridden by
         ``HoloFallbackController`` to route through ``complete_tools``.
+        """
+        return self.vlm_client.complete(
+            messages=messages,
+            images_b64=images,
+            max_tokens=max_tokens,
+            temperature=temperature,
+            top_p=self.config.top_p,
+            top_k=self.config.top_k,
+        )
+
+    def _invoke_vlm_qa(
+        self,
+        messages: List[Dict[str, str]],
+        images: List[str],
+        temperature: float,
+        max_tokens: int,
+    ) -> Any:
+        """Invoke the fallback VLM for a plain-text QA call and return its completion.
+
+        Mirrors the exact ``vlm_client.complete`` call ``answer_query`` used before
+        the QA hook split (same kwargs, same values). This is a *separate* hook
+        from :meth:`_invoke_vlm` so a tool-calling backend (Holo) can keep routing
+        its decision path through ``complete_tools`` while QA goes through plain
+        ``complete()`` (a tool-call reply leaves ``completion.text`` empty).
         """
         return self.vlm_client.complete(
             messages=messages,

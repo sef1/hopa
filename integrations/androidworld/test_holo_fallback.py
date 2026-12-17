@@ -22,6 +22,7 @@ from holo_fallback import (
     build_holo_messages,
     build_holo_system_prompt,
     parse_holo_reply,
+    resolve_vlm_backend,
 )
 from mai_ui_fallback import MaiUiConfig
 from runtime_logger import ModelRuntimeLogger
@@ -92,6 +93,16 @@ class HoloMessagesTests(unittest.TestCase):
         self.assertEqual(len(assistant), 2)
         self.assertIn("tool_calls", assistant[0])
         self.assertEqual(assistant[0]["tool_calls"][0]["function"]["name"], "click")
+
+    def test_has_screenshot_false_omits_final_media(self):
+        msgs = build_holo_messages(
+            goal="Goal", step=0, screen_width=1080, screen_height=2400,
+            has_screenshot=False,
+        )
+        last = msgs[-1]
+        self.assertEqual(last["role"], "user")
+        self.assertNotIn("<__media__>", last["content"])
+        self.assertIn("Goal: Goal", last["content"])
 
 
 class HoloParserTests(unittest.TestCase):
@@ -213,6 +224,54 @@ class _FakeToolClient:
         return self.completion
 
 
+class _FakeTextClient:
+    """Minimal text-completion client that records each `complete` call and
+    returns a fixed text-only `HoloCompletion` (the QA path)."""
+
+    def __init__(self, completion):
+        self.completion = completion
+        self.calls = []
+
+    def complete(self, messages, images_b64, max_tokens=1024, temperature=0.8,
+                 top_p=0.8, top_k=20):
+        self.calls.append({
+            "messages": messages,
+            "images_b64": images_b64,
+            "max_tokens": max_tokens,
+            "temperature": temperature,
+            "top_p": top_p,
+            "top_k": top_k,
+        })
+        return self.completion
+
+
+class BackendSelectionTests(unittest.TestCase):
+    """Backend-selection helper (`resolve_vlm_backend`) used by the agent `__init__`."""
+
+    def test_backend_unset_defaults_to_mai_ui(self):
+        self.assertEqual(resolve_vlm_backend({}), "mai_ui")
+
+    def test_backend_explicit_mai_ui(self):
+        self.assertEqual(resolve_vlm_backend({"HOPA_VLM_BACKEND": "mai_ui"}), "mai_ui")
+
+    def test_backend_holo_selected(self):
+        self.assertEqual(
+            resolve_vlm_backend({
+                "HOPA_VLM_BACKEND": "holo",
+                "HOPA_HOLO_OPENAI_URL": "http://127.0.0.1:8080/v1",
+            }),
+            "holo",
+        )
+
+    def test_backend_holo_missing_url_raises(self):
+        with self.assertRaises(RuntimeError):
+            resolve_vlm_backend({"HOPA_VLM_BACKEND": "holo"})
+
+    def test_backend_unknown_raises(self):
+        with self.assertRaises(RuntimeError):
+            resolve_vlm_backend({"HOPA_VLM_BACKEND": "bogus"})
+
+
 class HoloControllerTests(unittest.TestCase):
     """HoloFallbackController end-to-end via MaiUiFallbackController.decide()."""
 
@@ -260,6 +319,48 @@ class HoloControllerTests(unittest.TestCase):
         self.assertEqual(result["action"]["text"], "Wi-Fi is off.")
         self.assertNotIn("stop", result["action"])
         self.assertFalse(result["stop"])
+
+    def test_answer_query_returns_text_via_invoke_vlm_qa(self):
+        comp = _completion(text="Wi-Fi is off.")
+        client = _FakeTextClient(comp)
+        cfg = MaiUiConfig(model_name="Holo3.1-4B", quantization="Q4_K_M")
+        ctrl = HoloFallbackController(client, config=cfg)
+        answer = ctrl.answer_query(
+            request_id="r1",
+            goal="Is Wi-Fi on?",
+            screenshot_bytes=b"\x89PNG\r\n\x1a\n",
+        )
+        self.assertEqual(answer, "Wi-Fi is off.")
+        # QA routed through plain complete() (not complete_tools), with the
+        # config's top_p/top_k and no tool_choice.
+        self.assertEqual(len(client.calls), 1)
+        call = client.calls[0]
+        self.assertEqual(call["top_p"], cfg.top_p)
+        self.assertEqual(call["top_k"], cfg.top_k)
+        self.assertNotIn("tool_choice", call)
+
+    def test_empty_current_screenshot_omits_final_media_turn(self):
+        cfg = MaiUiConfig(model_name="Holo3.1-4B", quantization="Q4_K_M")
+        ctrl = HoloFallbackController(_FakeToolClient(_completion()), config=cfg)
+        messages, images = ctrl._build_decision_messages(
+            goal="Turn on Wi-Fi",
+            current_b64="",
+            step=0,
+            screen_width=1080,
+            screen_height=2400,
+        )
+        self.assertEqual(images, [])
+        last = messages[-1]
+        self.assertEqual(last["role"], "user")
+        self.assertNotIn("<__media__>", last["content"])
+        self.assertIn("Goal: Turn on Wi-Fi", last["content"])
+        # Placeholder count stays aligned with the (empty) image list.
+        placeholders = sum(
+            m["content"].count("<__media__>")
+            for m in messages
+            if m["role"] == "user" and isinstance(m["content"], str)
+        )
+        self.assertEqual(placeholders, len(images))
 
 
 if __name__ == "__main__":

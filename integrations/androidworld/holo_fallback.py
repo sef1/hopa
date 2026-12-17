@@ -34,6 +34,7 @@ Coordinate convention: Holo emits integers in [0, 1000]; they are rescaled to th
 from __future__ import annotations
 
 import json
+import os
 import re
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
@@ -41,6 +42,32 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 # guard/confirmation/loop-detection pipeline. `mai_ui_fallback` is a sibling
 # module in this package (stdlib only, no network) so this stays offline-testable.
 from mai_ui_fallback import MaiUiConfig, MaiUiFallbackController
+
+
+def resolve_vlm_backend(env: Optional[Dict[str, str]] = None) -> str:
+    """Resolve the fallback VLM backend from ``HOPA_VLM_BACKEND`` (default ``mai_ui``).
+
+    Returns ``"mai_ui"`` or ``"holo"``. Raises ``RuntimeError`` for an unknown
+    value, or when ``holo`` is requested but ``HOPA_HOLO_OPENAI_URL`` is not set.
+    ``HoloConfig.from_env()`` supplies a default URL, so the presence check must
+    read the environment directly to distinguish "unset" from "defaulted".
+    """
+    env = os.environ if env is None else env
+    backend = (env.get("HOPA_VLM_BACKEND") or "").strip().lower()
+    if backend in ("", "mai_ui", "mai-ui", "maiui"):
+        return "mai_ui"
+    if backend == "holo":
+        if not (env.get("HOPA_HOLO_OPENAI_URL") or "").strip():
+            raise RuntimeError(
+                "HOPA_VLM_BACKEND=holo requires HOPA_HOLO_OPENAI_URL to be set to the "
+                "Holo3.1-4B llama-server OpenAI-compatible endpoint "
+                "(e.g. http://127.0.0.1:8080/v1)."
+            )
+        return "holo"
+    raise RuntimeError(
+        f"unknown HOPA_VLM_BACKEND value {backend!r} (expected 'mai_ui' or 'holo')"
+    )
+
 
 # Normalized output coordinate scale (MAI-UI contract).
 SCALE_MAX = 999
@@ -203,14 +230,18 @@ def build_holo_messages(
     prior_actions_text: str = "",
     loop_warning: str = "",
     note: str = "",
+    has_screenshot: bool = True,
 ) -> List[Dict[str, Any]]:
     """Build the OpenAI message list for a Holo tool-calling step.
 
     The current screenshot becomes the final user turn, wrapped in
     ``<observation>`` tags and carrying the ``<__media__>`` placeholder that
-    ``HoloOpenAiClient`` expands with the image. Prior trajectory steps are
-    replayed as (user screenshot, assistant tool-call) pairs, capped so the total
-    number of screenshot user turns never exceeds ``MAX_SCREENSHOTS``.
+    ``HoloOpenAiClient`` expands with the image — unless ``has_screenshot`` is
+    ``False``, in which case the final ``<__media__>`` placeholder is omitted so
+    the placeholder count stays aligned with the caller's image list. Prior
+    trajectory steps are replayed as (user screenshot, assistant tool-call)
+    pairs, capped so the total number of screenshot user turns never exceeds
+    ``MAX_SCREENSHOTS``.
     """
     messages: List[Dict[str, Any]] = [
         {"role": "system", "content": build_holo_system_prompt(available_apps)}
@@ -247,7 +278,8 @@ def build_holo_messages(
         messages.append({"role": "user", "content": _observation("<__media__>")})
         messages.append(_action_to_assistant_tool_call(idx, action))
 
-    messages.append({"role": "user", "content": _observation("<__media__>\n" + "\n".join(ctx))})
+    media = "<__media__>\n" if has_screenshot else ""
+    messages.append({"role": "user", "content": _observation(media + "\n".join(ctx))})
     return messages
 
 
@@ -585,6 +617,7 @@ class HoloFallbackController(MaiUiFallbackController):
             prior_actions_text=prior_actions_text,
             loop_warning=early_loop_warning,
             note=note,
+            has_screenshot=bool(current_b64),
         )
         images = [item.screenshot_b64 for item in prior]
         if current_b64:
@@ -605,6 +638,30 @@ class HoloFallbackController(MaiUiFallbackController):
             tool_choice="required",
             max_tokens=max_tokens,
             temperature=temperature,
+        )
+
+    def _invoke_vlm_qa(
+        self,
+        messages: List[Dict[str, Any]],
+        images: List[str],
+        temperature: float,
+        max_tokens: int,
+    ) -> Any:
+        """QA path: plain ``complete()``, never ``complete_tools()``.
+
+        ``answer_query`` already built the plain-text QA messages (QA system
+        prompt + ``<__media__>`` user turn) and the aligned screenshot list; they
+        are forwarded straight to the text-completion endpoint so
+        ``completion.text`` carries the answer (a tool-calling reply would leave
+        ``completion.text`` empty).
+        """
+        return self.vlm_client.complete(
+            messages=messages,
+            images_b64=images,
+            max_tokens=max_tokens,
+            temperature=temperature,
+            top_p=self.config.top_p,
+            top_k=self.config.top_k,
         )
 
     def _parse_vlm_reply(self, completion: Any) -> Dict[str, Any]:

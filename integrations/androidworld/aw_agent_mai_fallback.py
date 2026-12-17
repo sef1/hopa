@@ -28,6 +28,8 @@ try:
 except Exception:
     app_skills = None  # type: ignore
 from mai_ui_client import MaiUiCompletion, MaiUiOpenAiClient, MaiUiServerClient
+from holo_client import HoloConfig, HoloOpenAiClient
+from holo_fallback import HoloFallbackController, resolve_vlm_backend
 from mai_ui_fallback import (
     MaiUiConfig,
     MaiUiFallbackController,
@@ -253,30 +255,47 @@ class HopaAWAgentWithMaiFallback(p6.HopaAWAgentP6):
             max_steps=max_steps,
         )
         self.auto_approve = bool(auto_approve)
-        self.mai_config = mai_ui_config or MaiUiConfig.from_env()
-        self.mai_config.max_steps = int(self.max_steps)
+        self.vlm_only = vlm_only
+        backend = resolve_vlm_backend()
+
+        if backend == "holo":
+            holo_config = HoloConfig.from_env()
+            # The controller shares the MaiUiConfig shape; label it for the Holo
+            # backend so telemetry and ParamExtractor report the right identifiers.
+            self.mai_config = MaiUiConfig()
+            self.mai_config.model_name = "Holo3.1-4B"
+            self.mai_config.quantization = "Q4_K_M"
+            self.mai_config.max_steps = int(self.max_steps)
+            if vlm_client is None:
+                vlm_client = HoloOpenAiClient(
+                    holo_config.openai_base_url,
+                    model_name=holo_config.model_name,
+                    timeout_s=holo_config.timeout_s,
+                )
+        else:
+            self.mai_config = mai_ui_config or MaiUiConfig.from_env()
+            self.mai_config.max_steps = int(self.max_steps)
+            if vlm_client is None:
+                if self.mai_config.openai_base_url:
+                    vlm_client = MaiUiOpenAiClient(
+                        self.mai_config.openai_base_url,
+                        model_name=self.mai_config.model_name,
+                    )
+                elif self.mai_config.server_bin and self.mai_config.llm_gguf_path and self.mai_config.mmproj_gguf_path:
+                    vlm_client = MaiUiServerClient(
+                        server_bin=self.mai_config.server_bin,
+                        llm_gguf_path=self.mai_config.llm_gguf_path,
+                        mmproj_gguf_path=self.mai_config.mmproj_gguf_path,
+                        threads=self.mai_config.threads,
+                        context_size=self.mai_config.context_size,
+                        gpu_layers=self.mai_config.gpu_layers,
+                        preload=self.mai_config.preload,
+                    )
         self.telemetry_logger = telemetry_logger or ModelRuntimeLogger(
             log_path=os.environ.get("HOPA_TELEMETRY_LOG") or None,
             redact_sensitive=self.mai_config.redact_logs,
         )
         self.scorer = TimedScorer(self.scorer, self.telemetry_logger) if self.scorer is not None else None
-        self.vlm_only = vlm_only
-        if vlm_client is None:
-            if self.mai_config.openai_base_url:
-                vlm_client = MaiUiOpenAiClient(
-                    self.mai_config.openai_base_url,
-                    model_name=self.mai_config.model_name,
-                )
-            elif self.mai_config.server_bin and self.mai_config.llm_gguf_path and self.mai_config.mmproj_gguf_path:
-                vlm_client = MaiUiServerClient(
-                    server_bin=self.mai_config.server_bin,
-                    llm_gguf_path=self.mai_config.llm_gguf_path,
-                    mmproj_gguf_path=self.mai_config.mmproj_gguf_path,
-                    threads=self.mai_config.threads,
-                    context_size=self.mai_config.context_size,
-                    gpu_layers=self.mai_config.gpu_layers,
-                    preload=self.mai_config.preload,
-                )
         if vlm_client is None and vlm_only:
             if not allow_mock_vlm:
                 raise RuntimeError(
@@ -289,8 +308,9 @@ class HopaAWAgentWithMaiFallback(p6.HopaAWAgentP6):
             # benchmark mode: auto-approve destructive/commit actions; ask_user still
             # stops because no human input is available.
             confirmation_hook = lambda action, reason: reason != "ask_user"
+        controller_cls = HoloFallbackController if backend == "holo" else MaiUiFallbackController
         self.vlm_controller = (
-            MaiUiFallbackController(
+            controller_cls(
                 vlm_client=vlm_client,
                 config=self.mai_config,
                 telemetry=self.telemetry_logger,
