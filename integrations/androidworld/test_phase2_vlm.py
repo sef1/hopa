@@ -477,7 +477,7 @@ class Phase2PingPongAndClipboardTests(unittest.TestCase):
             self.assertEqual(agent_reset._ensure_clipboard(goal), "")
 
 
-class Phase2LusorHarnessHelpersTests(unittest.TestCase):
+class Phase2SkillHarnessHelpersTests(unittest.TestCase):
     def test_snap_point_to_elem_objects_seekbar_and_huge_container(self):
         els = [
             _Elem(text=None, desc=None, cls="android.widget.FrameLayout", bbox=[0, 0, 1080, 2400], clickable=True),

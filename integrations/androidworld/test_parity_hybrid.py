@@ -516,7 +516,7 @@ class MarkorCreateNoteDialogOkTests(unittest.TestCase):
         self.assertEqual(sc_folder[1], 1e9)
 
 
-class HarnessLusorUpgradesTests(unittest.TestCase):
+class HarnessSkillUpgradesTests(unittest.TestCase):
     def test_vlm_coordinate_tap_snaps_labels_prior_and_preserves_seekbar(self):
         import aw_agent_p3_fix1 as aw_dev
         from mai_ui_fallback import format_prior_actions, snap_point_to_element

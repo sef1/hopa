@@ -1,4 +1,4 @@
-"""Lusor-style per-app SKILL.md catalog loader and runtime resolver for AndroidWorld.
+"""Per-app SKILL.md catalog loader and runtime resolver for AndroidWorld.
 
 Pure-stdlib YAML-frontmatter + Markdown parser (zero external YAML dependencies)
 providing concise per-app operational cards for MAI-UI-2B and routing flags

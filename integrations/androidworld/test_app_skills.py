@@ -1,4 +1,4 @@
-"""Unit tests for the Lusor-style per-app SKILL.md catalog and loader."""
+"""Unit tests for the per-app SKILL.md catalog and loader."""
 from __future__ import annotations
 
 import os
