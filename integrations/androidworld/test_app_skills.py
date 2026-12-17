@@ -58,15 +58,23 @@ EXPECTED_GOALS = {
 
 class AppSkillsCatalogTests(unittest.TestCase):
     def setUp(self):
-        self._orig_env = os.environ.get("HOPA_APP_SKILLS")
-        os.environ.pop("HOPA_APP_SKILLS", None)
+        self._orig_env = {
+            name: os.environ.get(name)
+            for name in ("HOPA_NON_GENERIC", "HOPA_APP_SKILLS")
+        }
+        for name in ("HOPA_NON_GENERIC", "HOPA_APP_SKILLS"):
+            os.environ.pop(name, None)
+        # The catalog is now OFF by default, so enable it explicitly so the
+        # loading/resolution tests below keep exercising the skill catalog.
+        os.environ["HOPA_APP_SKILLS"] = "1"
         app_skills.clear_cache()
 
     def tearDown(self):
-        if self._orig_env is None:
-            os.environ.pop("HOPA_APP_SKILLS", None)
-        else:
-            os.environ["HOPA_APP_SKILLS"] = self._orig_env
+        for name, value in self._orig_env.items():
+            if value is None:
+                os.environ.pop(name, None)
+            else:
+                os.environ[name] = value
         app_skills.clear_cache()
 
     def test_all_19_skills_load_and_cards_within_limit(self):
@@ -215,6 +223,7 @@ class AppSkillsCatalogTests(unittest.TestCase):
         self.assertEqual(app_skills.format_skill_card(app_skills.AppSkill(name="empty")), "")
 
     def test_env_flag_disables_cleanly(self):
+        # setUp enables via HOPA_APP_SKILLS=1; disabling values must turn it off.
         self.assertTrue(app_skills.is_enabled())
         for off_val in ("0", "false", "FALSE", "no", "off"):
             os.environ["HOPA_APP_SKILLS"] = off_val
@@ -270,6 +279,60 @@ class AppSkillsCatalogTests(unittest.TestCase):
             self.assertLessEqual(len(skill.card_text), app_skills.MAX_CARD_CHARS)
             self.assertTrue(skill.card_text.endswith("..."))
             self.assertNotIn("Ignore this section", skill.card_text)
+
+
+class AppSkillFlagSemanticsTests(unittest.TestCase):
+    """Default-OFF semantics for the non-generic optimization flag."""
+
+    def setUp(self):
+        self._orig_env = {
+            name: os.environ.get(name)
+            for name in ("HOPA_NON_GENERIC", "HOPA_APP_SKILLS")
+        }
+        for name in ("HOPA_NON_GENERIC", "HOPA_APP_SKILLS"):
+            os.environ.pop(name, None)
+        app_skills.clear_cache()
+
+    def tearDown(self):
+        for name, value in self._orig_env.items():
+            if value is None:
+                os.environ.pop(name, None)
+            else:
+                os.environ[name] = value
+        app_skills.clear_cache()
+
+    def test_default_off_when_both_unset(self):
+        self.assertFalse(app_skills.is_enabled())
+
+    def test_enabled_when_non_generic_set(self):
+        for on_val in ("1", "true", "TRUE", "yes", "on"):
+            os.environ["HOPA_NON_GENERIC"] = on_val
+            self.assertTrue(app_skills.is_enabled(), on_val)
+
+    def test_enabled_when_app_skills_alias_set(self):
+        for on_val in ("1", "true", "yes", "on"):
+            os.environ["HOPA_APP_SKILLS"] = on_val
+            self.assertTrue(app_skills.is_enabled(), on_val)
+
+    def test_non_generic_disable_wins_over_alias_enable(self):
+        os.environ["HOPA_NON_GENERIC"] = "0"
+        os.environ["HOPA_APP_SKILLS"] = "1"
+        self.assertFalse(app_skills.is_enabled())
+
+    def test_alias_disable_wins_over_non_generic_enable(self):
+        os.environ["HOPA_APP_SKILLS"] = "0"
+        os.environ["HOPA_NON_GENERIC"] = "1"
+        self.assertFalse(app_skills.is_enabled())
+
+    def test_unknown_non_empty_value_disables(self):
+        os.environ["HOPA_NON_GENERIC"] = "maybe"
+        self.assertFalse(app_skills.is_enabled())
+
+    def test_empty_string_treated_as_unset(self):
+        os.environ["HOPA_NON_GENERIC"] = ""
+        self.assertFalse(app_skills.is_enabled())
+        os.environ["HOPA_APP_SKILLS"] = "1"
+        self.assertTrue(app_skills.is_enabled())
 
 
 if __name__ == "__main__":

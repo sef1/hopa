@@ -13,6 +13,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 MAX_CARD_CHARS = 440
 
+_ENABLED_VALUES = frozenset({"1", "true", "yes", "on"})
 _DISABLED_VALUES = frozenset({"0", "false", "no", "off"})
 _IGNORED_PKG_TOKENS = ("launcher", "nexuslauncher", "inputmethod", "gboard")
 _DEFAULT_SKILLS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "skills")
@@ -36,15 +37,38 @@ class AppSkill:
     path: str = ""
 
 
-def is_enabled() -> bool:
-    """Return True unless HOPA_APP_SKILLS is explicitly set to a disabling value."""
-    val = os.environ.get("HOPA_APP_SKILLS")
-    if val is None:
-        return True
-    norm = val.strip().lower()
+def _flag_state(value: Optional[str]) -> str:
+    """Classify an env-flag value into 'enabled', 'disabled', or 'unset'.
+
+    ``None`` and empty/whitespace-only values are treated as unset (neutral). A
+    value in ``_ENABLED_VALUES`` enables; a value in ``_DISABLED_VALUES``
+    disables; any other non-empty value is treated conservatively as disabling.
+    """
+    if value is None:
+        return "unset"
+    norm = value.strip().lower()
     if not norm:
-        return True
-    return norm not in _DISABLED_VALUES
+        return "unset"
+    if norm in _ENABLED_VALUES:
+        return "enabled"
+    if norm in _DISABLED_VALUES:
+        return "disabled"
+    return "disabled"
+
+
+def is_enabled() -> bool:
+    """Return True only when a non-generic flag is explicitly enabled.
+
+    ``HOPA_NON_GENERIC`` is the primary flag and ``HOPA_APP_SKILLS`` is a
+    backward-compatible alias. The default (both flags unset) is OFF. An
+    enabling value on either flag enables the feature, but an explicit disabling
+    value on either flag wins and disables it.
+    """
+    non_generic = _flag_state(os.environ.get("HOPA_NON_GENERIC"))
+    app_skills = _flag_state(os.environ.get("HOPA_APP_SKILLS"))
+    if non_generic == "disabled" or app_skills == "disabled":
+        return False
+    return non_generic == "enabled" or app_skills == "enabled"
 
 
 def clear_cache() -> None:
