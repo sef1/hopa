@@ -121,7 +121,10 @@ def build_batch_env(
     a11y_in_vlm: bool = True,
     sticky_vlm: str = "0",
     skills_v1: bool = True,
-    app_skills: bool = True,
+    app_skills: bool = False,
+    non_generic: bool = False,
+    vlm_backend: str = "mai_ui",
+    holo_openai_url: Optional[str] = None,
     mingw_bin: str = DEFAULT_MINGW_BIN,
     vulkan_sdk: str = DEFAULT_VULKAN_SDK,
 ) -> Tuple[Dict[str, str], Dict[str, str]]:
@@ -133,6 +136,8 @@ def build_batch_env(
         "PYTHONUTF8": "1",
         "HOPA_SKILLS_V1": "1" if skills_v1 else "0",
         "HOPA_APP_SKILLS": "1" if app_skills else "0",
+        "HOPA_NON_GENERIC": "1" if non_generic else "0",
+        "HOPA_VLM_BACKEND": vlm_backend,
         "HOPA_MAI_UI_STICKY_VLM": str(sticky_vlm),
         "HOPA_MAI_UI_SERVER": mai_ui_server,
         "HOPA_MAI_UI_LLM_GGUF": llm_gguf,
@@ -147,6 +152,8 @@ def build_batch_env(
         "HOPA_MAI_UI_A11Y_IN_VLM": "1" if a11y_in_vlm else "0",
         "HOPA_TELEMETRY_LOG": telemetry_path,
     }
+    if vlm_backend == "holo" and holo_openai_url:
+        overrides["HOPA_HOLO_OPENAI_URL"] = holo_openai_url
     if vulkan_sdk and os.path.isdir(vulkan_sdk):
         overrides["VULKAN_SDK"] = vulkan_sdk
 
@@ -253,7 +260,10 @@ def launch_batch(args: argparse.Namespace) -> Dict[str, Any]:
         a11y_in_vlm=not args.no_a11y_in_vlm,
         sticky_vlm=args.sticky_vlm,
         skills_v1=not args.no_skills_v1,
-        app_skills=not args.no_app_skills,
+        app_skills=args.app_skills,
+        non_generic=args.non_generic,
+        vlm_backend=args.vlm_backend,
+        holo_openai_url=args.holo_openai_url,
     )
     cmd = build_run_batch_cmd(
         python_exe=python_exe,
@@ -359,6 +369,15 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--no-a11y-in-vlm", action="store_true")
     ap.add_argument("--no-skills-v1", action="store_true")
     ap.add_argument("--no-app-skills", action="store_true")
+    ap.add_argument("--app-skills", action="store_true", help="enable app-specific (non-generic) skill hints")
+    ap.add_argument("--non-generic", action="store_true", help="enable the non-generic optimization flag (HOPA_NON_GENERIC=1)")
+    ap.add_argument(
+        "--vlm-backend",
+        default="mai_ui",
+        choices=("mai_ui", "holo"),
+        help="fallback VLM backend (default: mai_ui)",
+    )
+    ap.add_argument("--holo-openai-url", default=None, help="OpenAI-compatible endpoint for the holo backend (requires --vlm-backend holo)")
     return ap
 
 

@@ -172,6 +172,99 @@ class LaunchBatchTests(unittest.TestCase):
         self.assertEqual(ov_q8["HOPA_MAI_UI_QUANTIZATION"], "Q8_0")
         self.assertTrue(ov_q8["HOPA_MAI_UI_LLM_GGUF"].endswith("MAI-UI-2B.Q8_0.gguf"))
 
+    def test_build_batch_env_defaults_off_and_mai_ui(self):
+        _, ov = lb.build_batch_env(quant="Q4_K_M", telemetry_path="build/q4.tel.jsonl")
+        self.assertEqual(ov["HOPA_APP_SKILLS"], "0")
+        self.assertEqual(ov["HOPA_NON_GENERIC"], "0")
+        self.assertEqual(ov["HOPA_VLM_BACKEND"], "mai_ui")
+        self.assertNotIn("HOPA_HOLO_OPENAI_URL", ov)
+
+    def test_build_batch_env_explicit_flags(self):
+        _, ov = lb.build_batch_env(
+            quant="Q4_K_M",
+            telemetry_path="build/q4.tel.jsonl",
+            app_skills=True,
+            non_generic=True,
+            vlm_backend="holo",
+            holo_openai_url="http://127.0.0.1:8080/v1",
+        )
+        self.assertEqual(ov["HOPA_APP_SKILLS"], "1")
+        self.assertEqual(ov["HOPA_NON_GENERIC"], "1")
+        self.assertEqual(ov["HOPA_VLM_BACKEND"], "holo")
+        self.assertEqual(ov["HOPA_HOLO_OPENAI_URL"], "http://127.0.0.1:8080/v1")
+
+    def test_build_batch_env_holo_url_omitted_without_holo(self):
+        _, ov = lb.build_batch_env(
+            quant="Q4_K_M",
+            telemetry_path="build/q4.tel.jsonl",
+            vlm_backend="mai_ui",
+            holo_openai_url="http://127.0.0.1:8080/v1",
+        )
+        self.assertNotIn("HOPA_HOLO_OPENAI_URL", ov)
+
+    def test_build_batch_env_holo_url_omitted_when_none(self):
+        _, ov = lb.build_batch_env(
+            quant="Q4_K_M",
+            telemetry_path="build/q4.tel.jsonl",
+            vlm_backend="holo",
+        )
+        self.assertNotIn("HOPA_HOLO_OPENAI_URL", ov)
+
+    def test_arg_parser_flags_default_off(self):
+        args = lb.build_arg_parser().parse_args(["--quant", "Q4_K_M"])
+        self.assertFalse(args.app_skills)
+        self.assertFalse(args.non_generic)
+        self.assertEqual(args.vlm_backend, "mai_ui")
+        self.assertIsNone(args.holo_openai_url)
+
+    def test_arg_parser_app_skills_non_generic_holo(self):
+        args = lb.build_arg_parser().parse_args(
+            ["--quant", "Q4_K_M", "--app-skills", "--non-generic", "--vlm-backend", "holo",
+             "--holo-openai-url", "http://127.0.0.1:8080/v1"]
+        )
+        self.assertTrue(args.app_skills)
+        self.assertTrue(args.non_generic)
+        self.assertEqual(args.vlm_backend, "holo")
+        self.assertEqual(args.holo_openai_url, "http://127.0.0.1:8080/v1")
+
+    def test_launch_batch_env_defaults_off(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            args = lb.build_arg_parser().parse_args(
+                ["--quant", "Q4_K_M", "--run-name", "q4_defaults", "--out-dir", tmp, "--dry-run"]
+            )
+            meta = lb.launch_batch(args)
+            ov = meta["env_overrides"]
+            self.assertEqual(ov["HOPA_APP_SKILLS"], "0")
+            self.assertEqual(ov["HOPA_NON_GENERIC"], "0")
+            self.assertEqual(ov["HOPA_VLM_BACKEND"], "mai_ui")
+            self.assertNotIn("HOPA_HOLO_OPENAI_URL", ov)
+
+    def test_launch_batch_env_explicit_flags(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            args = lb.build_arg_parser().parse_args(
+                [
+                    "--quant",
+                    "Q4_K_M",
+                    "--run-name",
+                    "q4_holo",
+                    "--out-dir",
+                    tmp,
+                    "--dry-run",
+                    "--app-skills",
+                    "--non-generic",
+                    "--vlm-backend",
+                    "holo",
+                    "--holo-openai-url",
+                    "http://127.0.0.1:8080/v1",
+                ]
+            )
+            meta = lb.launch_batch(args)
+            ov = meta["env_overrides"]
+            self.assertEqual(ov["HOPA_APP_SKILLS"], "1")
+            self.assertEqual(ov["HOPA_NON_GENERIC"], "1")
+            self.assertEqual(ov["HOPA_VLM_BACKEND"], "holo")
+            self.assertEqual(ov["HOPA_HOLO_OPENAI_URL"], "http://127.0.0.1:8080/v1")
+
     def test_dry_run_writes_launch_json_without_spawning(self):
         with tempfile.TemporaryDirectory() as tmp:
             args = lb.build_arg_parser().parse_args(
