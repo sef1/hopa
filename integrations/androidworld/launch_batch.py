@@ -246,6 +246,8 @@ def launch_batch(args: argparse.Namespace) -> Dict[str, Any]:
         os.makedirs(out_parent, exist_ok=True)
 
     python_exe = args.python or (DEFAULT_PYTHON if os.path.isfile(DEFAULT_PYTHON) else sys.executable)
+    # --no-app-skills is a hard disable: it wins over --app-skills. Default stays OFF.
+    app_skills = args.app_skills and (not args.no_app_skills)
     env, overrides = build_batch_env(
         quant=args.quant,
         telemetry_path=artifacts["telemetry_jsonl"],
@@ -261,7 +263,7 @@ def launch_batch(args: argparse.Namespace) -> Dict[str, Any]:
         a11y_in_vlm=not args.no_a11y_in_vlm,
         sticky_vlm=args.sticky_vlm,
         skills_v1=not args.no_skills_v1,
-        app_skills=args.app_skills,
+        app_skills=app_skills,
         non_generic=args.non_generic,
         vlm_backend=args.vlm_backend,
         holo_openai_url=args.holo_openai_url,

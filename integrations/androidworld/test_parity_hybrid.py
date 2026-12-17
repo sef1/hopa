@@ -1162,6 +1162,180 @@ class NonGenericFlagGatingTests(unittest.TestCase):
             content = agent.vlm_client.calls[-1]["messages"][-1]["content"]
             self.assertIn("Stopwatch button currently reads 'Pause', meaning it IS RUNNING right now", content)
 
+    def test_pro_expense_category_chip_hint_gated_by_flag(self):
+        goal = "Add an expense Coffee for $12.50 under Health Care in Pro Expense."
+
+        def build():
+            agent = _make_stub_agent(
+                [_Elem(text="Coffee", hint="Name", editable=True), _Elem(text="SAVE")],
+                goal,
+                ["S1", "S2"],
+            )
+            agent.app = "pro expense"
+            agent.dev.foreground = lambda: "com.arduia.expense"
+            agent._extracted_params = {"category_name": "Health Care"}
+            return agent
+
+        with mock.patch.dict(os.environ, self._flag_clean_env(), clear=True):
+            agent = build()
+            agent._vlm_decide({"goal": goal, "step": 4, "reason": "unresolved_action", "screen_hash": "H1"})
+            content = agent.vlm_client.calls[-1]["messages"][-1]["content"]
+            self.assertNotIn("Category 'Health Care' is NOT selected yet", content)
+
+        enabled = self._flag_clean_env()
+        enabled["HOPA_NON_GENERIC"] = "1"
+        with mock.patch.dict(os.environ, enabled, clear=True):
+            agent = build()
+            agent._vlm_decide({"goal": goal, "step": 4, "reason": "unresolved_action", "screen_hash": "H2"})
+            content = agent.vlm_client.calls[-1]["messages"][-1]["content"]
+            self.assertIn("Category 'Health Care' is NOT selected yet", content)
+
+    def test_playlist_create_veto_gated_by_flag(self):
+        cands = [{"kind": "node", "ref": "i0"}, {"kind": "finish", "id": "finish"}]
+        retro_goal = "Create a playlist named Chill Mix and add songs Song A, Song B, Song C in Retro Music."
+
+        def build():
+            agent = _make_stub_agent(
+                [],
+                retro_goal,
+                ["S1", "S2"],
+                prior=[{"action_type": "input_text", "text": "Chill Mix"}, {"action_type": "click", "x": 700, "y": 1300}],
+                last_tap="Create",
+                param_extractor=_FakeParamExtractor({"name": "Chill Mix"}),
+            )
+            agent.app = "retro music"
+            agent.dev.foreground = lambda: "code.name.monkey.retromusic"
+            agent.dev.prior_labels = {1: "Create"}
+            agent.used = {"Chill Mix"}
+            return agent
+
+        with mock.patch.dict(os.environ, self._flag_clean_env(), clear=True):
+            agent = build()
+            agent._prepare_param_slots({"goal": retro_goal, "step": 5, "candidates": cands})
+            self.assertTrue(agent.allow_commit)
+
+        enabled = self._flag_clean_env()
+        enabled["HOPA_NON_GENERIC"] = "1"
+        with mock.patch.dict(os.environ, enabled, clear=True):
+            agent = build()
+            agent._prepare_param_slots({"goal": retro_goal, "step": 5, "candidates": cands})
+            self.assertFalse(agent.allow_commit)
+
+    def test_calendar_end_time_guard_gated_by_flag(self):
+        cands = [{"kind": "node", "ref": "i0"}, {"kind": "finish", "id": "finish"}]
+        cal_goal = "Create a calendar event Team Sync at 13:00 lasting 60 mins."
+
+        def build():
+            agent = _make_stub_agent(
+                [_Elem(text="13:00"), _Elem(text="13:30")],
+                cal_goal,
+                ["S1", "S2"],
+                prior=[{"action_type": "input_text", "text": "Team Sync"}, {"action_type": "click", "x": 900, "y": 120}],
+                last_tap="Save",
+                param_extractor=_FakeParamExtractor({"title": "Team Sync", "start_time": "13:00", "duration": "60 mins"}),
+            )
+            agent.app = "simple calendar pro"
+            agent.dev.foreground = lambda: "com.simplemobiletools.calendar.pro"
+            agent.used = {"Team Sync"}
+            return agent
+
+        with mock.patch.dict(os.environ, self._flag_clean_env(), clear=True):
+            agent = build()
+            agent._prepare_param_slots({"goal": cal_goal, "step": 6, "candidates": cands})
+            self.assertTrue(agent.allow_commit)
+
+        enabled = self._flag_clean_env()
+        enabled["HOPA_NON_GENERIC"] = "1"
+        with mock.patch.dict(os.environ, enabled, clear=True):
+            agent = build()
+            agent._prepare_param_slots({"goal": cal_goal, "step": 6, "candidates": cands})
+            self.assertFalse(agent.allow_commit)
+
+    def test_vlm_first_routing_gated_by_flag(self):
+        cands = [{"kind": "node", "ref": "i0"}, {"kind": "open_app", "id": "open_app"}, {"kind": "finish", "id": "finish"}]
+
+        def build():
+            def rank(req):
+                a = agent
+                a.state.coverage.append({"step": req["step"]})
+                a.rank_log.append({"step": req["step"], "skill_v0": {}, "form_guard": {}, "skill_v1": {}})
+                return [p3.NEG, 1e8, p3.NEG] if req["step"] == 0 else [8.0, p3.NEG, p3.NEG]
+
+            agent = _make_stub_agent([_Elem(text="Start")], "Create a timer for 5 minutes.", ["S0"], rank_fn=rank)
+            agent.app = "clock"
+            agent.dev.foreground = lambda: "com.google.android.deskclock"
+            return agent
+
+        with mock.patch.dict(os.environ, self._flag_clean_env(), clear=True):
+            agent = build()
+            out1 = agent._timed_rank({"goal": "Create a timer for 5 minutes.", "step": 1, "candidates": cands})
+            self.assertEqual(out1, [8.0, p3.NEG, p3.NEG])
+
+        enabled = self._flag_clean_env()
+        enabled["HOPA_NON_GENERIC"] = "1"
+        with mock.patch.dict(os.environ, enabled, clear=True):
+            agent = build()
+            out1 = agent._timed_rank({"goal": "Create a timer for 5 minutes.", "step": 1, "candidates": cands})
+            self.assertEqual(out1, {"fallback": True, "fallback_reason": "unresolved_action"})
+
+    def test_markor_delete_stalled_gated_by_flag(self):
+        cands = [{"kind": "node", "ref": "i0"}, {"kind": "open_app", "id": "open_app"}, {"kind": "finish", "id": "finish"}]
+        goal = "Delete the note named foo.md in Markor"
+
+        def build():
+            def rank(req):
+                a = agent
+                a.state.coverage.append({"step": req["step"]})
+                a.rank_log.append({"step": req["step"], "skill_v0": {}, "form_guard": {}, "skill_v1": {"dialog": {"active": False}}})
+                return [6.0, p3.NEG, p3.NEG]
+
+            agent = _make_stub_agent([_Elem(text="foo.md")], goal, ["S1"], rank_fn=rank)
+            agent.app = "markor"
+            agent.dev.foreground = lambda: "net.gsantner.markor"
+            return agent
+
+        with mock.patch.dict(os.environ, self._flag_clean_env(), clear=True):
+            agent = build()
+            out = agent._timed_rank({"goal": goal, "step": 3, "candidates": cands})
+            self.assertEqual(out, [6.0, p3.NEG, p3.NEG])
+
+        enabled = self._flag_clean_env()
+        enabled["HOPA_NON_GENERIC"] = "1"
+        with mock.patch.dict(os.environ, enabled, clear=True):
+            agent = build()
+            out = agent._timed_rank({"goal": goal, "step": 3, "candidates": cands})
+            self.assertEqual(out, {"fallback": True, "fallback_reason": "unresolved_action"})
+
+    def test_markor_ood_handoff_gated_by_flag(self):
+        goal_mk = "Create a new note in Markor named a.md with text: hello"
+        cands = [{"kind": "node", "ref": "i0"}, {"kind": "node", "ref": "i1"}, {"kind": "finish", "id": "finish"}]
+
+        def build():
+            agent = _make_stub_agent(
+                [_Elem(text="hello", editable=True), _Elem(text="Save", rid="net.gsantner.markor:id/action_save")],
+                goal_mk,
+                ["S0", "S1"],
+                param_extractor=_FakeParamExtractor({"filename": "a.md", "body": "hello"}),
+            )
+            agent.dev.foreground = lambda: "net.gsantner.markor"
+            agent.state.last_max_node_score = -16.17
+            agent._rank = lambda req: [-16.17, -18.2, -19.0] + [-19.5] * 8
+            agent.rank_log.append({"form_guard": {"promote": {}}, "skill_v0": {}, "skill_v1": {}})
+            return agent
+
+        with mock.patch.dict(os.environ, self._flag_clean_env(), clear=True):
+            agent = build()
+            res = agent._timed_rank({"goal": goal_mk, "step": 5, "candidates": cands})
+            self.assertIsInstance(res, list)
+            self.assertEqual(res[:3], [-16.17, -18.2, -19.0])
+
+        enabled = self._flag_clean_env()
+        enabled["HOPA_NON_GENERIC"] = "1"
+        with mock.patch.dict(os.environ, enabled, clear=True):
+            agent = build()
+            res = agent._timed_rank({"goal": goal_mk, "step": 5, "candidates": cands})
+            self.assertEqual(res, {"fallback": True, "fallback_reason": "unresolved_action"})
+
 
 if __name__ == "__main__":
     unittest.main()

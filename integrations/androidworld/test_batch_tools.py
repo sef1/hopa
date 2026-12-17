@@ -282,6 +282,45 @@ class LaunchBatchTests(unittest.TestCase):
             self.assertEqual(ov["HOPA_VLM_BACKEND"], "holo")
             self.assertEqual(ov["HOPA_HOLO_OPENAI_URL"], "http://127.0.0.1:8080/v1")
 
+    def test_no_app_skills_wins_over_app_skills(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            args = lb.build_arg_parser().parse_args(
+                [
+                    "--quant",
+                    "Q4_K_M",
+                    "--run-name",
+                    "q4_no_app_skills",
+                    "--out-dir",
+                    tmp,
+                    "--dry-run",
+                    "--app-skills",
+                    "--no-app-skills",
+                ]
+            )
+            meta = lb.launch_batch(args)
+            ov = meta["env_overrides"]
+            self.assertEqual(ov["HOPA_APP_SKILLS"], "0")
+            self.assertEqual(ov["HOPA_NON_GENERIC"], "0")
+
+    def test_no_app_skills_alone_keeps_flags_off(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            args = lb.build_arg_parser().parse_args(
+                [
+                    "--quant",
+                    "Q4_K_M",
+                    "--run-name",
+                    "q4_no_app_skills_alone",
+                    "--out-dir",
+                    tmp,
+                    "--dry-run",
+                    "--no-app-skills",
+                ]
+            )
+            meta = lb.launch_batch(args)
+            ov = meta["env_overrides"]
+            self.assertEqual(ov["HOPA_APP_SKILLS"], "0")
+            self.assertEqual(ov["HOPA_NON_GENERIC"], "0")
+
     def test_dry_run_writes_launch_json_without_spawning(self):
         with tempfile.TemporaryDirectory() as tmp:
             args = lb.build_arg_parser().parse_args(
