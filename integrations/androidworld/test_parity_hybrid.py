@@ -1308,7 +1308,19 @@ class NonGenericFlagGatingTests(unittest.TestCase):
 
     def test_markor_ood_handoff_gated_by_flag(self):
         goal_mk = "Create a new note in Markor named a.md with text: hello"
-        cands = [{"kind": "node", "ref": "i0"}, {"kind": "node", "ref": "i1"}, {"kind": "finish", "id": "finish"}]
+        cands = [
+            {"kind": "node", "ref": "i0"},
+            {"kind": "node", "ref": "i1"},
+            {"kind": "node", "ref": "i2"},
+            {"kind": "scroll", "id": "scroll:up"},
+            {"kind": "scroll", "id": "scroll:down"},
+            {"kind": "scroll", "id": "scroll:left"},
+            {"kind": "scroll", "id": "scroll:right"},
+            {"kind": "back", "id": "back"},
+            {"kind": "home", "id": "home"},
+            {"kind": "open_app", "id": "open_app"},
+            {"kind": "finish", "id": "finish"},
+        ]
 
         def build():
             agent = _make_stub_agent(
