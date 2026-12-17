@@ -120,3 +120,92 @@ $py = "C:\h00408159\projects\android_world\.venv\Scripts\python.exe"
 - `--auto-approve`: Required for benchmark tasks where the VLM's `<thinking>` includes commit keywords (`save`, `confirm`, `send`, etc.) so the safety hook does not halt the episode.
 - `HOPA_SKILLS_V1=1`: Enables the rule/probe layer (`skill_v1` + `settings get global wifi_on` verification) alongside the `mmbert` ranker.
 - Expect `Task Successful ✅; Turn wifi off.` and a `RESULT` summary line (`is_successful: 1.0`).
+
+---
+
+## 5. Holo3.1-4B Fallback Backend (`HOPA_VLM_BACKEND=holo`)
+
+Holo3.1-4B (H Company, Apache-2.0) is an optional tool-calling VLM fallback
+backend, switchable with `HOPA_VLM_BACKEND=holo`. It is served by `llama-server`
+(OpenAI-compatible `/v1/chat/completions`) using the model's native Jinja
+template; the client drives it through OpenAI tool-calling (`tools` +
+`tool_choice=required`, where the `answer`/`terminate` tools end the loop).
+
+> **Note:** Launching and running Holo does **not** require `mai_ui_server` — it
+> only needs `llama-server` (Section B) and the two model files (Section A).
+
+### A. Model Files + Fetch Script
+
+```
+integrations/androidworld/build/models/holo-3.1-4b/Holo-3.1-4B-q4_k_m.gguf   (3.59 GB)
+integrations/androidworld/build/models/holo-3.1-4b/Holo-3.1-4B-q8_0.mmproj   (367 MB)
+```
+
+Download and size-verify them from the repo root:
+
+```powershell
+.\tools\scripts\fetch-holo-3.1-4b-model.ps1            # download + verify sizes
+.\tools\scripts\fetch-holo-3.1-4b-model.ps1 -DryRun    # print URLs/paths/sizes only
+.\tools\scripts\fetch-holo-3.1-4b-model.ps1 -Force     # re-download existing files
+```
+
+### B. Obtaining / Building `llama-server`
+
+The repo vendors llama.cpp v1.0.0 source at
+`integrations/androidworld/mai_ui_server/build/_deps/llama-src`, but
+`mai_ui_server/CMakeLists.txt` sets `LLAMA_BUILD_SERVER=OFF` (it only builds the
+`libmtmd`-based `mai_ui_server`), so `llama-server` is **not** produced by that
+CMake. Obtain it one of two ways:
+
+1. Build the `server` target from the vendored source:
+
+```powershell
+$llama = "integrations/androidworld/mai_ui_server/build/_deps/llama-src"
+cmake -S "$llama" -B "$llama\..\llama-server-build" -DLLAMA_BUILD_SERVER=ON -DLLAMA_CURL=ON
+cmake --build "$llama\..\llama-server-build" --target llama-server --config Release
+```
+
+2. Or download the official llama.cpp release build (`llama-server.exe`) from
+   https://github.com/ggml-org/llama.cpp/releases.
+
+### C. Launch `llama-server` (OpenAI-Compatible)
+
+```powershell
+$llamaServer = "integrations/androidworld/mai_ui_server/build/_deps/llama-server-build/bin/llama-server.exe"
+$models = "integrations/androidworld/build/models/holo-3.1-4b"
+
+& $llamaServer `
+  --model "$models\Holo-3.1-4B-q4_k_m.gguf" `
+  --mmproj "$models\Holo-3.1-4B-q8_0.mmproj" `
+  --jinja `
+  --ctx-size 8192 `
+  --host 127.0.0.1 --port 8080
+```
+
+- `--jinja` enables the model's native chat template (required for Holo's
+  tool-calling + thinking format).
+- `--mmproj` loads the multimodal projector for screenshot input.
+
+### D. Environment
+
+```powershell
+$env:HOPA_VLM_BACKEND = "holo"
+$env:HOPA_HOLO_OPENAI_URL = "http://127.0.0.1:8080/v1"   # default value; must be set for the holo backend
+$env:HOPA_HOLO_MODEL_NAME = "Holo3.1-4B"                 # default when unset
+# optional (defaults shown):
+$env:HOPA_HOLO_TEMPERATURE = "0.8"
+$env:HOPA_HOLO_MAX_TOKENS = "1024"
+$env:HOPA_HOLO_CTX = "8192"
+$env:HOPA_HOLO_TIMEOUT_S = "600"
+```
+
+> **Client-enforced conventions:** temperature `0.8` and thinking (enabled via
+> `chat_template_kwargs: {"enable_thinking": true}`), the `tools` +
+> `tool_choice=required` call shape, and the ≤3-screenshot history budget
+> (`MAX_SCREENSHOTS = 3`) are enforced by the Holo client
+> (`holo_client.py` / `holo_fallback.py`), not by `llama-server` flags. Holo
+> emits coordinates in `[0, 1000]`, which the client rescales to the MAI-UI
+> `[0, 999]` contract.
+
+Run the pipeline from Section 4 with `HOPA_VLM_BACKEND=holo` set; the
+`--vlm-only` path exercises the fallback VLM directly.

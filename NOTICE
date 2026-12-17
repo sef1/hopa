@@ -58,3 +58,12 @@ Third-party components
    0-999 normalized coordinate convention, and sliding multimodal trajectory
    window follow the published MAI-UI specification. The Kotlin, C++ (`libmtmd`),
    and Python adapters are HOPA's own code.
+
+9. Holo3.1-4B (H Company)
+   Project: https://huggingface.co/Hcompany/Holo-3.1-4B
+   Weights: https://huggingface.co/Hcompany/Holo-3.1-4B
+            https://huggingface.co/Mungert/Holo-3.1-4B-GGUF
+   License: Apache-2.0.
+   The Holo3.1-4B fallback VLM prompt, tool-calling schema, and coordinate
+   conventions follow the published Holo specification. The Python client and
+   prompt/parser adapters are HOPA's own code.
