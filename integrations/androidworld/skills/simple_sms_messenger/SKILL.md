@@ -10,6 +10,9 @@ keywords:
   - sms
   - text message
 vlm_first: false
+vlm_first_intents:
+  - resend
+  - forward
 multi_item: false
 suppress_early_commit: false
 ---

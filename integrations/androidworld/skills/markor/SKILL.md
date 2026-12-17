@@ -7,7 +7,17 @@ app_names:
   - markor
 keywords:
   - markor note
-vlm_first: true
+vlm_first: false
+vlm_first_intents:
+  - delete
+  - delete_all
+  - delete_newest
+  - folder
+  - header
+  - edit
+  - move
+  - merge
+  - transcribe
 multi_item: false
 suppress_early_commit: false
 ---

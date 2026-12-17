@@ -1,0 +1,176 @@
+"""Offline unit tests for generic_guards (multi-item, intent vlm_first, CAB, pickers, save/toolbar, query buffer)."""
+from __future__ import annotations
+
+import os
+import sys
+import unittest
+
+_HERE = os.path.dirname(os.path.abspath(__file__))
+if _HERE not in sys.path:
+    sys.path.insert(0, _HERE)
+
+import app_skills
+import generic_guards as gg
+import skill_v1
+
+
+class _BBox:
+    def __init__(self, x1, y1, x2, y2):
+        self.x_min, self.y_min, self.x_max, self.y_max = x1, y1, x2, y2
+
+
+class _El:
+    def __init__(
+        self,
+        *,
+        text=None,
+        desc=None,
+        rid=None,
+        cls="android.widget.TextView",
+        bbox=None,
+        editable=False,
+        visible=True,
+        clickable=True,
+        scrollable=False,
+        pkg="com.example.app",
+    ):
+        self.text = text
+        self.content_description = desc
+        self.resource_id = rid
+        self.class_name = cls
+        self.bbox_pixels = _BBox(*bbox) if bbox else None
+        self.is_editable = editable
+        self.is_visible = visible
+        self.is_clickable = clickable
+        self.is_scrollable = scrollable
+        self.package_name = pkg
+
+
+class GenericGuardsTests(unittest.TestCase):
+    def test_intent_level_vlm_first_distinguishes_create_vs_delete(self):
+        markor = next(s for s in app_skills.load_skills() if s.name == "markor")
+        self.assertFalse(markor.vlm_first)
+        self.assertFalse(gg.goal_requires_vlm_first("Create a new note in Markor named a.md", markor, "create"))
+        self.assertTrue(gg.goal_requires_vlm_first("Delete the note in Markor named a.md", markor, "delete"))
+        self.assertTrue(gg.goal_requires_vlm_first("Delete all my notes in Markor.", markor, "delete"))
+        self.assertTrue(gg.goal_requires_vlm_first("Create a new folder in Markor named work", markor, "create"))
+        self.assertTrue(gg.goal_requires_vlm_first("Add expenses from Gallery in Pro Expense", None, None))
+
+        sms = next(s for s in app_skills.load_skills() if s.name == "simple_sms_messenger")
+        self.assertFalse(gg.goal_requires_vlm_first("Send an SMS to +1555 saying hi", sms, "send"))
+        self.assertTrue(gg.goal_requires_vlm_first("Resend the message I just sent to Bob", sms, None))
+
+    def test_toolbar_action_hints_and_dirty_editor_terminate_redirect(self):
+        els = [
+            _El(text="Ignorance is bliss.", editable=True, bbox=[40, 220, 1000, 900]),
+            _El(desc="Undo", rid="net.gsantner.markor:id/action_undo", cls="android.widget.ActionMenuItemView", bbox=[680, 70, 780, 170]),
+            _El(desc="Save", rid="net.gsantner.markor:id/action_save", cls="android.widget.ActionMenuItemView", bbox=[860, 70, 960, 170]),
+        ]
+        hint = gg.toolbar_action_hints(els, screen=(1080, 2400))
+        self.assertIn("Save (#action_save)=[842, 50]", hint)
+
+        res = {"stop": False, "action": {"action": "terminate", "status": "success"}, "raw_response": "{}"}
+        prior = [{"action_type": "input_text", "text": "Ignorance is bliss."}]
+        out = gg.redirect_vlm_result_if_needed(
+            res,
+            els=els,
+            prior=prior,
+            goal="Create a new note in Markor named a.md with text: Ignorance is bliss.",
+            allow_commit=True,
+            prohibited_verbs_fn=skill_v1.prohibited_commit_verbs,
+            goal_verb_fn=skill_v1.goal_verb,
+            screen=(1080, 2400),
+        )
+        self.assertEqual(out["action"]["action"], "click")
+        self.assertEqual(out["action"]["pixel_coordinate"], [910, 120])
+        self.assertIn('"action": "click"', out["raw_response"])
+
+        # Draft goal must NOT redirect to Save!
+        out_draft = gg.redirect_vlm_result_if_needed(
+            res,
+            els=els,
+            prior=prior,
+            goal="Create a draft contact and do not save",
+            allow_commit=True,
+            prohibited_verbs_fn=skill_v1.prohibited_commit_verbs,
+            goal_verb_fn=skill_v1.goal_verb,
+            screen=(1080, 2400),
+        )
+        self.assertEqual(out_draft["action"]["action"], "terminate")
+
+    def test_selection_mode_hint_and_repeat_long_press_redirect(self):
+        els = [
+            _El(text="1 selected", rid="android:id/action_bar_title", bbox=[120, 80, 380, 160]),
+            _El(desc="Delete", rid="com.google.android.documentsui:id/action_menu_delete", cls="android.widget.ActionMenuItemView", bbox=[840, 70, 940, 170]),
+        ]
+        hint = gg.selection_mode_hint(els, screen=(1080, 2400))
+        self.assertIn("Selection mode is ALREADY ACTIVE", hint)
+
+        res = {"stop": False, "action": {"action": "long_press", "coordinate": [275, 790]}, "raw_response": "{}"}
+        out = gg.redirect_vlm_result_if_needed(
+            res,
+            els=els,
+            prior=[{"action_type": "long_press"}],
+            goal="Delete the file foo.mp3",
+            allow_commit=True,
+            goal_verb_fn=skill_v1.goal_verb,
+            screen=(1080, 2400),
+        )
+        self.assertEqual(out["action"]["action"], "click")
+        self.assertEqual(out["action"]["pixel_coordinate"], [890, 120])
+
+    def test_picker_and_scrollable_unfilled_hints(self):
+        els = [
+            _El(cls="android.widget.TimePicker", rid="com.android:id/timePicker", bbox=[100, 400, 980, 1400]),
+            _El(desc="Switch to text input mode", rid="com.android:id/material_timepicker_mode_button", bbox=[80, 1450, 200, 1570]),
+        ]
+        pk = gg.picker_mode_hint(els, screen=(1080, 2400))
+        self.assertIn("Picker dialog open", pk)
+        self.assertIn("[130, 629]", pk)
+
+        scroll_els = [
+            _El(cls="android.widget.ScrollView", scrollable=True, bbox=[0, 100, 1080, 2200]),
+            _El(text="Chicken Wrap", editable=True, bbox=[50, 300, 900, 400]),
+        ]
+        sc_hint = gg.scrollable_unfilled_hint(scroll_els, ["1 cup lettuce"], [scroll_els[1]])
+        self.assertIn("below the fold", sc_hint)
+
+    def test_multi_item_queue_advances_cleanly(self):
+        q = gg.MultiItemQueue.from_raw_lists(
+            {"name": ["Coffee", "Lunch"], "amount": ["5.00", "12.50"], "category": ["Food", "Others"]}
+        )
+        self.assertIsNotNone(q)
+        self.assertEqual(q.active_item(), {"name": "Coffee", "amount": "5.00", "category": "Food"})
+        self.assertIn("active item 1/2", q.prompt_hint())
+
+        # While EditText still visible -> do not advance yet
+        advanced = q.advance_if_saved(
+            prior=[{"action_type": "click"}],
+            prior_labels={0: "SAVE"},
+            screen_hash="H1",
+            els=[_El(text="Coffee", editable=True)],
+        )
+        self.assertFalse(advanced)
+
+        # Returned to list screen (no editables) -> advance cleanly to item 2
+        advanced2 = q.advance_if_saved(
+            prior=[{"action_type": "click"}],
+            prior_labels={0: "SAVE"},
+            screen_hash="H2",
+            els=[_El(text="Logs", editable=False)],
+        )
+        self.assertTrue(advanced2)
+        self.assertEqual(q.active_item(), {"name": "Lunch", "amount": "12.50", "category": "Others"})
+        self.assertIn("active item 2/2", q.prompt_hint())
+
+    def test_query_observation_buffer_accumulates_prior_screens(self):
+        buf = gg.QueryObservationBuffer()
+        buf.record("H1", [_El(text="Oct 01"), _El(text="Running 5.2 km")])
+        buf.record("H2", [_El(text="Oct 02"), _El(text="Cycling 12 km")])
+        hint_h2 = buf.format_hint(current_hash="H2")
+        self.assertIn("Screen #1: Oct 01 | Running 5.2 km", hint_h2)
+        self.assertNotIn("Cycling 12 km", hint_h2)
+
+
+if __name__ == "__main__":
+    unittest.main()

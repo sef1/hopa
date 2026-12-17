@@ -14,6 +14,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import answer_forward
 import aw_agent_p6 as p6
 import form_guard
+import generic_guards
 import goal_rules
 import hopa_rpc
 import mai_ui_fallback
@@ -318,6 +319,8 @@ class HopaAWAgentWithMaiFallback(p6.HopaAWAgentP6):
         self._vlm_sticky = False
         self._vlm_sticky_reason = "unresolved_action"
         self._active_skill = None
+        self._multi_queue = None
+        self._query_buffer = generic_guards.QueryObservationBuffer()
 
     _CONTENT_SLOT_KEYS = frozenset({
         "body", "message", "content", "note", "notes", "text",
@@ -721,6 +724,46 @@ class HopaAWAgentWithMaiFallback(p6.HopaAWAgentP6):
                         f"ignore prefixed variants like '{prefixed_example}'."
                     )
 
+        if els:
+            screen = tuple(getattr(self.dev, "screen", (1080, 2400)) or (1080, 2400))
+            screen_pair = (int(screen[0]), int(screen[1]))
+            mq = getattr(self, "_multi_queue", None)
+            if mq is not None:
+                mq_hint = mq.prompt_hint()
+                if mq_hint:
+                    focus_hints.append(mq_hint)
+            sel_hint = generic_guards.selection_mode_hint(els, screen=screen_pair)
+            if sel_hint:
+                focus_hints.append(sel_hint)
+            pk_hint = generic_guards.picker_mode_hint(els, screen=screen_pair)
+            if pk_hint:
+                focus_hints.append(pk_hint)
+            if extracted:
+                pending_scroll_vals = [
+                    str(v)
+                    for v in extracted.values()
+                    if v is not None and str(v).strip() and not is_value_used(str(v), typed_used)
+                ]
+                vis_editables = [
+                    e for e in els
+                    if (
+                        (e.get("visible", True) is not False)
+                        if isinstance(e, dict)
+                        else (getattr(e, "is_visible", True) is not False)
+                    )
+                    and (
+                        bool(e.get("editable", False))
+                        if isinstance(e, dict)
+                        else bool(getattr(e, "is_editable", False))
+                    )
+                ]
+                sc_hint = generic_guards.scrollable_unfilled_hint(els, pending_scroll_vals, vis_editables)
+                if sc_hint:
+                    focus_hints.append(sc_hint)
+            tb_hint = generic_guards.toolbar_action_hints(els, screen=screen_pair)
+            if tb_hint:
+                focus_hints.append(tb_hint)
+
         return post_type_feedback, " ".join(focus_hints)
 
     def _vlm_decide(self, req: dict) -> dict:
@@ -739,9 +782,17 @@ class HopaAWAgentWithMaiFallback(p6.HopaAWAgentP6):
         prior_actions_text = format_prior_actions(prior, last_tap=last_tap, prior_labels=prior_labels)
         clipboard_text = self._ensure_clipboard(goal)
         skill = self._resolve_active_skill(goal, req=req) or getattr(self, "_active_skill", None)
+        is_q = query_goal.is_query_goal(goal)
+        qbuf = getattr(self, "_query_buffer", None)
+        if is_q and qbuf is not None and els:
+            qbuf.record(req.get("screen_hash", ""), els)
         post_type_feedback, focus_hint = self._build_vlm_turn_feedback(
             els, prior, last_tap, goal=goal, skill=skill
         )
+        if is_q and qbuf is not None:
+            qh = qbuf.format_hint(current_hash=req.get("screen_hash", ""))
+            if qh:
+                focus_hint = f"{focus_hint}\n{qh}".strip() if focus_hint else qh
         app_skill_text = self._active_skill_card_text(goal, req=req)
         extra_kw: dict[str, Any] = {}
         fg = ""
@@ -787,6 +838,16 @@ class HopaAWAgentWithMaiFallback(p6.HopaAWAgentP6):
             launched_apps=req.get("launched_apps") or None,
             note=req.get("note", ""),
             **extra_kw,
+        )
+        res = generic_guards.redirect_vlm_result_if_needed(
+            res,
+            els=els,
+            prior=prior,
+            goal=goal,
+            allow_commit=bool(getattr(self, "allow_commit", True)),
+            prohibited_verbs_fn=skill_v1.prohibited_commit_verbs,
+            goal_verb_fn=skill_v1.goal_verb,
+            screen=(w, h),
         )
         if not res.get("stop"):
             act = res.get("action") or {}
@@ -835,6 +896,9 @@ class HopaAWAgentWithMaiFallback(p6.HopaAWAgentP6):
         last_tap = getattr(self.dev, "last_tap", None)
         qa_screen_text = format_a11y_tree(els, int(w), int(h))
         prior_actions_text = format_prior_actions(prior, last_tap=last_tap, prior_labels=prior_labels)
+        qbuf = getattr(self, "_query_buffer", None)
+        qa_extra_hint = qbuf.format_hint() if qbuf is not None else ""
+        qa_kw = {"qa_extra_hint": qa_extra_hint} if qa_extra_hint else {}
         return self.vlm_controller.answer_query(
             self._current_run_id,
             goal,
@@ -842,6 +906,7 @@ class HopaAWAgentWithMaiFallback(p6.HopaAWAgentP6):
             step=len(prior or ()),
             qa_screen_text=qa_screen_text,
             prior_actions_text=prior_actions_text,
+            **qa_kw,
         )
 
     def _answer_source(self, goal: str) -> str:
@@ -1052,15 +1117,36 @@ class HopaAWAgentWithMaiFallback(p6.HopaAWAgentP6):
                     request_id=run_id,
                     step_index=step_idx,
                 )
-            next_fn = getattr(self.param_extractor, "next_multi_slot_values", None)
-            if callable(next_fn) and self._extracted_params is not None:
+            if getattr(self, "_multi_queue", None) is None:
+                raw_lists = getattr(self.param_extractor, "_multi_item_slots", None)
+                self._multi_queue = generic_guards.MultiItemQueue.from_raw_lists(raw_lists)
+            mq = getattr(self, "_multi_queue", None)
+            if mq is not None:
                 prior_labels = getattr(self.dev, "prior_labels", None) or {}
-                used_all = set(typed_used) | {str(v).strip() for v in prior_labels.values() if v}
-                nxt = next_fn(used_all, goal=goal, request_id=run_id, step_index=step_idx)
-                if nxt:
-                    merged_multi = dict(self._extracted_params)
-                    merged_multi.update(nxt)
+                if mq.advance_if_saved(
+                    prior=getattr(self.dev, "prior", None),
+                    prior_labels=prior_labels,
+                    screen_hash=req.get("screen_hash", ""),
+                    els=getattr(self.dev, "els", None),
+                ):
+                    # Reset single-item bindings cleanly when transitioning to next item.
+                    self.used = set()
+                    typed_used = set()
+                active_row = mq.active_item()
+                if active_row:
+                    merged_multi = dict(self._extracted_params or {})
+                    merged_multi.update(active_row)
                     self._extracted_params = merged_multi
+            else:
+                next_fn = getattr(self.param_extractor, "next_multi_slot_values", None)
+                if callable(next_fn) and self._extracted_params is not None:
+                    prior_labels = getattr(self.dev, "prior_labels", None) or {}
+                    used_all = set(typed_used) | {str(v).strip() for v in prior_labels.values() if v}
+                    nxt = next_fn(used_all, goal=goal, request_id=run_id, step_index=step_idx)
+                    if nxt:
+                        merged_multi = dict(self._extracted_params)
+                        merged_multi.update(nxt)
+                        self._extracted_params = merged_multi
         if clipboard_text:
             merged = dict(self._extracted_params or {})
             merged.setdefault("clipboard_content", clipboard_text)
@@ -1301,6 +1387,11 @@ class HopaAWAgentWithMaiFallback(p6.HopaAWAgentP6):
             return self._return_vlm_fallback(
                 getattr(self, "_vlm_sticky_reason", None) or "unresolved_action"
             )
+        if query_goal.is_query_goal(req["goal"]):
+            qbuf = getattr(self, "_query_buffer", None)
+            els_cur = getattr(self.dev, "els", None)
+            if qbuf is not None and els_cur:
+                qbuf.record(req.get("screen_hash", ""), els_cur)
         skill = self._resolve_active_skill(req["goal"], req=req) or getattr(self, "_active_skill", None)
         if (
             self.vlm_controller is not None
@@ -1310,7 +1401,9 @@ class HopaAWAgentWithMaiFallback(p6.HopaAWAgentP6):
             if (
                 step_idx >= 1
                 and skill is not None
-                and getattr(skill, "vlm_first", False)
+                and generic_guards.goal_requires_vlm_first(
+                    req["goal"], skill, base_verb=skill_v1.goal_verb(req["goal"])
+                )
                 and self._is_in_skill_foreground(skill, req=req)
             ):
                 return self._return_vlm_fallback("unresolved_action")
@@ -1393,6 +1486,8 @@ class HopaAWAgentWithMaiFallback(p6.HopaAWAgentP6):
         self._vlm_sticky = False
         self._vlm_sticky_reason = "unresolved_action"
         self._active_skill = self._resolve_active_skill(goal)
+        self._multi_queue = None
+        self._query_buffer = generic_guards.QueryObservationBuffer()
         if getattr(self, "mai_config", None) is not None:
             self.mai_config.max_steps = int(self.max_steps)
         self._ensure_clipboard(goal)

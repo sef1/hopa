@@ -28,6 +28,7 @@ class AppSkill:
     app_names: Tuple[str, ...] = ()
     keywords: Tuple[str, ...] = ()
     vlm_first: bool = False
+    vlm_first_intents: Tuple[str, ...] = ()
     multi_item: bool = False
     suppress_early_commit: bool = False
     platform: str = "android"
@@ -220,6 +221,7 @@ def parse_skill_file(skill_md_path: str, fallback_name: str = "") -> AppSkill:
         app_names=_as_tuple(meta.get("app_names")),
         keywords=_as_tuple(meta.get("keywords")),
         vlm_first=_as_bool(meta.get("vlm_first"), False),
+        vlm_first_intents=tuple(x.lower() for x in _as_tuple(meta.get("vlm_first_intents"))),
         multi_item=_as_bool(meta.get("multi_item"), False),
         suppress_early_commit=_as_bool(meta.get("suppress_early_commit"), False),
         platform=str(meta.get("platform") or "android").strip(),

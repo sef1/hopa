@@ -10,6 +10,10 @@ keywords:
   - expenses
   - pro expense
 vlm_first: false
+vlm_first_intents:
+  - from_gallery
+  - from_markor
+  - add_multiple
 multi_item: true
 suppress_early_commit: true
 ---

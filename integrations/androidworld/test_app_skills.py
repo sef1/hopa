@@ -94,7 +94,6 @@ class AppSkillsCatalogTests(unittest.TestCase):
         by_name = {s.name: s for s in app_skills.load_skills()}
         vlm_first_apps = {
             "clock",
-            "markor",
             "files",
             "vlc",
             "osmand",
