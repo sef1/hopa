@@ -47,6 +47,16 @@ class _El:
 
 
 class GenericGuardsTests(unittest.TestCase):
+    def setUp(self):
+        self._prev_app_skills = os.environ.get("HOPA_APP_SKILLS")
+        os.environ["HOPA_APP_SKILLS"] = "1"
+
+    def tearDown(self):
+        if self._prev_app_skills is None:
+            os.environ.pop("HOPA_APP_SKILLS", None)
+        else:
+            os.environ["HOPA_APP_SKILLS"] = self._prev_app_skills
+
     def test_intent_level_vlm_first_distinguishes_create_vs_delete(self):
         markor = next(s for s in app_skills.load_skills() if s.name == "markor")
         self.assertFalse(markor.vlm_first)
