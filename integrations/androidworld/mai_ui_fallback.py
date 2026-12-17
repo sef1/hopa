@@ -1164,14 +1164,7 @@ class MaiUiFallbackController:
         images = [shot_b64] if shot_b64 else []
 
         def _invoke():
-            return self.vlm_client.complete(
-                messages=messages,
-                images_b64=images,
-                max_tokens=self.config.max_tokens,
-                temperature=self.config.temperature,
-                top_p=self.config.top_p,
-                top_k=self.config.top_k,
-            )
+            return self._invoke_vlm(messages, images, self.config.temperature, self.config.max_tokens)
 
         if self.telemetry is not None:
             completion = self.telemetry.measure_call(
@@ -1332,6 +1325,92 @@ class MaiUiFallbackController:
         messages.append({"role": "user", "content": "\n\n".join(cur_parts)})
         return messages, images
 
+    # ------------------------------------------------------------------ #
+    # Backend-neutral hooks. `decide()` and `answer_query()` call ONLY these
+    # three hooks (never `self.vlm_client` or the parser directly), so a
+    # subclass can swap the backend (e.g. HoloFallbackController -> tool-calling)
+    # without touching stop/guard/confirmation/loop-detection semantics.
+    # ------------------------------------------------------------------ #
+
+    def _build_decision_messages(
+        self,
+        *,
+        goal: str,
+        current_b64: str,
+        step: int,
+        screen_width: int,
+        screen_height: int,
+        rotation_degrees: int = 0,
+        available_apps: Optional[List[str]] = None,
+        query: bool = False,
+        screen_text: str = "",
+        prior_actions_text: str = "",
+        fallback_reason: str = "",
+        clipboard_text: str = "",
+        previous_failure_reason: str = "",
+        launched_apps: Optional[List[str]] = None,
+        note: str = "",
+        unchanged_screen: bool = False,
+        a11y_diff_text: str = "",
+        focus_hint: str = "",
+        post_type_feedback: str = "",
+        early_loop_warning: str = "",
+        app_skill_text: str = "",
+    ) -> Tuple[List[Dict[str, str]], List[str]]:
+        """Build the ``(messages, images)`` pair for one decision step.
+
+        The base implementation delegates to :meth:`build_messages` with the exact
+        arguments ``decide`` used before the hook split, so MAI-UI behavior is
+        byte-identical. The extra ``step``/``screen_width``/``screen_height``/
+        ``rotation_degrees`` kwargs are ignored here but consumed by
+        ``HoloFallbackController`` to drive ``build_holo_messages``.
+        """
+        return self.build_messages(
+            goal,
+            current_b64,
+            available_apps=available_apps,
+            query=query,
+            screen_text=screen_text,
+            prior_actions_text=prior_actions_text,
+            fallback_reason=fallback_reason,
+            clipboard_text=clipboard_text,
+            previous_failure_reason=previous_failure_reason,
+            launched_apps=launched_apps,
+            note=note,
+            unchanged_screen=unchanged_screen,
+            a11y_diff_text=a11y_diff_text,
+            focus_hint=focus_hint,
+            post_type_feedback=post_type_feedback,
+            early_loop_warning=early_loop_warning,
+            app_skill_text=app_skill_text,
+        )
+
+    def _invoke_vlm(
+        self,
+        messages: List[Dict[str, str]],
+        images: List[str],
+        temperature: float,
+        max_tokens: int,
+    ) -> Any:
+        """Invoke the fallback VLM and return its completion object.
+
+        Mirrors the exact ``vlm_client.complete`` call that ``decide``/``answer_query``
+        used before the hook split (same kwargs, same values). Overridden by
+        ``HoloFallbackController`` to route through ``complete_tools``.
+        """
+        return self.vlm_client.complete(
+            messages=messages,
+            images_b64=images,
+            max_tokens=max_tokens,
+            temperature=temperature,
+            top_p=self.config.top_p,
+            top_k=self.config.top_k,
+        )
+
+    def _parse_vlm_reply(self, completion: Any) -> Dict[str, Any]:
+        """Parse a completion into the normalized 4-key reply dict."""
+        return parse_mai_ui_output(completion.text)
+
     def decide(
         self,
         *,
@@ -1411,9 +1490,13 @@ class MaiUiFallbackController:
         )
 
         shot_b64, pre_ms, _, _ = preprocess_screenshot(screenshot_bytes, self.config)
-        messages, images = self.build_messages(
-            goal,
-            shot_b64,
+        messages, images = self._build_decision_messages(
+            goal=goal,
+            current_b64=shot_b64,
+            step=step,
+            screen_width=screen_width,
+            screen_height=screen_height,
+            rotation_degrees=rotation_degrees,
             available_apps=available_apps,
             query=query,
             screen_text=a11y_text,
@@ -1437,14 +1520,7 @@ class MaiUiFallbackController:
             self._prev_pkg = curr_pkg
 
         def _invoke():
-            return self.vlm_client.complete(
-                messages=messages,
-                images_b64=images,
-                max_tokens=self.config.max_tokens,
-                temperature=call_temperature,
-                top_p=self.config.top_p,
-                top_k=self.config.top_k,
-            )
+            return self._invoke_vlm(messages, images, call_temperature, self.config.max_tokens)
 
         if self.telemetry is not None:
             completion = self.telemetry.measure_call(
@@ -1469,7 +1545,7 @@ class MaiUiFallbackController:
         else:
             completion = _invoke()
 
-        parsed = parse_mai_ui_output(completion.text)
+        parsed = self._parse_vlm_reply(completion)
         act = dict(parsed["action"])
         kind = act["action"]
 

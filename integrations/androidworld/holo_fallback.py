@@ -35,7 +35,12 @@ from __future__ import annotations
 
 import json
 import re
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
+
+# The controller subclasses the MAI-UI fallback controller to reuse its stop/
+# guard/confirmation/loop-detection pipeline. `mai_ui_fallback` is a sibling
+# module in this package (stdlib only, no network) so this stays offline-testable.
+from mai_ui_fallback import MaiUiConfig, MaiUiFallbackController
 
 # Normalized output coordinate scale (MAI-UI contract).
 SCALE_MAX = 999
@@ -493,3 +498,114 @@ def parse_holo_reply(completion: Any) -> Dict[str, Any]:
         "repaired": repaired,
         "warnings": warnings,
     }
+
+
+# --------------------------------------------------------------------------- #
+# Controller
+# --------------------------------------------------------------------------- #
+
+class HoloFallbackController(MaiUiFallbackController):
+    """Holo3.1-4B tool-calling backend wired onto the MAI-UI fallback controller.
+
+    Reuses ``MaiUiFallbackController.decide``/``answer_query`` end-to-end — stop,
+    guard, confirmation, loop-detection, trajectory tracking, and coordinate
+    mapping are all unchanged — and only swaps the three backend-neutral hooks
+    introduced in the base class:
+
+    - ``_build_decision_messages``: ``build_holo_messages`` + the aligned
+      screenshot list (Holo's ``<__media__>`` placeholders are consumed from
+      ``images`` in the same order the base controller builds them).
+    - ``_invoke_vlm``: ``vlm_client.complete_tools(..., tool_choice="required")``.
+    - ``_parse_vlm_reply``: ``parse_holo_reply``.
+
+    The normalized action contract and the 4-key reply shape are identical to
+    the MAI-UI backend, so the downstream executor is unchanged.
+    """
+
+    def __init__(
+        self,
+        vlm_client: Any,
+        config: Optional[MaiUiConfig] = None,
+        telemetry: Optional[Any] = None,
+        confirmation_hook: Optional[Callable[[Dict[str, Any], str], bool]] = None,
+    ) -> None:
+        super().__init__(
+            vlm_client,
+            config=config,
+            telemetry=telemetry,
+            confirmation_hook=confirmation_hook,
+        )
+
+    def _build_decision_messages(
+        self,
+        *,
+        goal: str,
+        current_b64: str,
+        step: int,
+        screen_width: int,
+        screen_height: int,
+        rotation_degrees: int = 0,
+        available_apps: Optional[List[str]] = None,
+        query: bool = False,
+        screen_text: str = "",
+        prior_actions_text: str = "",
+        fallback_reason: str = "",
+        clipboard_text: str = "",
+        previous_failure_reason: str = "",
+        launched_apps: Optional[List[str]] = None,
+        note: str = "",
+        unchanged_screen: bool = False,
+        a11y_diff_text: str = "",
+        focus_hint: str = "",
+        post_type_feedback: str = "",
+        early_loop_warning: str = "",
+        app_skill_text: str = "",
+    ) -> Tuple[List[Dict[str, Any]], List[str]]:
+        """Build Holo messages + an aligned screenshot list for one decision step.
+
+        Only prior trajectory steps that still carry a screenshot are replayed so
+        the number of ``<__media__>`` placeholders emitted by
+        ``build_holo_messages`` matches the length of the returned ``images`` list
+        exactly (``HoloOpenAiClient`` expands them in order).
+        """
+        prior = [
+            item for item in self.trajectory if item.screenshot_b64
+        ][-(MAX_SCREENSHOTS - 1):]
+        messages = build_holo_messages(
+            goal=goal,
+            step=step,
+            fallback_reason=fallback_reason,
+            screen_width=screen_width,
+            screen_height=screen_height,
+            rotation_degrees=rotation_degrees,
+            available_apps=available_apps,
+            trajectory=[item.action for item in prior],
+            app_skill_text=app_skill_text,
+            a11y_text=screen_text,
+            prior_actions_text=prior_actions_text,
+            loop_warning=early_loop_warning,
+            note=note,
+        )
+        images = [item.screenshot_b64 for item in prior]
+        if current_b64:
+            images.append(current_b64)
+        return messages, images
+
+    def _invoke_vlm(
+        self,
+        messages: List[Dict[str, Any]],
+        images: List[str],
+        temperature: float,
+        max_tokens: int,
+    ) -> Any:
+        return self.vlm_client.complete_tools(
+            messages=messages,
+            images_b64=images,
+            tools=HOLO_TOOLS,
+            tool_choice="required",
+            max_tokens=max_tokens,
+            temperature=temperature,
+        )
+
+    def _parse_vlm_reply(self, completion: Any) -> Dict[str, Any]:
+        return parse_holo_reply(completion)

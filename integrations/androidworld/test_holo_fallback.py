@@ -18,10 +18,13 @@ from holo_client import HoloCompletion
 from holo_fallback import (
     HOLO_ACTION_NAMES,
     HOLO_TOOLS,
+    HoloFallbackController,
     build_holo_messages,
     build_holo_system_prompt,
     parse_holo_reply,
 )
+from mai_ui_fallback import MaiUiConfig
+from runtime_logger import ModelRuntimeLogger
 
 
 def _completion(text="", reasoning="", tool_calls=None):
@@ -187,6 +190,76 @@ class HoloParserTests(unittest.TestCase):
         self.assertEqual(set(r.keys()), EXPECTED_REPLY_KEYS)
         self.assertEqual(r["action"]["action"], "answer")
         self.assertEqual(r["action"]["text"], "done")
+
+
+class _FakeToolClient:
+    """Minimal tool-calling client that records each `complete_tools` call and
+    returns a fixed `HoloCompletion`."""
+
+    def __init__(self, completion):
+        self.completion = completion
+        self.calls = []
+
+    def complete_tools(self, messages, images_b64, tools, tool_choice="required",
+                       max_tokens=1024, temperature=0.8):
+        self.calls.append({
+            "messages": messages,
+            "images_b64": images_b64,
+            "tools": tools,
+            "tool_choice": tool_choice,
+            "max_tokens": max_tokens,
+            "temperature": temperature,
+        })
+        return self.completion
+
+
+class HoloControllerTests(unittest.TestCase):
+    """HoloFallbackController end-to-end via MaiUiFallbackController.decide()."""
+
+    def _decide(self, completion, telemetry=None):
+        client = _FakeToolClient(completion)
+        cfg = MaiUiConfig(model_name="Holo3.1-4B", quantization="Q4_K_M")
+        ctrl = HoloFallbackController(client, config=cfg, telemetry=telemetry)
+        result = ctrl.decide(
+            request_id="r1",
+            goal="Turn on Wi-Fi",
+            step=0,
+            screenshot_bytes=b"\x89PNG\r\n\x1a\n",
+            screen_width=1080,
+            screen_height=2400,
+        )
+        return ctrl, client, result
+
+    def test_decide_click_returns_normalized_action_shape(self):
+        comp = _completion(tool_calls=[{"name": "click", "arguments": '{"coordinate": [500, 1000]}'}])
+        _, client, result = self._decide(comp)
+        self.assertEqual(result["action"]["action"], "click")
+        self.assertEqual(result["action"]["coordinate"], [499, 999])
+        self.assertFalse(result["stop"])
+        # The backend was driven through complete_tools with tool_choice="required"
+        # and the full Holo tool schema.
+        self.assertEqual(len(client.calls), 1)
+        self.assertEqual(client.calls[0]["tool_choice"], "required")
+        self.assertEqual(client.calls[0]["tools"], HOLO_TOOLS)
+
+    def test_decide_telemetry_records_holo_identifiers(self):
+        comp = _completion(tool_calls=[{"name": "click", "arguments": '{"coordinate": [500, 1000]}'}])
+        logger = ModelRuntimeLogger()
+        self._decide(comp, telemetry=logger)
+        self.assertEqual(len(logger.records), 1)
+        rec = logger.records[0]
+        self.assertEqual(rec["model_name"], "Holo3.1-4B")
+        self.assertEqual(rec["quantization"], "Q4_K_M")
+        self.assertEqual(rec["model_role"], "fallback_vlm")
+        self.assertTrue(rec["fallback_triggered"])
+
+    def test_decide_answer_tool_returns_answer_without_stop(self):
+        comp = _completion(tool_calls=[{"name": "answer", "arguments": '{"text": "Wi-Fi is off."}'}])
+        _, _, result = self._decide(comp)
+        self.assertEqual(result["action"]["action"], "answer")
+        self.assertEqual(result["action"]["text"], "Wi-Fi is off.")
+        self.assertNotIn("stop", result["action"])
+        self.assertFalse(result["stop"])
 
 
 if __name__ == "__main__":
