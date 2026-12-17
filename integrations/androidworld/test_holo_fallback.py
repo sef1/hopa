@@ -6,6 +6,7 @@ the exact object shape it will see in production.
 """
 from __future__ import annotations
 
+import json
 import os
 import sys
 import unittest
@@ -25,7 +26,7 @@ from holo_fallback import (
     parse_holo_reply,
     resolve_vlm_backend,
 )
-from mai_ui_fallback import MaiUiConfig
+from mai_ui_fallback import MaiUiConfig, _extract_model_response
 from runtime_logger import ModelRuntimeLogger
 
 
@@ -526,6 +527,37 @@ class HoloControllerTests(unittest.TestCase):
         self.assertEqual(rec["quantization"], "Q4_K_M")
         self.assertEqual(rec["model_role"], "fallback_vlm")
         self.assertTrue(rec["fallback_triggered"])
+
+    def test_decide_telemetry_model_response_non_empty_for_tool_call_reply(self):
+        # A tool-calling reply leaves HoloCompletion.text empty; the telemetry
+        # model_response must fall back to the serialized tool_calls JSON.
+        tool_calls = [{"name": "click", "arguments": '{"coordinate": [500, 1000]}'}]
+        comp = _completion(tool_calls=tool_calls)
+        logger = ModelRuntimeLogger()
+        self._decide(comp, telemetry=logger)
+        self.assertEqual(len(logger.records), 1)
+        rec = logger.records[0]
+        self.assertTrue(rec["model_response"])
+        self.assertEqual(json.loads(rec["model_response"]), tool_calls)
+
+    def test_extract_model_response_text_only_no_tool_calls_attr(self):
+        # MAI-UI completions carry only `.text` (no `.tool_calls` attribute); the
+        # guarded helper must return that text without crashing.
+        class _TextOnlyCompletion:
+            text = "Wi-Fi is off."
+
+        self.assertEqual(_extract_model_response(_TextOnlyCompletion()), "Wi-Fi is off.")
+
+    def test_extract_model_response_empty_text_no_tool_calls_attr_returns_empty(self):
+        class _EmptyTextOnlyCompletion:
+            text = ""
+
+        self.assertEqual(_extract_model_response(_EmptyTextOnlyCompletion()), "")
+
+    def test_extract_model_response_empty_text_with_tool_calls_returns_json(self):
+        tool_calls = [{"name": "answer", "arguments": '{"text": "off"}'}]
+        comp = _completion(tool_calls=tool_calls)
+        self.assertEqual(_extract_model_response(comp), json.dumps(tool_calls))
 
     def test_decide_answer_tool_returns_answer_without_stop(self):
         comp = _completion(tool_calls=[{"name": "answer", "arguments": '{"text": "Wi-Fi is off."}'}])

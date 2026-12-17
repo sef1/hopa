@@ -1071,6 +1071,23 @@ def _format_compressed_trajectory(items: List[_TrajectoryItem], max_chars: int =
     return header + "\n" + "\n".join(kept_rev)
 
 
+def _extract_model_response(c: Any) -> str:
+    """Return the completion's response text for telemetry recording.
+
+    MAI-UI completions carry only ``.text``; Holo tool-calling replies leave
+    ``.text`` empty and put the action in ``.tool_calls``. Serialize the tool
+    calls to JSON so a tool-calling reply still records a non-empty
+    ``model_response``, and fall back to ``""`` for a completion with neither.
+    """
+    text = getattr(c, "text", None)
+    if text:
+        return text
+    tool_calls = getattr(c, "tool_calls", None)
+    if tool_calls:
+        return json.dumps(tool_calls)
+    return ""
+
+
 class MaiUiFallbackController:
     """Coordinates primary scorer thresholds + MAI-UI-2B multimodal fallback."""
 
@@ -1174,7 +1191,7 @@ class MaiUiFallbackController:
                 model_role="answer_qa",
                 quantization=self.config.quantization,
                 fn=_invoke,
-                extract_response=lambda c: c.text,
+                extract_response=_extract_model_response,
                 extract_metrics=lambda c: {
                     "image_preprocess_ms": pre_ms,
                     "prefill_ms": c.prefill_ms,
@@ -1554,7 +1571,7 @@ class MaiUiFallbackController:
                 model_role="fallback_vlm",
                 quantization=self.config.quantization,
                 fn=_invoke,
-                extract_response=lambda c: c.text,
+                extract_response=_extract_model_response,
                 extract_metrics=lambda c: {
                     "image_preprocess_ms": pre_ms,
                     "prefill_ms": c.prefill_ms,

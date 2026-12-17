@@ -135,6 +135,40 @@ class HoloOpenAiClientTests(unittest.TestCase):
         self.assertEqual(body["max_tokens"], 256)
         self.assertEqual(body["temperature"], 0.6)
 
+    def test_complete_tools_includes_top_p_top_k_when_passed(self):
+        captured = {}
+        payload = {"choices": [{"message": {"content": "", "tool_calls": []}}]}
+        client = HoloOpenAiClient("http://127.0.0.1:8080/v1")
+        with _patch_urlopen(captured, payload):
+            client.complete_tools(
+                messages=[{"role": "user", "content": "Do it"}],
+                images_b64=[],
+                tools=[{"type": "function", "function": {"name": "mobile_use", "parameters": {}}}],
+                top_p=0.9,
+                top_k=40,
+            )
+
+        body = captured["payload"]
+        self.assertEqual(body["top_p"], 0.9)
+        self.assertEqual(body["top_k"], 40)
+
+    def test_complete_tools_omits_top_p_top_k_when_none(self):
+        captured = {}
+        payload = {"choices": [{"message": {"content": "", "tool_calls": []}}]}
+        client = HoloOpenAiClient("http://127.0.0.1:8080/v1")
+        with _patch_urlopen(captured, payload):
+            client.complete_tools(
+                messages=[{"role": "user", "content": "Do it"}],
+                images_b64=[],
+                tools=[{"type": "function", "function": {"name": "mobile_use", "parameters": {}}}],
+                top_p=None,
+                top_k=None,
+            )
+
+        body = captured["payload"]
+        self.assertNotIn("top_p", body)
+        self.assertNotIn("top_k", body)
+
     def test_complete_tools_parses_tool_calls_and_reasoning(self):
         captured = {}
         args = '{"action": "click", "coordinate": [100, 200]}'

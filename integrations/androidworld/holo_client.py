@@ -203,9 +203,11 @@ class HoloOpenAiClient:
         tool_choice: str = "required",
         max_tokens: int = 1024,
         temperature: float = 0.8,
+        top_p: Optional[float] = 0.8,
+        top_k: Optional[int] = 20,
     ) -> HoloCompletion:
         api_messages = self._expand_media_messages(messages, images_b64)
-        data = self._post_json({
+        body = {
             "model": self.model_name,
             "messages": api_messages,
             "max_tokens": int(max_tokens),
@@ -213,7 +215,12 @@ class HoloOpenAiClient:
             "tools": tools,
             "tool_choice": tool_choice,
             "chat_template_kwargs": {"enable_thinking": True},
-        })
+        }
+        if top_p is not None:
+            body["top_p"] = float(top_p)
+        if top_k is not None:
+            body["top_k"] = int(top_k)
+        data = self._post_json(body)
         return self._to_completion(data, parse_tools=True)
 
     def close(self) -> None:
