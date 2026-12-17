@@ -36,6 +36,10 @@ AUTHORITATIVE_ACTION_NAMES = frozenset({
     "system_button", "wait", "ask_user", "answer", "terminate",
 })
 
+# parse_holo_reply must return exactly this 4-key shape, matching
+# parse_mai_ui_output. There must be no top-level "stop" key anywhere.
+EXPECTED_REPLY_KEYS = frozenset({"thinking", "action", "repaired", "warnings"})
+
 
 class HoloToolsTests(unittest.TestCase):
     def test_tool_names_cover_full_action_vocabulary_exactly(self):
@@ -94,43 +98,43 @@ class HoloParserTests(unittest.TestCase):
         self.assertEqual(r["action"]["action"], "click")
         self.assertEqual(r["action"]["coordinate"], [499, 999])
 
-    def test_answer_tool_maps_to_answer_stop_contract(self):
+    def test_answer_tool_maps_to_answer_shape(self):
         c = _completion(tool_calls=[{"name": "answer", "arguments": '{"text": "Wi-Fi is off."}'}])
         r = parse_holo_reply(c)
+        self.assertEqual(set(r.keys()), EXPECTED_REPLY_KEYS)
         self.assertEqual(r["action"]["action"], "answer")
         self.assertEqual(r["action"]["text"], "Wi-Fi is off.")
-        self.assertTrue(r["stop"])
         self.assertNotIn("stop", r["action"])
         self.assertFalse(r["repaired"])
 
     def test_ask_user_tool_maps_to_ask_user_shape(self):
         c = _completion(tool_calls=[{"name": "ask_user", "arguments": '{"text": "Confirm delete?"}'}])
         r = parse_holo_reply(c)
+        self.assertEqual(set(r.keys()), EXPECTED_REPLY_KEYS)
         self.assertEqual(r["action"], {"action": "ask_user", "text": "Confirm delete?"})
-        self.assertFalse(r["stop"])
 
     def test_terminate_tool_maps_success_and_fail(self):
         ok = _completion(tool_calls=[{"name": "terminate", "arguments": '{"status": "success"}'}])
         r1 = parse_holo_reply(ok)
+        self.assertEqual(set(r1.keys()), EXPECTED_REPLY_KEYS)
         self.assertEqual(r1["action"], {"action": "terminate", "status": "success"})
-        self.assertTrue(r1["stop"])
 
         bad = _completion(tool_calls=[{"name": "terminate", "arguments": '{"status": "fail"}'}])
         r2 = parse_holo_reply(bad)
+        self.assertEqual(set(r2.keys()), EXPECTED_REPLY_KEYS)
         self.assertEqual(r2["action"], {"action": "terminate", "status": "fail"})
-        self.assertTrue(r2["stop"])
 
     def test_terminate_tool_defaults_status_to_success(self):
         c = _completion(tool_calls=[{"name": "terminate", "arguments": '{}'}])
         r = parse_holo_reply(c)
+        self.assertEqual(set(r.keys()), EXPECTED_REPLY_KEYS)
         self.assertEqual(r["action"], {"action": "terminate", "status": "success"})
-        self.assertTrue(r["stop"])
 
-    def test_click_returns_no_top_level_stop(self):
+    def test_click_maps_to_click_shape(self):
         c = _completion(tool_calls=[{"name": "click", "arguments": '{"coordinate": [100, 100]}'}])
         r = parse_holo_reply(c)
+        self.assertEqual(set(r.keys()), EXPECTED_REPLY_KEYS)
         self.assertEqual(r["action"]["action"], "click")
-        self.assertFalse(r["stop"])
 
     def test_swipe_direction_inferred_from_start_end(self):
         right = _completion(tool_calls=[
@@ -172,16 +176,17 @@ class HoloParserTests(unittest.TestCase):
 
     def test_empty_reply_yields_terminate_action(self):
         r = parse_holo_reply(_completion(text="", tool_calls=[]))
+        self.assertEqual(set(r.keys()), EXPECTED_REPLY_KEYS)
         self.assertEqual(r["action"]["action"], "terminate")
         self.assertEqual(r["action"]["status"], "fail")
         self.assertTrue(r["repaired"])
-        self.assertTrue(r["stop"])
 
-    def test_fallback_text_answer_yields_top_level_stop(self):
+    def test_fallback_text_answer_yields_answer_shape(self):
         c = _completion(text='{"action": "answer", "text": "done"}', tool_calls=[])
         r = parse_holo_reply(c)
+        self.assertEqual(set(r.keys()), EXPECTED_REPLY_KEYS)
         self.assertEqual(r["action"]["action"], "answer")
-        self.assertTrue(r["stop"])
+        self.assertEqual(r["action"]["text"], "done")
 
 
 if __name__ == "__main__":

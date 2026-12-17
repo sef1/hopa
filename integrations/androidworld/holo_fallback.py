@@ -23,9 +23,9 @@ It maps Holo tool calls back onto the *same* normalized action contract emitted 
     {"action": "ask_user", "text": "..."}
     {"action": "terminate", "status": "success|fail"}
 
-The parsed reply additionally carries a TOP-LEVEL ``stop`` flag (``True`` only when
-the chosen action is ``answer`` or ``terminate``); it is not embedded in the action
-dict itself.
+The parsed reply carries exactly the same four keys as ``parse_mai_ui_output`` —
+``thinking``, ``action``, ``repaired``, ``warnings`` — with no extra ``stop`` flag.
+``answer`` and ``terminate`` are ordinary actions like any other.
 
 Coordinate convention: Holo emits integers in [0, 1000]; they are rescaled to the
 [0, 999] space used by the MAI-UI contract (``int(v * 999 / 1000)``, clamped to
@@ -430,11 +430,11 @@ def _fallback_parse_text(text: str, warnings: List[str]) -> Tuple[str, Dict[str,
 def parse_holo_reply(completion: Any) -> Dict[str, Any]:
     """Parse a ``HoloCompletion`` (or duck-typed object) into the normalized reply.
 
-    Returns ``{"thinking", "action", "repaired", "warnings", "stop"}`` mirroring
-    ``parse_mai_ui_output`` plus a TOP-LEVEL ``stop`` flag that is ``True`` only
-    when the chosen action is ``answer`` or ``terminate`` (mirroring the MAI-UI
-    ``decide`` result). Never raises for empty input: an empty/indecipherable
-    reply becomes a ``terminate`` action.
+    Returns exactly ``{"thinking", "action", "repaired", "warnings"}``, matching the
+    ``parse_mai_ui_output`` 4-key shape. ``answer`` and ``terminate`` are ordinary
+    actions with no ``stop`` flag anywhere in the reply; halt-vs-continue semantics
+    are decided downstream by the controller, not encoded here. Never raises for
+    empty input: an empty/indecipherable reply becomes a ``terminate`` action.
     """
     thinking = str(getattr(completion, "reasoning", None) or "")
     tool_calls = getattr(completion, "tool_calls", None) or []
@@ -480,5 +480,4 @@ def parse_holo_reply(completion: Any) -> Dict[str, Any]:
         "action": action,
         "repaired": repaired,
         "warnings": warnings,
-        "stop": action.get("action") in ("answer", "terminate"),
     }
