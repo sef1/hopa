@@ -231,6 +231,14 @@ def build_holo_messages(
     loop_warning: str = "",
     note: str = "",
     has_screenshot: bool = True,
+    focus_hint: str = "",
+    post_type_feedback: str = "",
+    clipboard_text: str = "",
+    previous_failure_reason: str = "",
+    launched_apps: Optional[List[str]] = None,
+    a11y_diff_text: str = "",
+    unchanged_screen: bool = False,
+    query: bool = False,
 ) -> List[Dict[str, Any]]:
     """Build the OpenAI message list for a Holo tool-calling step.
 
@@ -263,6 +271,25 @@ def build_holo_messages(
         ctx.append(loop_warning)
     if note:
         ctx.append(f"Note: {note}")
+    if focus_hint:
+        ctx.append(f"Focus hint: {focus_hint}")
+    if post_type_feedback:
+        ctx.append(f"Type feedback: {post_type_feedback}")
+    if clipboard_text:
+        ctx.append(f"Clipboard: {clipboard_text}")
+    if previous_failure_reason:
+        ctx.append(f"Previous failure: {previous_failure_reason}")
+    if launched_apps:
+        ctx.append(f"Launched apps: {', '.join(launched_apps)}")
+    if a11y_diff_text:
+        ctx.append(f"UI changes:\n{a11y_diff_text}")
+    if unchanged_screen:
+        ctx.append("Screen unchanged from previous step.")
+    if query:
+        ctx.append(
+            "Query mode: answer the user's question using the screen content; "
+            "end with the answer tool."
+        )
 
     # Replay at most (MAX_SCREENSHOTS - 1) prior steps so the current screenshot
     # keeps the total number of screenshot turns <= MAX_SCREENSHOTS.
@@ -627,6 +654,14 @@ class HoloFallbackController(MaiUiFallbackController):
             loop_warning=early_loop_warning,
             note=note,
             has_screenshot=bool(current_b64),
+            focus_hint=focus_hint,
+            post_type_feedback=post_type_feedback,
+            clipboard_text=clipboard_text,
+            previous_failure_reason=previous_failure_reason,
+            launched_apps=launched_apps,
+            a11y_diff_text=a11y_diff_text,
+            unchanged_screen=unchanged_screen,
+            query=query,
         )
         images = [item.screenshot_b64 for item in prior]
         if current_b64:

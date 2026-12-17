@@ -166,6 +166,83 @@ class HoloMessagesTests(unittest.TestCase):
         self.assertNotIn("<__media__>", last["content"])
         self.assertIn("Goal: Goal", last["content"])
 
+    def test_context_inputs_render_in_current_observation_when_provided(self):
+        msgs = build_holo_messages(
+            goal="Goal", step=0, screen_width=1080, screen_height=2400,
+            focus_hint="tap the toggle",
+            post_type_feedback="typed text did not appear",
+            clipboard_text="hola",
+            previous_failure_reason="app did not open",
+            launched_apps=["Settings", "Chrome"],
+            a11y_diff_text="new node: toggle",
+            unchanged_screen=True,
+            query=True,
+        )
+        content = msgs[-1]["content"]
+        self.assertIn("Focus hint: tap the toggle", content)
+        self.assertIn("Type feedback: typed text did not appear", content)
+        self.assertIn("Clipboard: hola", content)
+        self.assertIn("Previous failure: app did not open", content)
+        self.assertIn("Launched apps: Settings, Chrome", content)
+        self.assertIn("UI changes:\nnew node: toggle", content)
+        self.assertIn("Screen unchanged from previous step.", content)
+        self.assertIn(
+            "Query mode: answer the user's question using the screen content; "
+            "end with the answer tool.",
+            content,
+        )
+
+    def test_context_inputs_absent_when_empty(self):
+        msgs = build_holo_messages(
+            goal="Goal", step=0, screen_width=1080, screen_height=2400,
+        )
+        content = msgs[-1]["content"]
+        for label in (
+            "Focus hint:",
+            "Type feedback:",
+            "Clipboard:",
+            "Previous failure:",
+            "Launched apps:",
+            "UI changes:",
+            "Screen unchanged from previous step.",
+            "Query mode:",
+        ):
+            self.assertNotIn(label, content)
+
+    def test_context_inputs_do_not_leak_into_prior_turns(self):
+        trajectory = [
+            ("h0", {"action": "click", "coordinate": [100, 100]}),
+        ]
+        msgs = build_holo_messages(
+            goal="Goal", step=1, screen_width=1080, screen_height=2400,
+            trajectory=trajectory,
+            focus_hint="tap the toggle",
+            post_type_feedback="typed text did not appear",
+            clipboard_text="hola",
+            previous_failure_reason="app did not open",
+            launched_apps=["Settings", "Chrome"],
+            a11y_diff_text="new node: toggle",
+            unchanged_screen=True,
+            query=True,
+        )
+        prior = msgs[1:-1]
+        for m in prior:
+            content = m.get("content", "")
+            if isinstance(content, str):
+                for label in (
+                    "Focus hint:",
+                    "Type feedback:",
+                    "Clipboard:",
+                    "Previous failure:",
+                    "Launched apps:",
+                    "UI changes:",
+                    "Screen unchanged from previous step.",
+                    "Query mode:",
+                ):
+                    self.assertNotIn(label, content)
+        # The current observation turn does carry them.
+        self.assertIn("Focus hint: tap the toggle", msgs[-1]["content"])
+
 
 class HoloParserTests(unittest.TestCase):
     def test_click_coordinates_rescaled_from_1000_to_999(self):
