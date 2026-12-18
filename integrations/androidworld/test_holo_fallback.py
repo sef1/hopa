@@ -26,7 +26,7 @@ from holo_fallback import (
     parse_holo_reply,
     resolve_vlm_backend,
 )
-from mai_ui_fallback import MaiUiConfig, _extract_model_response
+from mai_ui_fallback import MaiUiConfig, _TrajectoryItem, _extract_model_response
 from runtime_logger import ModelRuntimeLogger
 
 
@@ -95,6 +95,61 @@ class HoloMessagesTests(unittest.TestCase):
         self.assertEqual(len(assistant), 2)
         self.assertIn("tool_calls", assistant[0])
         self.assertEqual(assistant[0]["tool_calls"][0]["function"]["name"], "click")
+
+    def test_max_history_images_one_replays_zero_prior(self):
+        trajectory = [
+            (f"h{i}", {"action": "click", "coordinate": [100, 100]}) for i in range(3)
+        ]
+        msgs = build_holo_messages(
+            goal="Goal", step=3, screen_width=1080, screen_height=2400,
+            trajectory=trajectory, max_history_images=1,
+        )
+        screenshot_turns = [
+            m for m in msgs if m["role"] == "user" and "<__media__>" in m["content"]
+        ]
+        # cap==1: zero replayed prior entries + exactly one screenshot user turn
+        # (the current screen) carrying exactly one <__media__> placeholder.
+        self.assertEqual(len(screenshot_turns), 1)
+        self.assertEqual(screenshot_turns[0]["content"].count("<__media__>"), 1)
+        assistant = [m for m in msgs if m["role"] == "assistant"]
+        self.assertEqual(len(assistant), 0)
+        self.assertEqual(msgs[-1]["role"], "user")
+
+    def test_max_history_images_zero_and_negative_replay_zero_prior(self):
+        trajectory = [
+            (f"h{i}", {"action": "click", "coordinate": [100, 100]}) for i in range(3)
+        ]
+        for n in (0, -1, -5):
+            msgs = build_holo_messages(
+                goal="Goal", step=3, screen_width=1080, screen_height=2400,
+                trajectory=trajectory, max_history_images=n,
+            )
+            screenshot_turns = [
+                m for m in msgs if m["role"] == "user" and "<__media__>" in m["content"]
+            ]
+            assistant = [m for m in msgs if m["role"] == "assistant"]
+            # Clamped to the floor (1): zero replayed prior entries + exactly one
+            # screenshot user turn (the current screen).
+            self.assertEqual(len(screenshot_turns), 1, f"max_history_images={n}")
+            self.assertEqual(len(assistant), 0, f"max_history_images={n}")
+
+    def test_max_history_images_above_max_clamps_to_two_prior_replays(self):
+        trajectory = [
+            (f"h{i}", {"action": "click", "coordinate": [100, 100]}) for i in range(5)
+        ]
+        for n in (4, 1000):
+            msgs = build_holo_messages(
+                goal="Goal", step=5, screen_width=1080, screen_height=2400,
+                trajectory=trajectory, max_history_images=n,
+            )
+            screenshot_turns = [
+                m for m in msgs if m["role"] == "user" and "<__media__>" in m["content"]
+            ]
+            assistant = [m for m in msgs if m["role"] == "assistant"]
+            # Clamped to MAX_SCREENSHOTS (3): exactly 2 replayed prior entries +
+            # the current screenshot -> 3 total screenshot turns.
+            self.assertEqual(len(screenshot_turns), 3, f"max_history_images={n}")
+            self.assertEqual(len(assistant), 2, f"max_history_images={n}")
 
     def test_trajectory_replay_interleaves_assistant_tool_and_user_strictly(self):
         trajectory = [
@@ -612,6 +667,39 @@ class HoloControllerTests(unittest.TestCase):
             if m["role"] == "user" and isinstance(m["content"], str)
         )
         self.assertEqual(placeholders, len(images))
+
+    def test_max_history_images_one_passes_single_screenshot(self):
+        cfg = MaiUiConfig(
+            model_name="Holo3.1-4B", quantization="Q4_K_M", max_history_images=1,
+        )
+        ctrl = HoloFallbackController(_FakeToolClient(_completion()), config=cfg)
+        ctrl.trajectory = [
+            _TrajectoryItem(
+                step_index=i,
+                thinking="",
+                action={"action": "click", "coordinate": [100, 100]},
+                screenshot_b64=f"shot{i}",
+            )
+            for i in range(3)
+        ]
+        messages, images = ctrl._build_decision_messages(
+            goal="Turn on Wi-Fi",
+            current_b64="current",
+            step=3,
+            screen_width=1080,
+            screen_height=2400,
+        )
+        # cap==1: only the current screenshot is passed (zero prior replays), and
+        # the images list stays aligned with the <__media__> placeholder count.
+        self.assertEqual(images, ["current"])
+        placeholders = sum(
+            m["content"].count("<__media__>")
+            for m in messages
+            if m["role"] == "user" and isinstance(m["content"], str)
+        )
+        self.assertEqual(placeholders, 1)
+        assistant = [m for m in messages if m["role"] == "assistant"]
+        self.assertEqual(len(assistant), 0)
 
 
 if __name__ == "__main__":

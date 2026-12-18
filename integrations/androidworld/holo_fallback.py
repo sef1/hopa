@@ -239,6 +239,7 @@ def build_holo_messages(
     a11y_diff_text: str = "",
     unchanged_screen: bool = False,
     query: bool = False,
+    max_history_images: int = MAX_SCREENSHOTS,
 ) -> List[Dict[str, Any]]:
     """Build the OpenAI message list for a Holo tool-calling step.
 
@@ -248,8 +249,11 @@ def build_holo_messages(
     ``False``, in which case the final ``<__media__>`` placeholder is omitted so
     the placeholder count stays aligned with the caller's image list. Prior
     trajectory steps are replayed as (user screenshot, assistant tool-call,
-    tool-result) triples, capped so the total number of screenshot user turns
-    never exceeds ``MAX_SCREENSHOTS``.
+    tool-result) triples. ``max_history_images`` is clamped to
+    ``1..MAX_SCREENSHOTS`` (default ``MAX_SCREENSHOTS``, i.e. 3) and caps the
+    total number of screenshot user turns (current + replayed priors) to that
+    value. At the clamped value ``== 1`` no prior step is replayed and only the
+    current screenshot turn is emitted.
     """
     messages: List[Dict[str, Any]] = [
         {"role": "system", "content": build_holo_system_prompt(available_apps)}
@@ -291,11 +295,17 @@ def build_holo_messages(
             "end with the answer tool."
         )
 
-    # Replay at most (MAX_SCREENSHOTS - 1) prior steps so the current screenshot
-    # keeps the total number of screenshot turns <= MAX_SCREENSHOTS.
+    # Clamp the history budget to 1..MAX_SCREENSHOTS. The controller pre-clamps
+    # and passes `cap` in, but this re-clamps idempotently (defense-in-depth) so
+    # direct callers passing N<=1 or N>MAX_SCREENSHOTS stay within budget.
+    cap = max(1, min(MAX_SCREENSHOTS, max_history_images))
+    # Replay at most (cap - 1) prior steps so the current screenshot keeps the
+    # total number of screenshot turns <= cap.
+    # Never use a [-(cap-1):] slice: at cap==1 it would evaluate to the full list.
     prior_entries: List[Any] = []
     if trajectory:
-        prior_entries = list(trajectory)[-(MAX_SCREENSHOTS - 1):]
+        start = max(0, len(trajectory) - (cap - 1))
+        prior_entries = list(trajectory)[start:]
 
     for idx, entry in enumerate(prior_entries):
         if isinstance(entry, (tuple, list)) and len(entry) >= 2:
@@ -638,7 +648,10 @@ class HoloFallbackController(MaiUiFallbackController):
         """
         prior = [
             item for item in self.trajectory if item.screenshot_b64
-        ][-(MAX_SCREENSHOTS - 1):]
+        ]
+        cap = max(1, min(MAX_SCREENSHOTS, self.config.max_history_images))
+        start = max(0, len(prior) - (cap - 1))
+        prior = prior[start:]
         messages = build_holo_messages(
             goal=goal,
             step=step,
@@ -662,6 +675,7 @@ class HoloFallbackController(MaiUiFallbackController):
             a11y_diff_text=a11y_diff_text,
             unchanged_screen=unchanged_screen,
             query=query,
+            max_history_images=cap,
         )
         images = [item.screenshot_b64 for item in prior]
         if current_b64:

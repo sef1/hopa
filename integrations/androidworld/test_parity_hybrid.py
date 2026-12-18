@@ -1359,5 +1359,44 @@ class NonGenericFlagGatingTests(unittest.TestCase):
             self.assertEqual(res, {"fallback": True, "fallback_reason": "unresolved_action"})
 
 
+class HoloConfigWiringTests(unittest.TestCase):
+    """The holo branch in ``HopaAWAgentWithMaiFallback.__init__`` wires
+    ``HOPA_MAI_UI_HISTORY_IMAGES`` (clamped 1..3, default 3) onto
+    ``agent.mai_config.max_history_images``. This proves the env -> config wiring
+    end-to-end through the real constructor (not the ``_make_stub_agent`` shortcut).
+    """
+
+    @staticmethod
+    def _holo_env():
+        return types.SimpleNamespace(hide_automation_ui=lambda: None)
+
+    def test_holo_history_images_env_wired_to_config(self):
+        with mock.patch.dict(
+            os.environ,
+            {
+                "HOPA_VLM_BACKEND": "holo",
+                "HOPA_MAI_UI_HISTORY_IMAGES": "1",
+                "HOPA_HOLO_OPENAI_URL": "http://127.0.0.1:8080/v1",
+            },
+        ):
+            agent = amf.HopaAWAgentWithMaiFallback(
+                self._holo_env(), "awbridge", vlm_only=True, allow_mock_vlm=True,
+            )
+        self.assertEqual(agent.mai_config.max_history_images, 1)
+
+    def test_holo_history_images_defaults_to_three(self):
+        clean_env = {
+            k: v for k, v in os.environ.items()
+            if k != "HOPA_MAI_UI_HISTORY_IMAGES"
+        }
+        clean_env["HOPA_VLM_BACKEND"] = "holo"
+        clean_env["HOPA_HOLO_OPENAI_URL"] = "http://127.0.0.1:8080/v1"
+        with mock.patch.dict(os.environ, clean_env, clear=True):
+            agent = amf.HopaAWAgentWithMaiFallback(
+                self._holo_env(), "awbridge", vlm_only=True, allow_mock_vlm=True,
+            )
+        self.assertEqual(agent.mai_config.max_history_images, 3)
+
+
 if __name__ == "__main__":
     unittest.main()

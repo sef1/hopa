@@ -295,6 +295,7 @@ class HopaAWAgentWithMaiFallback(p6.HopaAWAgentP6):
             self.mai_config = MaiUiConfig()
             apply_holo_config(self.mai_config, holo_config)
             self.mai_config.max_steps = int(self.max_steps)
+            self.mai_config.max_history_images = MaiUiConfig.from_env().max_history_images
             if vlm_client is None:
                 vlm_client = HoloOpenAiClient(
                     holo_config.openai_base_url,

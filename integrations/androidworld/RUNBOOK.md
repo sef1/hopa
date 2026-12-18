@@ -203,11 +203,13 @@ $env:HOPA_HOLO_TIMEOUT_S = "600"
 
 > **Client-enforced conventions:** temperature `0.8` and thinking (enabled via
 > `chat_template_kwargs: {"enable_thinking": true}`), the `tools` +
-> `tool_choice=required` call shape, and the ≤3-screenshot history budget
-> (`MAX_SCREENSHOTS = 3`) are enforced by the Holo client
-> (`holo_client.py` / `holo_fallback.py`), not by `llama-server` flags. Holo
-> emits coordinates in `[0, 1000]`, which the client rescales to the MAI-UI
-> `[0, 999]` contract.
+> `tool_choice=required` call shape, and the screenshot history budget are
+> enforced by the Holo client (`holo_client.py` / `holo_fallback.py`), not by
+> `llama-server` flags. The Holo sliding window keeps at most
+> `MAX_SCREENSHOTS = 3` screenshot turns and also honors
+> `HOPA_MAI_UI_HISTORY_IMAGES` (`1..3`, default `3`) — the same window-size knob
+> the MAI-UI backend uses. Holo emits coordinates in `[0, 1000]`, which the
+> client rescales to the MAI-UI `[0, 999]` contract.
 
 Run the pipeline from Section 4 with `HOPA_VLM_BACKEND=holo` set; the
 `--vlm-only` path exercises the fallback VLM directly.
