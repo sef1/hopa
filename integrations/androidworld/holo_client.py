@@ -42,6 +42,21 @@ class HoloConfig:
         )
 
 
+def apply_holo_settings(mai_config, holo_config) -> None:
+    """Copy the 5 Holo runtime fields onto a MAI-UI-style config object.
+
+    ``mai_config`` is duck-typed: it only needs the five attributes below, so
+    this helper is shared by the agent and offline tests without importing the
+    MAI-UI config class. Every other config field (top_p, top_k, pixel limits,
+    history images, thresholds, ...) is left untouched.
+    """
+    mai_config.model_name = holo_config.model_name
+    mai_config.quantization = holo_config.quantization
+    mai_config.temperature = holo_config.temperature
+    mai_config.max_tokens = holo_config.max_tokens
+    mai_config.context_size = holo_config.context_size
+
+
 @dataclass
 class HoloCompletion:
     """Timing/token parity with `MaiUiCompletion`, plus reasoning + tool calls."""

@@ -28,7 +28,7 @@ try:
 except Exception:
     app_skills = None  # type: ignore
 from mai_ui_client import MaiUiCompletion, MaiUiOpenAiClient, MaiUiServerClient
-from holo_client import HoloConfig, HoloOpenAiClient
+from holo_client import HoloConfig, HoloOpenAiClient, apply_holo_settings
 from holo_fallback import HoloFallbackController, resolve_vlm_backend
 from mai_ui_fallback import (
     MaiUiConfig,
@@ -54,18 +54,16 @@ def non_generic_enabled() -> bool:
 
 
 def apply_holo_config(mai_config: MaiUiConfig, holo_config: HoloConfig) -> None:
-    """Copy Holo3.1-4B runtime settings onto a bare ``MaiUiConfig``.
+    """Copy Holo3.1-4B runtime settings onto an env-seeded ``MaiUiConfig``.
 
     The Holo backend reuses the MAI-UI controller/telemetry/ParamExtractor shape,
-    so only the Holo-specific fields are copied. Every other ``MaiUiConfig``
-    default (top_p, top_k, pixel limits, history images, thresholds, ...) is left
-    untouched so the mai_ui runtime behavior stays intact.
+    so only the Holo-specific fields are copied (delegating to
+    ``holo_client.apply_holo_settings``). Every other ``MaiUiConfig`` field
+    (top_p, top_k, pixel limits, history images, thresholds, ...) is seeded by
+    ``MaiUiConfig.from_env()`` and left untouched so the mai_ui runtime behavior
+    stays intact.
     """
-    mai_config.model_name = holo_config.model_name
-    mai_config.quantization = holo_config.quantization
-    mai_config.temperature = holo_config.temperature
-    mai_config.max_tokens = holo_config.max_tokens
-    mai_config.context_size = holo_config.context_size
+    apply_holo_settings(mai_config, holo_config)
 
 
 _TAP_ACTION_TYPES = frozenset(("click", "tap", "double_tap", "long_press"))

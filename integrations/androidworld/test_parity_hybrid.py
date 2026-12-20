@@ -1419,7 +1419,7 @@ class HoloConfigWiringTests(unittest.TestCase):
             )
         self.assertEqual(agent.mai_config.max_image_pixels, 262144)
         self.assertEqual(agent.mai_config.qa_max_image_pixels, 524288)
-        self.assertEqual(agent.mai_config.a11y_in_vlm, 0)
+        self.assertIs(agent.mai_config.a11y_in_vlm, False)
         self.assertTrue(agent.mai_config.redact_logs)
 
 

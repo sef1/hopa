@@ -16,7 +16,7 @@ _HERE = os.path.dirname(os.path.abspath(__file__))
 if _HERE not in sys.path:
     sys.path.insert(0, _HERE)
 
-from holo_client import HoloCompletion, HoloConfig
+from holo_client import HoloCompletion, HoloConfig, apply_holo_settings
 from holo_fallback import (
     HOLO_ACTION_NAMES,
     HOLO_TOOLS,
@@ -471,29 +471,21 @@ class BackendSelectionTests(unittest.TestCase):
 
 class HoloConfigCopyTests(unittest.TestCase):
     """The holo branch in ``HopaAWAgentWithMaiFallback.__init__`` copies
-    ``HoloConfig`` runtime settings onto a bare ``MaiUiConfig`` (via
-    ``aw_agent_mai_fallback.apply_holo_config``) so the controller inherits the
-    Holo temperature/max_tokens/context instead of the MAI-UI defaults.
+    ``HoloConfig`` runtime settings onto an env-seeded ``MaiUiConfig`` (via
+    ``aw_agent_mai_fallback.apply_holo_config`` -> ``holo_client.apply_holo_settings``)
+    so the controller inherits the Holo temperature/max_tokens/context instead of
+    the MAI-UI defaults.
 
     ``aw_agent_mai_fallback`` cannot be imported here (it pulls in ``android_world``
-    through ``aw_agent_p6``), so these tests mirror the 5-field copy and drive the
-    real ``HoloFallbackController`` to prove the copied values reach the client.
+    through ``aw_agent_p6``), so these tests drive the shared
+    ``holo_client.apply_holo_settings`` helper directly and run the real
+    ``HoloFallbackController`` to prove the copied values reach the client.
     """
-
-    @staticmethod
-    def _copy_holo_config(holo):
-        """Mirror ``aw_agent_mai_fallback.apply_holo_config`` (the 5-field copy)."""
-        mai = MaiUiConfig()  # bare: temperature 0.0, model "MAI-UI-2B", ctx 8192
-        mai.model_name = holo.model_name
-        mai.quantization = holo.quantization
-        mai.temperature = holo.temperature
-        mai.max_tokens = holo.max_tokens
-        mai.context_size = holo.context_size
-        return mai
 
     def test_default_holo_settings_are_copied(self):
         holo = HoloConfig.from_env()
-        mai = self._copy_holo_config(holo)
+        mai = MaiUiConfig()
+        apply_holo_settings(mai, holo)
         # Holo's default temperature is 0.8, not MAI-UI's 0.0.
         self.assertEqual(mai.temperature, 0.8)
         self.assertEqual(mai.max_tokens, 1024)
@@ -512,14 +504,16 @@ class HoloConfigCopyTests(unittest.TestCase):
             },
         ):
             holo = HoloConfig.from_env()
-            mai = self._copy_holo_config(holo)
+            mai = MaiUiConfig()
+            apply_holo_settings(mai, holo)
         self.assertEqual(mai.temperature, 0.3)
         self.assertEqual(mai.max_tokens, 512)
         self.assertEqual(mai.context_size, 4096)
         self.assertEqual(mai.model_name, "Holo3.1-4B-Q5_K_M")
 
     def test_mai_ui_runtime_defaults_are_preserved(self):
-        mai = self._copy_holo_config(HoloConfig.from_env())
+        mai = MaiUiConfig()
+        apply_holo_settings(mai, HoloConfig.from_env())
         self.assertEqual(mai.top_p, 0.8)
         self.assertEqual(mai.top_k, 20)
         self.assertEqual(mai.max_history_images, 3)
@@ -527,7 +521,8 @@ class HoloConfigCopyTests(unittest.TestCase):
         self.assertEqual(mai.redact_logs, False)
 
     def test_controller_uses_copied_temperature_and_max_tokens(self):
-        mai = self._copy_holo_config(HoloConfig.from_env())
+        mai = MaiUiConfig()
+        apply_holo_settings(mai, HoloConfig.from_env())
         client = _FakeToolClient(
             _completion(tool_calls=[{"name": "click", "arguments": '{"coordinate": [500, 500]}'}])
         )
