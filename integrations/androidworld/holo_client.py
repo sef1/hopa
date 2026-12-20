@@ -165,7 +165,7 @@ class HoloOpenAiClient:
         usage = data.get("usage") or {}
         timings = data.get("timings") or {}
         return HoloCompletion(
-            text=message.get("content") or "",
+            text=(message.get("content") or "").strip(),
             reasoning=message.get("reasoning") if parse_tools else None,
             tool_calls=self._extract_tool_calls(message) if parse_tools else [],
             prefill_ms=timings.get("prompt_ms"),

@@ -367,6 +367,15 @@ class HoloOpenAiClientTests(unittest.TestCase):
         self.assertIsNone(res_tools.reasoning)
         self.assertEqual(res_tools.tool_calls, [])
 
+    def test_completion_text_is_stripped_of_leading_and_trailing_whitespace(self):
+        captured = {}
+        payload = {"choices": [{"message": {"content": "  \n  ok  \n"}}]}
+        client = HoloOpenAiClient("http://127.0.0.1:8080/v1")
+        with _patch_urlopen(captured, payload):
+            res = client.complete(messages=[{"role": "user", "content": "Hi"}], images_b64=[])
+
+        self.assertEqual(res.text, "ok")
+
     def test_missing_usage_and_timings_yield_none_metrics(self):
         captured = {}
         payload = {"choices": [{"message": {"content": "plain"}}]}
