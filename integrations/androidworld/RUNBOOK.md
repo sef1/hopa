@@ -14,7 +14,7 @@ Instructions for booting the Android 13 (API 33) emulator and running `SystemWif
   - `scorer_server\build\scorer_server.exe` (built statically with `DROIDFLOW_MMBERT_PACKED`; see `scorer_server/BUILD.md`).
   - `build\models\mmbert\c1_last_f32.gguf` (`577,439,712` bytes, SHA-256 `c87096534709889f4a6a1a1bd206694dbd4160b7e4bffd3a1afd17bcfc53db6d` from `sef1/android-ui-action-scorer-mmbert-small-v2-repaired`).
   - `mai_ui_server\build\mai_ui_server.exe` (Vulkan build with `C:\VulkanSDK\1.4.363.0` when `HOPA_MAI_UI_GPU_LAYERS > 0`).
-  - `build\models\mai-ui-2b\MAI-UI-2B.Q8_0.gguf` (recommended per verified H5 `Q4_K_M` 0/8 vs `Q8_0` 4/8 benchmark; `MAI-UI-2B.Q4_K_M.gguf` optional for lower memory/higher tok/s) and `MAI-UI-2B.mmproj-Q8_0.gguf`.
+  - `build\models\mai-ui-2b\MAI-UI-2B.Q8_0.gguf` (recommended per verified H5 `Q4_K_M` 0/8 vs `Q8_0` 4/8 benchmark and the final 115-task vlm-only results — Q8_0 `35/115` 30.4% vs Q4_K_M `21/115` 18.3%, see `BENCHMARK_RESULTS.md`; `MAI-UI-2B.Q4_K_M.gguf` optional for lower memory/higher tok/s) and `MAI-UI-2B.mmproj-Q8_0.gguf`.
 
 > **Note:** Run these commands from a standard Windows PowerShell window (not a proxy-restricted shell without `no_proxy` for `127.0.0.1`, which blocks the emulator's internal loopback gRPC startup).
 
@@ -199,6 +199,10 @@ $env:HOPA_HOLO_TEMPERATURE = "0.8"
 $env:HOPA_HOLO_MAX_TOKENS = "1024"
 $env:HOPA_HOLO_CTX = "8192"
 $env:HOPA_HOLO_TIMEOUT_S = "600"
+
+# Shared MAI-UI runtime knobs (flow under HOPA_VLM_BACKEND=holo too):
+# HOPA_MAI_UI_MAX_PIXELS, HOPA_MAI_UI_QA_MAX_PIXELS, HOPA_MAI_UI_A11Y_IN_VLM,
+# HOPA_MAI_UI_REDACT_LOGS, HOPA_MAI_UI_HISTORY_IMAGES (see Section 3).
 ```
 
 > **Client-enforced conventions:** temperature `0.8` and thinking (enabled via
@@ -211,8 +215,23 @@ $env:HOPA_HOLO_TIMEOUT_S = "600"
 > the MAI-UI backend uses. Holo emits coordinates in `[0, 1000]`, which the
 > client rescales to the MAI-UI `[0, 999]` contract.
 
+> **Shared MAI-UI runtime knobs:** the holo branch seeds `self.mai_config` from
+> `MaiUiConfig.from_env()` before copying the five Holo fields
+> (`model_name`, `quantization`, `temperature`, `max_tokens`, `context_size`)
+> via `holo_client.apply_holo_settings`. All other MAI-UI knobs —
+> `HOPA_MAI_UI_MAX_PIXELS`, `HOPA_MAI_UI_QA_MAX_PIXELS`,
+> `HOPA_MAI_UI_A11Y_IN_VLM`, `HOPA_MAI_UI_REDACT_LOGS`,
+> `HOPA_MAI_UI_HISTORY_IMAGES`, `max_steps` — therefore behave the same under
+> both `mai_ui` and `holo`. Holo completion text is whitespace-stripped before
+> parsing.
+
 Run the pipeline from Section 4 with `HOPA_VLM_BACKEND=holo` set; the
 `--vlm-only` path exercises the fallback VLM directly.
+
+See `BENCHMARK_RESULTS.md` for the final 115-task vlm-only results
+(Holo-3.1-4B Q4_K_M `41/115` 35.7% · MAI-UI-2B Q8_0 `35/115` 30.4% ·
+MAI-UI-2B Q4_K_M `21/115` 18.3%), per-chunk table, per-call timing, and
+methodology.
 
 ---
 
