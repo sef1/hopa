@@ -287,15 +287,16 @@ class HopaAWAgentWithMaiFallback(p6.HopaAWAgentP6):
 
         if backend == "holo":
             holo_config = HoloConfig.from_env()
-            # The controller shares the MaiUiConfig shape; copy the Holo runtime
-            # settings onto a bare config so telemetry and ParamExtractor report the
+            # The controller shares the MaiUiConfig shape; start from the MAI-UI
+            # env-driven config (pixel budgets, a11y flag, redaction, history images)
+            # so the Holo branch honors those runtime knobs, then copy the Holo
+            # runtime settings on top so telemetry and ParamExtractor report the
             # right identifiers and Holo's temperature/max_tokens/context flow
             # through (instead of being silently ignored in favor of the MAI-UI
             # defaults).
-            self.mai_config = MaiUiConfig()
+            self.mai_config = MaiUiConfig.from_env()
             apply_holo_config(self.mai_config, holo_config)
             self.mai_config.max_steps = int(self.max_steps)
-            self.mai_config.max_history_images = MaiUiConfig.from_env().max_history_images
             if vlm_client is None:
                 vlm_client = HoloOpenAiClient(
                     holo_config.openai_base_url,

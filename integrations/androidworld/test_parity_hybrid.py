@@ -1397,6 +1397,31 @@ class HoloConfigWiringTests(unittest.TestCase):
             )
         self.assertEqual(agent.mai_config.max_history_images, 3)
 
+    def test_holo_pixel_budget_a11y_and_redaction_env_reach_config(self):
+        clean_env = {
+            k: v for k, v in os.environ.items()
+            if k not in (
+                "HOPA_MAI_UI_MAX_PIXELS",
+                "HOPA_MAI_UI_QA_MAX_PIXELS",
+                "HOPA_MAI_UI_A11Y_IN_VLM",
+                "HOPA_MAI_UI_REDACT_LOGS",
+            )
+        }
+        clean_env["HOPA_VLM_BACKEND"] = "holo"
+        clean_env["HOPA_HOLO_OPENAI_URL"] = "http://127.0.0.1:8080/v1"
+        clean_env["HOPA_MAI_UI_MAX_PIXELS"] = "262144"
+        clean_env["HOPA_MAI_UI_QA_MAX_PIXELS"] = "524288"
+        clean_env["HOPA_MAI_UI_A11Y_IN_VLM"] = "0"
+        clean_env["HOPA_MAI_UI_REDACT_LOGS"] = "1"
+        with mock.patch.dict(os.environ, clean_env, clear=True):
+            agent = amf.HopaAWAgentWithMaiFallback(
+                self._holo_env(), "awbridge", vlm_only=True, allow_mock_vlm=True,
+            )
+        self.assertEqual(agent.mai_config.max_image_pixels, 262144)
+        self.assertEqual(agent.mai_config.qa_max_image_pixels, 524288)
+        self.assertEqual(agent.mai_config.a11y_in_vlm, 0)
+        self.assertTrue(agent.mai_config.redact_logs)
+
 
 if __name__ == "__main__":
     unittest.main()
