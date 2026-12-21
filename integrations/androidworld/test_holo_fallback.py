@@ -23,7 +23,10 @@ from holo_fallback import (
     HoloFallbackController,
     build_holo_messages,
     build_holo_system_prompt,
+    format_compressed_a11y,
+    holo_top_k,
     parse_holo_reply,
+    rank_a11y_elements,
     resolve_vlm_backend,
 )
 from mai_ui_fallback import MaiUiConfig, _TrajectoryItem, _extract_model_response
@@ -695,6 +698,106 @@ class HoloControllerTests(unittest.TestCase):
         self.assertEqual(placeholders, 1)
         assistant = [m for m in messages if m["role"] == "assistant"]
         self.assertEqual(len(assistant), 0)
+
+
+class A11yTopKCompressorTests(unittest.TestCase):
+    """A11y top-K compressor for Holo decision prompts (critic-APPROVED spec)."""
+
+    @staticmethod
+    def _el(cls, text="", clickable=False, editable=False, focused=False,
+            checked=False, bounds=(0, 0, 100, 100)):
+        return {
+            "class_name": cls,
+            "text": text,
+            "clickable": clickable,
+            "editable": editable,
+            "focused": focused,
+            "checked": checked,
+            "bounds": list(bounds),
+        }
+
+    def test_k_cap_min_of_top_k_and_ranked_count(self):
+        elements = [
+            self._el("android.widget.Button", text=f"button {i}", clickable=True)
+            for i in range(12)
+        ]
+        ranked = rank_a11y_elements(elements, 1080, 2400, 8)
+        self.assertEqual(len(ranked), 8)
+
+    def test_top_k_zero_returns_empty_list(self):
+        elements = [
+            self._el("android.widget.Button", text=f"button {i}", clickable=True)
+            for i in range(5)
+        ]
+        self.assertEqual(rank_a11y_elements(elements, 1080, 2400, 0), [])
+
+    def test_interactable_labeled_button_outranks_plain_view(self):
+        button = self._el("android.widget.Button", text="OK", clickable=True,
+                          bounds=(100, 100, 200, 200))
+        view = self._el("android.view.View", text="", clickable=False,
+                        bounds=(0, 0, 1000, 1000))
+        ranked = rank_a11y_elements([view, button], 1080, 2400, 2)
+        self.assertEqual(len(ranked), 2)
+        self.assertIs(ranked[0][1], button)
+        self.assertIs(ranked[1][1], view)
+
+    def test_empty_tree_returns_empty_list(self):
+        self.assertEqual(rank_a11y_elements([], 1080, 2400, 8), [])
+        self.assertEqual(format_compressed_a11y([], 1080, 2400, 8), "")
+
+    def test_qa_turn_keeps_full_tree_unchanged(self):
+        cfg = MaiUiConfig(model_name="Holo3.1-4B", quantization="Q4_K_M")
+        ctrl = HoloFallbackController(_FakeToolClient(_completion()), config=cfg)
+        elements = [
+            self._el("android.widget.Button", text=f"button {i}", clickable=True)
+            for i in range(12)
+        ]
+        messages, _ = ctrl._build_decision_messages(
+            goal="g", current_b64="shot", step=0,
+            screen_width=1080, screen_height=2400,
+            screen_text="FULL TREE", elements=elements, query=True,
+        )
+        content = messages[-1]["content"]
+        self.assertIn("FULL TREE", content)
+        self.assertNotIn("UI element coordinates are 0-999", content)
+
+    def test_holo_top_k_env_zero_disables_compression(self):
+        cfg = MaiUiConfig(model_name="Holo3.1-4B", quantization="Q4_K_M")
+        elements = [
+            self._el("android.widget.Button", text=f"button {i}", clickable=True)
+            for i in range(12)
+        ]
+        with mock.patch.dict(os.environ, {"HOPA_HOLO_TOP_K": "0"}):
+            self.assertEqual(holo_top_k(), 0)
+            ctrl = HoloFallbackController(_FakeToolClient(_completion()), config=cfg)
+            messages, _ = ctrl._build_decision_messages(
+                goal="g", current_b64="shot", step=0,
+                screen_width=1080, screen_height=2400,
+                screen_text="FULL TREE", elements=elements,
+            )
+        content = messages[-1]["content"]
+        self.assertIn("FULL TREE", content)
+        self.assertNotIn("UI element coordinates are 0-999", content)
+
+    def test_action_turn_compresses_and_adds_coordinate_note(self):
+        cfg = MaiUiConfig(model_name="Holo3.1-4B", quantization="Q4_K_M")
+        ctrl = HoloFallbackController(_FakeToolClient(_completion()), config=cfg)
+        elements = [
+            self._el("android.widget.Button", text=f"button {i}", clickable=True)
+            for i in range(12)
+        ]
+        messages, _ = ctrl._build_decision_messages(
+            goal="g", current_b64="shot", step=0,
+            screen_width=1080, screen_height=2400,
+            screen_text="FULL TREE", elements=elements,
+        )
+        content = messages[-1]["content"]
+        # Full tree text is replaced by the compressed top-K (8 of 12) lines.
+        self.assertNotIn("FULL TREE", content)
+        self.assertIn("UI element coordinates are 0-999; emit tool outputs in 0-1000 (auto-rescaled)", content)
+        # Identical-score ties keep input order, so the first 8 survive.
+        self.assertIn("button 7", content)
+        self.assertNotIn("button 8", content)
 
 
 if __name__ == "__main__":

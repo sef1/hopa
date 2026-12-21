@@ -41,7 +41,17 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 # The controller subclasses the MAI-UI fallback controller to reuse its stop/
 # guard/confirmation/loop-detection pipeline. `mai_ui_fallback` is a sibling
 # module in this package (stdlib only, no network) so this stays offline-testable.
-from mai_ui_fallback import MaiUiConfig, MaiUiFallbackController
+from mai_ui_fallback import (
+    MaiUiConfig,
+    MaiUiFallbackController,
+    _el_bounds,
+    _el_class_short,
+    _el_is_checked,
+    _el_is_editable,
+    _el_is_focused,
+    _el_is_interactable,
+    _el_text_desc_hint,
+)
 
 
 def resolve_vlm_backend(env: Optional[Dict[str, str]] = None) -> str:
@@ -145,6 +155,132 @@ HOLO_TOOLS: List[Dict[str, Any]] = [
           {"status": {"type": "string", "enum": ["success", "fail"],
                       "description": "The task outcome."}}, ["status"]),
 ]
+
+
+# --------------------------------------------------------------------------- #
+# A11y top-K compressor
+# --------------------------------------------------------------------------- #
+
+# Default number of ranked a11y nodes kept in an action-turn decision prompt.
+DEFAULT_HOLO_TOP_K = 8
+
+# Coordinate-convention note appended to compressed action-turn prompts.
+COMPRESSED_COORD_NOTE = (
+    "UI element coordinates are 0-999; emit tool outputs in 0-1000 (auto-rescaled)"
+)
+
+# BONUS: exact class short-name matches are a strong decision signal.
+_BONUS_CLASS_SHORTS = frozenset({
+    "Button", "TextView", "EditText", "CheckBox", "Switch", "ImageButton",
+})
+
+# PENALTY: substring containment of these tokens marks container/decor nodes
+# (e.g. "DecorView" contains "Decor").
+_PENALTY_CLASS_TOKENS = ("View", "Layout", "FrameLayout", "Decor")
+
+
+def holo_top_k() -> int:
+    """Read the a11y compressor cap from ``HOPA_HOLO_TOP_K`` (default 8).
+
+    ``0`` disables compression (full tree). Distinct from ``MaiUiConfig.top_k``,
+    which is the llama-server sampling ``top_k`` and is left untouched.
+    """
+    raw = (os.environ.get("HOPA_HOLO_TOP_K") or "").strip()
+    if not raw:
+        return DEFAULT_HOLO_TOP_K
+    try:
+        return int(raw)
+    except ValueError:
+        return DEFAULT_HOLO_TOP_K
+
+
+def _rank_score(el: Any, width: int, height: int) -> float:
+    text, desc, hint = _el_text_desc_hint(el)
+    has_label = bool(text or desc or hint)
+    cls = _el_class_short(el)
+    bonus = 1.0 if cls in _BONUS_CLASS_SHORTS else 0.0
+    penalty = 1.0 if any(tok in cls for tok in _PENALTY_CLASS_TOKENS) else 0.0
+    area_norm = 0.0
+    bounds = _el_bounds(el)
+    if bounds is not None and width > 0 and height > 0:
+        w = max(0, bounds[2] - bounds[0])
+        h = max(0, bounds[3] - bounds[1])
+        area_norm = (w * h) / float(width * height)
+    return (
+        5.0 * float(_el_is_interactable(el))
+        + 3.0 * float(_el_is_editable(el))
+        + 3.0 * float(_el_is_focused(el))
+        + 2.0 * float(_el_is_checked(el))
+        + 2.0 * float(has_label)
+        + bonus
+        - penalty
+        + min(area_norm, 1.0)
+    )
+
+
+def rank_a11y_elements(
+    elements: Optional[List[Any]],
+    width: int,
+    height: int,
+    top_k: int,
+) -> List[Tuple[float, Any]]:
+    """Rank UI ``elements`` by decision relevance and return the top-K.
+
+    Returns ``(score, element)`` pairs sorted by descending score, tie-broken by
+    input order. ``K = min(top_k, len(elements))`` with no floor: empty input
+    yields an empty list and no padding is ever applied. ``top_k <= 0`` returns
+    an empty list (the caller disables compression entirely on ``top_k == 0``).
+    """
+    if not elements or top_k <= 0:
+        return []
+    scored: List[Tuple[float, int, Any]] = []
+    for idx, el in enumerate(elements):
+        scored.append((_rank_score(el, width, height), idx, el))
+    scored.sort(key=lambda t: (-t[0], t[1]))
+    k = min(top_k, len(scored))
+    return [(score, el) for score, _idx, el in scored[:k]]
+
+
+def _format_compressed_a11y_line(el: Any, width: int, height: int) -> str:
+    text, desc, hint = _el_text_desc_hint(el)
+    if text and desc and text != desc:
+        label = f"{text} | {desc}"
+    else:
+        label = text or desc or hint
+    if not label:
+        label = _el_class_short(el)
+    cls = _el_class_short(el)
+    coord_part = ""
+    bounds = _el_bounds(el)
+    if bounds is not None and width > 0 and height > 0:
+        cx = (bounds[0] + bounds[2]) / 2.0
+        cy = (bounds[1] + bounds[3]) / 2.0
+        nx = max(0, min(SCALE_MAX, int(round(cx * SCALE_MAX / max(1, width - 1)))))
+        ny = max(0, min(SCALE_MAX, int(round(cy * SCALE_MAX / max(1, height - 1)))))
+        coord_part = f" ({nx},{ny})"
+    flags: List[str] = []
+    if _el_is_checked(el):
+        flags.append("checked")
+    if _el_is_editable(el):
+        flags.append("editable")
+    if _el_is_focused(el):
+        flags.append("focused")
+    line = f"{label}{coord_part} {cls}"
+    if flags:
+        line += f" [{'/'.join(flags)}]"
+    return line
+
+
+def format_compressed_a11y(
+    elements: Optional[List[Any]],
+    width: int,
+    height: int,
+    top_k: int,
+) -> str:
+    """Format the top-K ranked elements into compact ``label (nx,ny) Class [flags]`` lines."""
+    ranked = rank_a11y_elements(elements, width, height, top_k)
+    lines = [_format_compressed_a11y_line(el, width, height) for _score, el in ranked]
+    return "\n".join(lines)
 
 
 def build_holo_system_prompt(available_apps: Optional[List[str]] = None) -> str:
@@ -638,6 +774,7 @@ class HoloFallbackController(MaiUiFallbackController):
         post_type_feedback: str = "",
         early_loop_warning: str = "",
         app_skill_text: str = "",
+        elements: Optional[List[Any]] = None,
     ) -> Tuple[List[Dict[str, Any]], List[str]]:
         """Build Holo messages + an aligned screenshot list for one decision step.
 
@@ -645,7 +782,24 @@ class HoloFallbackController(MaiUiFallbackController):
         the number of ``<__media__>`` placeholders emitted by
         ``build_holo_messages`` matches the length of the returned ``images`` list
         exactly (``HoloOpenAiClient`` expands them in order).
+
+        Action turns (``query=False``) compress ``elements`` to the top-K ranked
+        a11y nodes and append the coordinate note; query turns keep the full
+        ``screen_text`` unchanged.
         """
+        top_k = holo_top_k()
+        compress = bool(elements is not None and not query and top_k > 0)
+        if compress:
+            effective_screen_text = format_compressed_a11y(
+                elements, screen_width, screen_height, top_k
+            )
+            effective_note = (
+                f"{note}\n{COMPRESSED_COORD_NOTE}" if note else COMPRESSED_COORD_NOTE
+            )
+        else:
+            effective_screen_text = screen_text
+            effective_note = note
+
         prior = [
             item for item in self.trajectory if item.screenshot_b64
         ]
@@ -662,10 +816,10 @@ class HoloFallbackController(MaiUiFallbackController):
             available_apps=available_apps,
             trajectory=[item.action for item in prior],
             app_skill_text=app_skill_text,
-            a11y_text=screen_text,
+            a11y_text=effective_screen_text,
             prior_actions_text=prior_actions_text,
             loop_warning=early_loop_warning,
-            note=note,
+            note=effective_note,
             has_screenshot=bool(current_b64),
             focus_hint=focus_hint,
             post_type_feedback=post_type_feedback,

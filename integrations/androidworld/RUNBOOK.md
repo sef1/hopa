@@ -199,6 +199,7 @@ $env:HOPA_HOLO_TEMPERATURE = "0.8"
 $env:HOPA_HOLO_MAX_TOKENS = "1024"
 $env:HOPA_HOLO_CTX = "8192"
 $env:HOPA_HOLO_TIMEOUT_S = "600"
+$env:HOPA_HOLO_TOP_K = "8"      # a11y top-K compressor for decision prompts; 0 disables (full tree)
 
 # Shared MAI-UI runtime knobs (flow under HOPA_VLM_BACKEND=holo too):
 # HOPA_MAI_UI_MAX_PIXELS, HOPA_MAI_UI_QA_MAX_PIXELS, HOPA_MAI_UI_A11Y_IN_VLM,
@@ -214,6 +215,12 @@ $env:HOPA_HOLO_TIMEOUT_S = "600"
 > `HOPA_MAI_UI_HISTORY_IMAGES` (`1..3`, default `3`) — the same window-size knob
 > the MAI-UI backend uses. Holo emits coordinates in `[0, 1000]`, which the
 > client rescales to the MAI-UI `[0, 999]` contract.
+
+> **A11y top-K compressor:** on action turns (non-query), the Holo controller
+> ranks the current a11y nodes by decision relevance and keeps only the top
+> `HOPA_HOLO_TOP_K` (default `8`, `0` disables → full tree). QA/query turns
+> always keep the full tree. Compressed prompts carry the note
+> `UI element coordinates are 0-999; emit tool outputs in 0-1000 (auto-rescaled)`.
 
 > **Shared MAI-UI runtime knobs:** the holo branch seeds `self.mai_config` from
 > `MaiUiConfig.from_env()` before copying the five Holo fields
@@ -250,6 +257,7 @@ launch flags. The non-generic optimization is **OFF by default** — a plain
 | `--non-generic` | `HOPA_APP_SKILLS=1`, `HOPA_NON_GENERIC=1` | off (`0`) |
 | `--vlm-backend {mai_ui,holo}` | `HOPA_VLM_BACKEND=<value>` | `mai_ui` |
 | `--holo-openai-url <url>` | `HOPA_HOLO_OPENAI_URL=<url>` (only when `--vlm-backend holo`) | omitted |
+| `--holo-top-k <n>` | `HOPA_HOLO_TOP_K=<n>` (only when `--vlm-backend holo`) | omitted (default `8`) |
 
 - `HOPA_NON_GENERIC` is the primary flag and `HOPA_APP_SKILLS` is a
   backward-compatible alias; enabling either turns on the app-specific

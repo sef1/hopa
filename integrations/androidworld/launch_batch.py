@@ -125,6 +125,7 @@ def build_batch_env(
     non_generic: bool = False,
     vlm_backend: str = "mai_ui",
     holo_openai_url: Optional[str] = None,
+    holo_top_k: Optional[int] = None,
     mingw_bin: str = DEFAULT_MINGW_BIN,
     vulkan_sdk: str = DEFAULT_VULKAN_SDK,
 ) -> Tuple[Dict[str, str], Dict[str, str]]:
@@ -155,6 +156,8 @@ def build_batch_env(
     }
     if vlm_backend == "holo" and holo_openai_url:
         overrides["HOPA_HOLO_OPENAI_URL"] = holo_openai_url
+    if vlm_backend == "holo" and holo_top_k is not None:
+        overrides["HOPA_HOLO_TOP_K"] = str(int(holo_top_k))
     if vulkan_sdk and os.path.isdir(vulkan_sdk):
         overrides["VULKAN_SDK"] = vulkan_sdk
 
@@ -267,6 +270,7 @@ def launch_batch(args: argparse.Namespace) -> Dict[str, Any]:
         non_generic=args.non_generic,
         vlm_backend=args.vlm_backend,
         holo_openai_url=args.holo_openai_url,
+        holo_top_k=args.holo_top_k,
     )
     cmd = build_run_batch_cmd(
         python_exe=python_exe,
@@ -381,6 +385,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="fallback VLM backend (default: mai_ui)",
     )
     ap.add_argument("--holo-openai-url", default=None, help="OpenAI-compatible endpoint for the holo backend (requires --vlm-backend holo)")
+    ap.add_argument("--holo-top-k", type=int, default=None, help="a11y top-K compressor cap for holo decision prompts (emits HOPA_HOLO_TOP_K; requires --vlm-backend holo)")
     return ap
 
 
