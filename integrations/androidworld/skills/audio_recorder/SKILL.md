@@ -14,7 +14,7 @@ suppress_early_commit: false
 ---
 
 ## Card
-Grant permission dialogs (`Apply`/`OK`), tap Record, wait/Stop, enter requested filename if prompted, and tap `Save` before terminating.
+Grant permission dialogs (`Apply`/`OK`), tap Record, wait/Stop, enter the requested filename if prompted, and tap `Save`.
 
 ## Pitfalls
 - Dismiss any microphone/storage permission prompt first, and confirm `Save` completes after stopping recording.

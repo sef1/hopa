@@ -15,9 +15,8 @@ suppress_early_commit: false
 ---
 
 ## Card
-Stopwatch: open Stopwatch tab; if 'Pause' button is visible, it is ALREADY RUNNING — emit terminate('success') NOW, do NOT tap Pause! Only tap 'Start' if 'Start' is visible. Timer: Timer tab -> type("<digits>") or tap digits in order; clear wrong digits with backspace before starting.
+Tabs switch between Alarm, Clock, Timer, and Stopwatch. The Stopwatch center button toggles Start/Pause. Timer: tap digits on the keypad (they append right-to-left); use backspace to clear mistakes.
 
 ## Pitfalls
-- When the Stopwatch center button shows `Pause`, the stopwatch is ALREADY RUNNING — emit `terminate('success')` immediately and do NOT tap `Pause`.
-- A paused stopwatch with non-zero elapsed digits still shows `Start`; tap `Start` once so it reads `Pause`.
-- Timer keypad entry appends digits right-to-left (`05m 00s` -> `500`); use backspace if digits were mistyped.
+- The Stopwatch center button toggles Start/Pause; a running stopwatch shows `Pause`, a stopped one shows `Start`.
+- Timer keypad entry appends digits right-to-left; use backspace to clear mistyped digits.

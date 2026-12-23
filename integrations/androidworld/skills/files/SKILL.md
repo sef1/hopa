@@ -18,7 +18,7 @@ suppress_early_commit: false
 ---
 
 ## Card
-Open drawer (`≡`) -> `sdk_gphone_x86_64` -> source folder -> list is alphabetical, scroll down past `edited_*` near `e` to long-press exact target file. Delete: Trash -> `OK`. Move: `⋮` -> `Move to...` -> drawer (`≡`) -> `sdk_gphone_x86_64` -> destination folder -> `MOVE`.
+Open the drawer (`≡`) to choose a storage root, then browse into the source folder. Long-press a file to select it and reveal toolbar actions: Trash (confirm `OK`) to delete, or `⋮` -> `Move to...` -> choose a destination folder -> `MOVE`.
 
 ## Pitfalls
-- `edited_<name>` is a distinct file from `<name>`; match the exact target filename token before deleting or moving.
+- Long-press a file to select it before the Trash and Move toolbar actions appear.

@@ -15,8 +15,8 @@ suppress_early_commit: false
 ---
 
 ## Card
-Create: tap `+` FAB -> fill Title, Description, Servings, Prep Time; scroll down for Ingredients & Directions -> tap top-right `SAVE` (ignore `Change photo`). Delete: open or long-press target recipe -> Delete -> confirm.
+Create: tap `+` FAB, fill Title, Description, Servings, and Prep Time, then scroll down for Ingredients & Directions and tap top-right `SAVE`. Delete: open or long-press a recipe -> Delete -> confirm.
 
 ## Pitfalls
 - Ingredients and Directions sit below the fold; scroll down before tapping `SAVE`.
-- Ignore `Change photo` unless the goal explicitly asks for an image.
+- The `Change photo` control is optional; skip it unless adding a photo.

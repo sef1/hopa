@@ -14,7 +14,7 @@ suppress_early_commit: false
 ---
 
 ## Card
-Use menu (`≡`) or folder list (`Ideas`, etc.) and search to inspect checkboxes (`[ ]` vs `[x]`) and count or read notes accurately before answering.
+Open the drawer (`≡`) to list notebooks/folders, or use search to find a note. Open a note and read its checkboxes (`[ ]` unchecked, `[x]` checked) to count or read items.
 
 ## Pitfalls
 - Open the target notebook/folder via `≡` if not already visible; distinguish unchecked `[ ]` items from checked `[x]` items.

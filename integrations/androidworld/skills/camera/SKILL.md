@@ -14,7 +14,7 @@ suppress_early_commit: false
 ---
 
 ## Card
-Dismiss any one-time prompt -> check bottom mode: switch to `Photo` (for photo) or `Video` (for video) -> tap round shutter once (for video, tap again to stop recording) -> verify bottom-right preview thumbnail updated before `terminate('success')`.
+Dismiss any one-time prompt, choose `Photo` or `Video` mode, tap the round shutter once (for video, tap again to stop), and confirm the bottom-right preview thumbnail updated.
 
 ## Pitfalls
-- Do not repeatedly tap shutter if a capture already updated the preview thumbnail.
+- Do not repeatedly tap the shutter if a capture already updated the preview thumbnail.
