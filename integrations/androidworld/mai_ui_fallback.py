@@ -1374,15 +1374,16 @@ class MaiUiFallbackController:
         early_loop_warning: str = "",
         app_skill_text: str = "",
         elements: Optional[List[Any]] = None,
+        element_scores: Optional[List[float]] = None,
     ) -> Tuple[List[Dict[str, str]], List[str]]:
         """Build the ``(messages, images)`` pair for one decision step.
 
         The base implementation delegates to :meth:`build_messages` with the exact
         arguments ``decide`` used before the hook split, so MAI-UI behavior is
         byte-identical. The extra ``step``/``screen_width``/``screen_height``/
-        ``rotation_degrees``/``elements`` kwargs are ignored here but consumed by
-        ``HoloFallbackController`` to drive ``build_holo_messages`` and its a11y
-        top-K compressor.
+        ``rotation_degrees``/``elements``/``element_scores`` kwargs are ignored
+        here but consumed by ``HoloFallbackController`` to drive
+        ``build_holo_messages`` and its a11y top-K compressor.
         """
         return self.build_messages(
             goal,
@@ -1484,6 +1485,7 @@ class MaiUiFallbackController:
         early_loop_warning: str = "",
         app_skill_text: str = "",
         temperature_override: Optional[float] = None,
+        element_scores: Optional[List[float]] = None,
     ) -> Dict[str, Any]:
         if step >= self.config.max_steps:
             return {
@@ -1556,6 +1558,7 @@ class MaiUiFallbackController:
             early_loop_warning=loop_warning,
             app_skill_text=app_skill_text,
             elements=elements,
+            element_scores=element_scores,
         )
         self._last_screen_hash = screen_hash or None
         if elements is not None:

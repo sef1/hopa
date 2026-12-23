@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import inspect
 import io
+import json
 import os
 import re
 import sys
@@ -29,7 +30,12 @@ except Exception:
     app_skills = None  # type: ignore
 from mai_ui_client import MaiUiCompletion, MaiUiOpenAiClient, MaiUiServerClient
 from holo_client import HoloConfig, HoloOpenAiClient, apply_holo_settings
-from holo_fallback import HoloFallbackController, resolve_vlm_backend
+from holo_fallback import (
+    HoloFallbackController,
+    candidate_node_text,
+    goal_token_overlap_scores,
+    resolve_vlm_backend,
+)
 from mai_ui_fallback import (
     MaiUiConfig,
     MaiUiFallbackController,
@@ -866,13 +872,40 @@ class HopaAWAgentWithMaiFallback(p6.HopaAWAgentP6):
                 extra_kw["app_skill_text"] = app_skill_text
         except Exception:
             pass
+        # Pre-rank the a11y nodes so the Holo top-K compressor slices by decision
+        # relevance: mmbert scores when a scorer is wired in, else goal-token
+        # overlap. Candidate texts mirror scorer_client.node_text; the returned
+        # scores stay aligned to `els` order (the base controller ignores them).
+        step_idx = int(req.get("step", 0))
+        element_scores: Optional[list[float]] = None
+        if els:
+            plain_texts = [candidate_node_text(el) for el in els]
+            cand_texts = ["candidate: " + t for t in plain_texts]
+            if self.scorer is not None:
+                self.scorer.set_context(self._current_run_id, step_idx)
+                goal_text = "task: " + goal
+                hist_text = " | prior_actions: " + (
+                    " ; ".join(
+                        json.dumps(a, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
+                        for a in list(prior)[-6:]
+                    )
+                    if prior
+                    else ""
+                )
+                scorer_screen_text = " | screen: " + " ; ".join(t for t in plain_texts if t)
+                try:
+                    element_scores = self.scorer.score(goal_text, hist_text, scorer_screen_text, cand_texts)
+                except Exception:
+                    element_scores = None
+            else:
+                element_scores = goal_token_overlap_scores(goal, cand_texts)
         # For read-only query goals, use a query-specific system prompt so the VLM emits
         # the "answer" action (which maps to Decision.Say -> done.answer) once the answer
         # is visible, instead of tapping around or "terminate" (whose text is thinking prose).
         res = self.vlm_controller.decide(
             request_id=self._current_run_id,
             goal=goal,
-            step=int(req.get("step", 0)),
+            step=step_idx,
             screenshot_bytes=shot,
             screen_width=w,
             screen_height=h,
@@ -882,6 +915,7 @@ class HopaAWAgentWithMaiFallback(p6.HopaAWAgentP6):
             screen_text=screen_text,
             query=query_goal.is_query_goal(goal),
             elements=els,
+            element_scores=element_scores,
             prior_actions_text=prior_actions_text,
             last_tap=last_tap,
             clipboard_text=clipboard_text,

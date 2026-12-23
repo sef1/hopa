@@ -23,11 +23,14 @@ from holo_fallback import (
     HoloFallbackController,
     build_holo_messages,
     build_holo_system_prompt,
+    candidate_node_text,
     format_compressed_a11y,
+    goal_token_overlap_scores,
     holo_top_k,
     parse_holo_reply,
     rank_a11y_elements,
     resolve_vlm_backend,
+    scores_unrankable,
 )
 from mai_ui_fallback import MaiUiConfig, _TrajectoryItem, _extract_model_response
 from runtime_logger import ModelRuntimeLogger
@@ -790,14 +793,151 @@ class A11yTopKCompressorTests(unittest.TestCase):
             goal="g", current_b64="shot", step=0,
             screen_width=1080, screen_height=2400,
             screen_text="FULL TREE", elements=elements,
+            element_scores=[float(i) for i in range(12)],
         )
         content = messages[-1]["content"]
         # Full tree text is replaced by the compressed top-K (8 of 12) lines.
         self.assertNotIn("FULL TREE", content)
         self.assertIn("UI element coordinates are 0-999; emit tool outputs in 0-1000 (auto-rescaled)", content)
-        # Identical-score ties keep input order, so the first 8 survive.
-        self.assertIn("button 7", content)
-        self.assertNotIn("button 8", content)
+        # Additive blend: identical heuristics, so mmbert scores (i) decide the
+        # order — the highest-scored elements survive, the lowest are dropped.
+        self.assertIn("button 11", content)
+        self.assertNotIn("button 0", content)
+
+    def test_a11y_in_vlm_false_disables_compression(self):
+        cfg = MaiUiConfig(model_name="Holo3.1-4B", quantization="Q4_K_M", a11y_in_vlm=False)
+        ctrl = HoloFallbackController(_FakeToolClient(_completion()), config=cfg)
+        elements = [
+            self._el("android.widget.Button", text=f"button {i}", clickable=True)
+            for i in range(12)
+        ]
+        messages, _ = ctrl._build_decision_messages(
+            goal="g", current_b64="shot", step=0,
+            screen_width=1080, screen_height=2400,
+            screen_text="FULL TREE", elements=elements,
+            element_scores=[float(i) for i in range(12)],
+        )
+        content = messages[-1]["content"]
+        self.assertIn("FULL TREE", content)
+        self.assertNotIn("UI element coordinates are 0-999", content)
+
+    def test_elements_none_falls_back_to_full_tree(self):
+        cfg = MaiUiConfig(model_name="Holo3.1-4B", quantization="Q4_K_M")
+        ctrl = HoloFallbackController(_FakeToolClient(_completion()), config=cfg)
+        messages, _ = ctrl._build_decision_messages(
+            goal="g", current_b64="shot", step=0,
+            screen_width=1080, screen_height=2400,
+            screen_text="FULL TREE", elements=None,
+        )
+        content = messages[-1]["content"]
+        self.assertIn("FULL TREE", content)
+        self.assertNotIn("UI element coordinates are 0-999", content)
+
+    def test_full_tree_when_scores_none(self):
+        cfg = MaiUiConfig(model_name="Holo3.1-4B", quantization="Q4_K_M")
+        ctrl = HoloFallbackController(_FakeToolClient(_completion()), config=cfg)
+        elements = [
+            self._el("android.widget.Button", text=f"button {i}", clickable=True)
+            for i in range(12)
+        ]
+        messages, _ = ctrl._build_decision_messages(
+            goal="g", current_b64="shot", step=0,
+            screen_width=1080, screen_height=2400,
+            screen_text="FULL TREE", elements=elements,
+        )
+        content = messages[-1]["content"]
+        self.assertIn("FULL TREE", content)
+        self.assertNotIn("UI element coordinates are 0-999", content)
+
+    def test_full_tree_when_scores_unrankable(self):
+        cfg = MaiUiConfig(model_name="Holo3.1-4B", quantization="Q4_K_M")
+        ctrl = HoloFallbackController(_FakeToolClient(_completion()), config=cfg)
+        elements = [
+            self._el("android.widget.Button", text=f"button {i}", clickable=True)
+            for i in range(12)
+        ]
+        messages, _ = ctrl._build_decision_messages(
+            goal="g", current_b64="shot", step=0,
+            screen_width=1080, screen_height=2400,
+            screen_text="FULL TREE", elements=elements,
+            element_scores=[0.5] * 12,
+        )
+        content = messages[-1]["content"]
+        self.assertIn("FULL TREE", content)
+        self.assertNotIn("UI element coordinates are 0-999", content)
+
+    def test_keyboard_open_keys_filtered(self):
+        keyboard = dict(
+            self._el("android.widget.Button", text="q", clickable=True, bounds=(0, 0, 50, 50)),
+            package_name="com.google.android.inputmethod.latin",
+        )
+        elements = [
+            self._el("android.widget.Button", text="key 1", clickable=True, bounds=(0, 0, 50, 50)),
+            keyboard,
+            self._el("android.widget.Button", text="key 3", clickable=True, bounds=(0, 0, 50, 50)),
+        ]
+        ranked = rank_a11y_elements(elements, 1080, 2400, 8)
+        self.assertEqual(len(ranked), 2)
+        kept = [el for _score, el in ranked]
+        self.assertNotIn(keyboard, kept)
+
+    def test_mmbert_score_ordering_is_additive(self):
+        # Identical heuristics: the mmbert scores alone determine the order.
+        elements = [
+            self._el("android.widget.Button", text=f"button {i}", clickable=True)
+            for i in range(4)
+        ]
+        ranked = rank_a11y_elements(elements, 1080, 2400, 4, [0.1, 0.9, 0.2, 0.5])
+        self.assertEqual([el["text"] for _score, el in ranked], ["button 1", "button 3", "button 2", "button 0"])
+
+    def test_additive_blend_keeps_heuristic_weight(self):
+        # A high mmbert score does not override a much stronger heuristic: the
+        # additive formula sums _rank_score + element_scores, it never replaces.
+        plain = self._el("android.view.View", text="", clickable=False,
+                         bounds=(0, 0, 1000, 1000))
+        button = self._el("android.widget.Button", text="OK", clickable=True,
+                          bounds=(100, 100, 200, 200))
+        ranked = rank_a11y_elements([plain, button], 1080, 2400, 2, [0.9, 0.1])
+        self.assertIs(ranked[0][1], button)
+
+    def test_scores_unrankable_detects_none_and_all_equal(self):
+        self.assertTrue(scores_unrankable(None))
+        self.assertTrue(scores_unrankable([]))
+        self.assertTrue(scores_unrankable([0.5, 0.5, 0.5]))  # all-equal-nonzero
+        self.assertTrue(scores_unrankable([0.0, 0.0]))       # all-equal-zero
+        self.assertFalse(scores_unrankable([0.1, 0.9]))
+
+    def test_goal_token_overlap_scores(self):
+        cands = ["Turn on the light", "nothing here", "light switch"]
+        scores = goal_token_overlap_scores("Turn on the light", cands)
+        # "turn"/"on"/"the"/"light" all present in cand 0 (3 unique tokens also
+        # in cand 2); cand 1 shares none.
+        self.assertGreater(scores[0], scores[1])
+        self.assertGreater(scores[2], scores[1])
+        self.assertEqual(scores[1], 0.0)
+
+    def test_candidate_node_text_mirrors_node_text(self):
+        el = {
+            "text": "Settings",
+            "content_description": "Open settings",
+            "hint_text": "",
+            "tooltip_text": "",
+            "resource_id": "com.example.app:id/settings_btn",
+        }
+        self.assertEqual(candidate_node_text(el), "Settings | Open settings | settings_btn")
+
+    def test_format_compressed_a11y_emits_refs_and_resource_id_fallback(self):
+        icon = {
+            "class_name": "android.widget.ImageButton",
+            "text": "",
+            "clickable": True,
+            "bounds": [10, 10, 60, 60],
+            "resource_id": "com.example.app:id/back_btn",
+        }
+        lines = format_compressed_a11y([icon], 1080, 2400, 8, [1.0])
+        self.assertIn("[i0]", lines)
+        self.assertIn("#back_btn", lines)
+        self.assertIn("ImageButton", lines)
 
 
 if __name__ == "__main__":

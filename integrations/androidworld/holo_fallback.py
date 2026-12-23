@@ -50,6 +50,11 @@ from mai_ui_fallback import (
     _el_is_editable,
     _el_is_focused,
     _el_is_interactable,
+    _el_is_keyboard,
+    _el_is_scrollable,
+    _el_is_visible,
+    _el_ref,
+    _el_rid,
     _el_text_desc_hint,
 )
 
@@ -169,14 +174,19 @@ COMPRESSED_COORD_NOTE = (
     "UI element coordinates are 0-999; emit tool outputs in 0-1000 (auto-rescaled)"
 )
 
-# BONUS: exact class short-name matches are a strong decision signal.
+# BONUS: exact class short-name matches are a strong decision signal. TextView
+# nets +1 here (and, after the penalty fix below, no longer loses that +1 to a
+# bare-substring "View" penalty).
 _BONUS_CLASS_SHORTS = frozenset({
     "Button", "TextView", "EditText", "CheckBox", "Switch", "ImageButton",
 })
 
-# PENALTY: substring containment of these tokens marks container/decor nodes
-# (e.g. "DecorView" contains "Decor").
-_PENALTY_CLASS_TOKENS = ("View", "Layout", "FrameLayout", "Decor")
+# PENALTY: exact short-name "View" is a plain container; "Layout"/"Decor"
+# substrings mark container/decor nodes (e.g. "DecorView" contains "Decor").
+# Deliberately NOT a bare-substring "View" (which would also hit TextView,
+# ImageView, etc.) and NOT "FrameLayout" (covered by the "Layout" substring).
+_PENALTY_EXACT_CLASSES = frozenset({"View"})
+_PENALTY_CLASS_SUBSTRINGS = ("Layout", "Decor")
 
 
 def holo_top_k() -> int:
@@ -199,7 +209,7 @@ def _rank_score(el: Any, width: int, height: int) -> float:
     has_label = bool(text or desc or hint)
     cls = _el_class_short(el)
     bonus = 1.0 if cls in _BONUS_CLASS_SHORTS else 0.0
-    penalty = 1.0 if any(tok in cls for tok in _PENALTY_CLASS_TOKENS) else 0.0
+    penalty = 1.0 if (cls in _PENALTY_EXACT_CLASSES or any(tok in cls for tok in _PENALTY_CLASS_SUBSTRINGS)) else 0.0
     area_norm = 0.0
     bounds = _el_bounds(el)
     if bounds is not None and width > 0 and height > 0:
@@ -218,37 +228,127 @@ def _rank_score(el: Any, width: int, height: int) -> float:
     )
 
 
-def rank_a11y_elements(
+def candidate_node_text(el: Any) -> str:
+    """Mirror ``scorer_client.node_text`` for a dict OR UIElement object.
+
+    Joins ``text | content_description | hint_text | tooltip_text | resource-id
+    tail`` and truncates to 200 chars — the exact candidate representation the
+    mmbert scorer was trained on, so per-element scores align with ``els`` order.
+    """
+    if isinstance(el, dict):
+        text = el.get("text")
+        desc = el.get("content_description")
+        hint = el.get("hint_text")
+        tooltip = el.get("tooltip_text")
+        rid = el.get("resource_id") or el.get("view_id_resource_name")
+    else:
+        text = getattr(el, "text", None)
+        desc = getattr(el, "content_description", None)
+        hint = getattr(el, "hint_text", None)
+        tooltip = getattr(el, "tooltip_text", None) or getattr(el, "tooltip", None)
+        rid = getattr(el, "resource_id", None) or getattr(el, "view_id_resource_name", None)
+    parts = [str(v) for v in (text, desc, hint, tooltip) if v]
+    if rid:
+        parts.append(str(rid).split("/")[-1])
+    return " | ".join(parts)[:200]
+
+
+_WORD_RE = re.compile(r"[a-z0-9]+")
+
+
+def goal_token_overlap_scores(goal: str, cand_texts: List[str]) -> List[float]:
+    """Fallback pre-rank when no scorer is available: goal-token overlap per candidate.
+
+    Each candidate scores the number of lowercase alphanumeric goal tokens that
+    also appear in its text, so elements sharing words with the goal outrank the
+    rest. Deterministic and side-effect free (no scorer subprocess).
+    """
+    goal_tokens = set(_WORD_RE.findall((goal or "").lower()))
+    out: List[float] = []
+    for cand in cand_texts:
+        cand_tokens = set(_WORD_RE.findall((cand or "").lower()))
+        out.append(float(len(goal_tokens & cand_tokens)) if goal_tokens else 0.0)
+    return out
+
+
+def scores_unrankable(scores: Optional[List[float]]) -> bool:
+    """True when the ranking signal is unusable (None/empty or all-equal scores).
+
+    ``max(scores) - min(scores) < 1e-6`` covers all-equal-zero AND
+    all-equal-nonzero: with no spread there is nothing to rank, so the caller
+    must fall back to the full tree rather than blindly slicing to top-K.
+    """
+    if not scores:
+        return True
+    finite = [float(s) for s in scores]
+    return (max(finite) - min(finite)) < 1e-6
+
+
+def _rank_scored(
     elements: Optional[List[Any]],
     width: int,
     height: int,
     top_k: int,
-) -> List[Tuple[float, Any]]:
-    """Rank UI ``elements`` by decision relevance and return the top-K.
+    element_scores: Optional[List[float]] = None,
+) -> List[Tuple[float, int, Any]]:
+    """Return ``(score, original_idx, element)`` triples sorted desc, tie-broken by idx.
 
-    Returns ``(score, element)`` pairs sorted by descending score, tie-broken by
-    input order. ``K = min(top_k, len(elements))`` with no floor: empty input
-    yields an empty list and no padding is ever applied. ``top_k <= 0`` returns
-    an empty list (the caller disables compression entirely on ``top_k == 0``).
+    Pre-filters invisible / keyboard / zero-area nodes out entirely (they never
+    compete for a top-K slot). The final score is the additive blend
+    ``_rank_score(el) + element_scores[idx]``; ``element_scores`` is aligned to
+    the ORIGINAL ``elements`` order, so ``idx`` stays the pre-filter index.
     """
     if not elements or top_k <= 0:
         return []
     scored: List[Tuple[float, int, Any]] = []
     for idx, el in enumerate(elements):
-        scored.append((_rank_score(el, width, height), idx, el))
+        if not _el_is_visible(el):
+            continue
+        if _el_is_keyboard(el):
+            continue
+        bounds = _el_bounds(el)
+        if bounds is not None and (bounds[2] <= bounds[0] or bounds[3] <= bounds[1]):
+            continue
+        extra = float(element_scores[idx]) if element_scores and idx < len(element_scores) else 0.0
+        final = _rank_score(el, width, height) + extra
+        scored.append((final, idx, el))
     scored.sort(key=lambda t: (-t[0], t[1]))
     k = min(top_k, len(scored))
-    return [(score, el) for score, _idx, el in scored[:k]]
+    return scored[:k]
 
 
-def _format_compressed_a11y_line(el: Any, width: int, height: int) -> str:
+def rank_a11y_elements(
+    elements: Optional[List[Any]],
+    width: int,
+    height: int,
+    top_k: int,
+    element_scores: Optional[List[float]] = None,
+) -> List[Tuple[float, Any]]:
+    """Rank UI ``elements`` by decision relevance and return the top-K.
+
+    Returns ``(score, element)`` pairs sorted by descending score, tie-broken by
+    input order. ``K = min(top_k, ranked_count)`` with no floor: empty input
+    yields an empty list and no padding is ever applied. ``top_k <= 0`` returns
+    an empty list (the caller disables compression entirely on ``top_k == 0``).
+    Pure: no environment, file, or scorer access — ``element_scores`` (when
+    given) is folded in additively per the pinned formula.
+    """
+    return [(score, el) for score, _idx, el in _rank_scored(
+        elements, width, height, top_k, element_scores
+    )]
+
+
+def _format_compressed_a11y_line(el: Any, idx: int, width: int, height: int) -> str:
     text, desc, hint = _el_text_desc_hint(el)
     if text and desc and text != desc:
         label = f"{text} | {desc}"
     else:
         label = text or desc or hint
     if not label:
-        label = _el_class_short(el)
+        # Textless/desc-less icons get a resource-id tail so the VLM can still
+        # tell them apart (parity with format_a11y_tree).
+        rid_tail = _el_rid(el).rsplit("/", 1)[-1].strip()
+        label = f"#{rid_tail}" if rid_tail else _el_class_short(el)
     cls = _el_class_short(el)
     coord_part = ""
     bounds = _el_bounds(el)
@@ -263,9 +363,12 @@ def _format_compressed_a11y_line(el: Any, width: int, height: int) -> str:
         flags.append("checked")
     if _el_is_editable(el):
         flags.append("editable")
+    if _el_is_scrollable(el):
+        flags.append("scrollable")
     if _el_is_focused(el):
         flags.append("focused")
-    line = f"{label}{coord_part} {cls}"
+    ref = _el_ref(el, idx)
+    line = f"[{ref}] {label}{coord_part} {cls}"
     if flags:
         line += f" [{'/'.join(flags)}]"
     return line
@@ -276,10 +379,11 @@ def format_compressed_a11y(
     width: int,
     height: int,
     top_k: int,
+    scores: Optional[List[float]] = None,
 ) -> str:
-    """Format the top-K ranked elements into compact ``label (nx,ny) Class [flags]`` lines."""
-    ranked = rank_a11y_elements(elements, width, height, top_k)
-    lines = [_format_compressed_a11y_line(el, width, height) for _score, el in ranked]
+    """Format the top-K ranked elements into ``[ref] label (nx,ny) Class [flags]`` lines."""
+    ranked = _rank_scored(elements, width, height, top_k, scores)
+    lines = [_format_compressed_a11y_line(el, idx, width, height) for _score, idx, el in ranked]
     return "\n".join(lines)
 
 
@@ -775,6 +879,7 @@ class HoloFallbackController(MaiUiFallbackController):
         early_loop_warning: str = "",
         app_skill_text: str = "",
         elements: Optional[List[Any]] = None,
+        element_scores: Optional[List[float]] = None,
     ) -> Tuple[List[Dict[str, Any]], List[str]]:
         """Build Holo messages + an aligned screenshot list for one decision step.
 
@@ -784,14 +889,18 @@ class HoloFallbackController(MaiUiFallbackController):
         exactly (``HoloOpenAiClient`` expands them in order).
 
         Action turns (``query=False``) compress ``elements`` to the top-K ranked
-        a11y nodes and append the coordinate note; query turns keep the full
-        ``screen_text`` unchanged.
+        a11y nodes (ordered by the additive ``_rank_score + element_scores``
+        blend) and append the coordinate note; query turns keep the full
+        ``screen_text`` unchanged. When ``element_scores`` is ``None``/unrankable
+        (all-equal) the full tree is kept instead of a blind top-K slice.
         """
         top_k = holo_top_k()
-        compress = bool(elements is not None and not query and top_k > 0)
-        if compress:
+        compress = bool(
+            self.config.a11y_in_vlm and elements is not None and not query and top_k > 0
+        )
+        if compress and not scores_unrankable(element_scores):
             effective_screen_text = format_compressed_a11y(
-                elements, screen_width, screen_height, top_k
+                elements, screen_width, screen_height, top_k, element_scores
             )
             effective_note = (
                 f"{note}\n{COMPRESSED_COORD_NOTE}" if note else COMPRESSED_COORD_NOTE
