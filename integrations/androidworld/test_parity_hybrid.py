@@ -1424,7 +1424,7 @@ class HoloConfigWiringTests(unittest.TestCase):
 
 
 class _CountingScorer:
-    """Minimal scorer stub that counts ``score()`` calls and returns fixed scores."""
+    """Minimal scorer test double that counts ``score()`` calls and returns fixed scores."""
 
     def __init__(self, scores=None):
         self.scores = list(scores or [])
@@ -1442,7 +1442,7 @@ class _CountingScorer:
 
 
 def _make_holo_agent(els, goal, scores=None, rank_log=None, a11y_in_vlm=True):
-    """Build a stub agent whose VLM controller is a HoloFallbackController."""
+    """Build a minimal test agent whose VLM controller is a HoloFallbackController."""
     agent = _make_stub_agent(els, goal, ["S0", "S1"])
     agent.vlm_controller = amf.HoloFallbackController(agent.vlm_client, config=agent.mai_config)
     agent.mai_config.a11y_in_vlm = a11y_in_vlm
@@ -1537,6 +1537,141 @@ class VlmPreRankGatingTests(unittest.TestCase):
         self.assertTrue(texts)
         self.assertTrue(all(not t.startswith("candidate: ") for t in texts))
         self.assertEqual(texts, [amf.candidate_node_text(e) for e in agent.dev.els])
+
+
+class _RaisingScorer(_CountingScorer):
+    """Counting scorer whose ``score()`` raises, to exercise the pre-rank guard."""
+
+    def score(self, goal_text, hist_text, screen_text, cand_texts):
+        self.calls += 1
+        self.score_args.append((goal_text, hist_text, screen_text, cand_texts))
+        raise RuntimeError("scorer process died")
+
+
+class VlmPreRankAdversarialTests(unittest.TestCase):
+    """Adversarial scorer-call accounting for the gated Holo pre-rank block."""
+
+    _TOP_K_ON = {"HOPA_HOLO_TOP_K": "8"}
+
+    def test_step_mismatch_falls_back_to_exactly_one_scorer_call(self):
+        els = [_Elem(text="A"), _Elem(text="B")]
+        rank_log = [{"step": 1, "scores": [0.9, 0.4] + [5.0] * 7, "refs": ["i0", "i1"]}]
+        agent = _make_holo_agent(els, "Run the stopwatch.", scores=[0.5, 0.7], rank_log=rank_log)
+        captured = _spy_decide(agent)
+        with mock.patch.dict(os.environ, self._TOP_K_ON):
+            agent._vlm_decide({"goal": "Run the stopwatch.", "step": 2, "reason": "unresolved_action", "screen_hash": "H1"})
+        self.assertEqual(agent.scorer.calls, 1)
+        self.assertEqual(captured["element_scores"], [0.5, 0.7])
+        self.assertEqual(agent.scorer.set_context_args, [("test-parity-hybrid", 2)])
+
+    def test_empty_els_short_circuits_gate_without_scorer_call(self):
+        agent = _make_holo_agent([], "Run the stopwatch.", scores=[0.5])
+        captured = _spy_decide(agent)
+        with mock.patch.dict(os.environ, self._TOP_K_ON):
+            agent._vlm_decide({"goal": "Run the stopwatch.", "step": 2, "reason": "unresolved_action", "screen_hash": "H1"})
+        self.assertEqual(agent.scorer.calls, 0)
+        self.assertEqual(agent.scorer.set_context_args, [])
+        self.assertIsNone(captured["element_scores"])
+
+    def test_reuse_path_leaves_scorer_untouched(self):
+        els = [_Elem(text="A"), _Elem(text="B")]
+        rank_log = [{"step": 2, "scores": [0.9, 0.4] + [5.0] * 7, "refs": ["i0", "i1"]}]
+        agent = _make_holo_agent(els, "Run the stopwatch.", scores=[0.5, 0.7], rank_log=rank_log)
+        captured = _spy_decide(agent)
+        with mock.patch.dict(os.environ, self._TOP_K_ON):
+            agent._vlm_decide({"goal": "Run the stopwatch.", "step": 2, "reason": "unresolved_action", "screen_hash": "H1"})
+        self.assertEqual(agent.scorer.calls, 0)
+        self.assertEqual(agent.scorer.set_context_args, [])
+        self.assertEqual(captured["element_scores"], [0.9, 0.4])
+
+    def test_missing_rank_log_lists_falls_back_to_one_scorer_call(self):
+        els = [_Elem(text="A")]
+        rank_log = [{"step": 2, "scores": "corrupted", "refs": ["i0"]}]
+        agent = _make_holo_agent(els, "Run the stopwatch.", scores=[0.42], rank_log=rank_log)
+        captured = _spy_decide(agent)
+        with mock.patch.dict(os.environ, self._TOP_K_ON):
+            agent._vlm_decide({"goal": "Run the stopwatch.", "step": 2, "reason": "unresolved_action", "screen_hash": "H1"})
+        self.assertEqual(agent.scorer.calls, 1)
+        self.assertEqual(captured["element_scores"], [0.42])
+
+    def test_rank_log_non_numeric_scores_become_zero_without_scorer_call(self):
+        els = [_Elem(text="A"), _Elem(text="B")]
+        rank_log = [{"step": 2, "scores": [None, "nope"] + [4.0] * 7, "refs": ["i0", "i1"]}]
+        agent = _make_holo_agent(els, "Run the stopwatch.", scores=[0.5, 0.7], rank_log=rank_log)
+        captured = _spy_decide(agent)
+        with mock.patch.dict(os.environ, self._TOP_K_ON):
+            agent._vlm_decide({"goal": "Run the stopwatch.", "step": 2, "reason": "unresolved_action", "screen_hash": "H1"})
+        self.assertEqual(agent.scorer.calls, 0)
+        self.assertEqual(captured["element_scores"], [0.0, 0.0])
+
+    def test_refs_and_scored_rows_length_mismatch_truncates_to_shorter(self):
+        els = [_Elem(text="A"), _Elem(text="B"), _Elem(text="C")]
+        with self.subTest("refs shorter than scored rows"):
+            rank_log = [{"step": 2, "scores": [0.9, 0.4, 0.8] + [3.0] * 7, "refs": ["i0", "i1"]}]
+            agent = _make_holo_agent(els, "Run the stopwatch.", scores=[0.1], rank_log=rank_log)
+            self.assertEqual(agent._holo_pre_rank_from_rank_log(els, 2), [0.9, 0.4, 0.0])
+        with self.subTest("refs longer than scored rows"):
+            rank_log = [{"step": 2, "scores": [0.9, 0.4] + [3.0] * 7, "refs": ["i0", "i1", "i2"]}]
+            agent = _make_holo_agent(els, "Run the stopwatch.", scores=[0.1], rank_log=rank_log)
+            self.assertEqual(agent._holo_pre_rank_from_rank_log(els, 2), [0.9, 0.4, 0.0])
+
+    def test_scorer_exception_yields_none_and_still_reaches_decide(self):
+        agent = _make_holo_agent([_Elem(text="A")], "Run the stopwatch.")
+        agent.scorer = _RaisingScorer([0.5])
+        captured = _spy_decide(agent)
+        with mock.patch.dict(os.environ, self._TOP_K_ON):
+            res = agent._vlm_decide({"goal": "Run the stopwatch.", "step": 2, "reason": "unresolved_action", "screen_hash": "H1"})
+        self.assertEqual(agent.scorer.calls, 1)
+        self.assertIsNone(captured["element_scores"])
+        self.assertEqual(res, {"stop": True, "action": {}})
+
+    def test_step_scores_at_most_once_across_reuse_and_fallback(self):
+        els = [_Elem(text="A"), _Elem(text="B")]
+        reuse_agent = _make_holo_agent(
+            els, "Run the stopwatch.", scores=[0.5, 0.7],
+            rank_log=[{"step": 2, "scores": [0.9, 0.4] + [5.0] * 7, "refs": ["i0", "i1"]}],
+        )
+        reuse_cap = _spy_decide(reuse_agent)
+        fresh_agent = _make_holo_agent(els, "Run the stopwatch.", scores=[0.5, 0.7])
+        fresh_cap = _spy_decide(fresh_agent)
+        with mock.patch.dict(os.environ, self._TOP_K_ON):
+            reuse_agent._vlm_decide({"goal": "Run the stopwatch.", "step": 2, "reason": "unresolved_action", "screen_hash": "H1"})
+            fresh_agent._vlm_decide({"goal": "Run the stopwatch.", "step": 2, "reason": "unresolved_action", "screen_hash": "H1"})
+        self.assertEqual((reuse_agent.scorer.calls, fresh_agent.scorer.calls), (0, 1))
+        self.assertEqual(fresh_cap["element_scores"], [0.5, 0.7])
+        self.assertNotEqual(reuse_cap["element_scores"], fresh_cap["element_scores"])
+
+    def test_round_trip_rank_log_entry_built_from_shared_policy_step_view(self):
+        """Producer (shared_policy.step_view -> p4 rank_log shape) -> consumer
+        (_holo_pre_rank_from_rank_log / _vlm_decide): scores come back aligned to
+        els order with the 7 fixed rows dropped and unscored nodes at 0.0."""
+        import shared_policy as sp
+
+        recs = [
+            ["Close", "o", "Button", [0, 0, 10, 10], 1, 2, 1, -1, 1],     # non-app window, scored
+            ["Save", "o", "Button", [0, 0, 10, 10], 1, 1, 2, -1, 1],      # app window, scored
+            ["", "o", "TextView", [0, 0, 10, 10], 0, 1, 3, -1, 1],        # empty + not tap-eligible
+            ["Backdrop", "o", "Frame", [0, 0, 10, 10], 8, 1, 4, -1, 1],   # scroll-only
+            ["Notes", "o", "TextView", [0, 0, 10, 10], 1, 1, 5, -1, 1],   # app window, scored
+        ]
+        view = sp.step_view(recs)
+        self.assertEqual(view["scored"], [1, 4, 0])
+        self.assertEqual(len(view["rows"]), 3 + 7)
+        scored_scores = [0.75, -2.5, 3.25]
+        fixed = [100.0, 200.0, 300.0, 400.0, 500.0, 600.0, 700.0]
+        rank_log = [{
+            "step": 2,
+            "scores": scored_scores + fixed,
+            "refs": ["i%d" % idx for idx in view["scored"]],
+            "offered_refs": ["i%d" % idx for idx in view["scored"]],
+        }]
+        els = [_Elem(text=r[0]) for r in recs]
+        agent = _make_holo_agent(els, "Run the stopwatch.", scores=[9.0], rank_log=rank_log)
+        captured = _spy_decide(agent)
+        with mock.patch.dict(os.environ, self._TOP_K_ON):
+            agent._vlm_decide({"goal": "Run the stopwatch.", "step": 2, "reason": "unresolved_action", "screen_hash": "H1"})
+        self.assertEqual(agent.scorer.calls, 0)
+        self.assertEqual(captured["element_scores"], [3.25, 0.75, 0.0, 0.0, -2.5])
 
 
 if __name__ == "__main__":

@@ -250,7 +250,7 @@ class AWDeviceWithScreenshot(p6.p5.p4.AWDeviceP4):
 
 
 class _MockMaiUiVlm:
-    """Placeholder VLM used when `vlm_only` is set but no real MAI-UI-2B weights
+    """Fallback VLM used when `vlm_only` is set but no real MAI-UI-2B weights
     or `mai_ui_server` are configured. It only proves the fallback routing fires;
     it does not look at the screenshot or act on the task."""
 
