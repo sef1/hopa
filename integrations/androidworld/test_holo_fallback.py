@@ -18,8 +18,10 @@ if _HERE not in sys.path:
 
 from holo_client import HoloCompletion, HoloConfig, apply_holo_settings
 from holo_fallback import (
+    COMPRESSED_COORD_NOTE,
     HOLO_ACTION_NAMES,
     HOLO_TOOLS,
+    OVERLAP_SCORE_WEIGHT,
     HoloFallbackController,
     build_holo_messages,
     build_holo_system_prompt,
@@ -762,7 +764,7 @@ class A11yTopKCompressorTests(unittest.TestCase):
         )
         content = messages[-1]["content"]
         self.assertIn("FULL TREE", content)
-        self.assertNotIn("UI element coordinates are 0-999", content)
+        self.assertNotIn("UI element coordinates are 0-1000", content)
 
     def test_holo_top_k_env_zero_disables_compression(self):
         cfg = MaiUiConfig(model_name="Holo3.1-4B", quantization="Q4_K_M")
@@ -780,7 +782,7 @@ class A11yTopKCompressorTests(unittest.TestCase):
             )
         content = messages[-1]["content"]
         self.assertIn("FULL TREE", content)
-        self.assertNotIn("UI element coordinates are 0-999", content)
+        self.assertNotIn("UI element coordinates are 0-1000", content)
 
     def test_action_turn_compresses_and_adds_coordinate_note(self):
         cfg = MaiUiConfig(model_name="Holo3.1-4B", quantization="Q4_K_M")
@@ -798,7 +800,7 @@ class A11yTopKCompressorTests(unittest.TestCase):
         content = messages[-1]["content"]
         # Full tree text is replaced by the compressed top-K (8 of 12) lines.
         self.assertNotIn("FULL TREE", content)
-        self.assertIn("UI element coordinates are 0-999; emit tool outputs in 0-1000 (auto-rescaled)", content)
+        self.assertIn("UI element coordinates are 0-1000; emit tool outputs in 0-1000.", content)
         # Additive blend: identical heuristics, so mmbert scores (i) decide the
         # order — the highest-scored elements survive, the lowest are dropped.
         self.assertIn("button 11", content)
@@ -819,7 +821,7 @@ class A11yTopKCompressorTests(unittest.TestCase):
         )
         content = messages[-1]["content"]
         self.assertIn("FULL TREE", content)
-        self.assertNotIn("UI element coordinates are 0-999", content)
+        self.assertNotIn("UI element coordinates are 0-1000", content)
 
     def test_elements_none_falls_back_to_full_tree(self):
         cfg = MaiUiConfig(model_name="Holo3.1-4B", quantization="Q4_K_M")
@@ -831,7 +833,7 @@ class A11yTopKCompressorTests(unittest.TestCase):
         )
         content = messages[-1]["content"]
         self.assertIn("FULL TREE", content)
-        self.assertNotIn("UI element coordinates are 0-999", content)
+        self.assertNotIn("UI element coordinates are 0-1000", content)
 
     def test_full_tree_when_scores_none(self):
         cfg = MaiUiConfig(model_name="Holo3.1-4B", quantization="Q4_K_M")
@@ -847,7 +849,7 @@ class A11yTopKCompressorTests(unittest.TestCase):
         )
         content = messages[-1]["content"]
         self.assertIn("FULL TREE", content)
-        self.assertNotIn("UI element coordinates are 0-999", content)
+        self.assertNotIn("UI element coordinates are 0-1000", content)
 
     def test_full_tree_when_scores_unrankable(self):
         cfg = MaiUiConfig(model_name="Holo3.1-4B", quantization="Q4_K_M")
@@ -864,7 +866,7 @@ class A11yTopKCompressorTests(unittest.TestCase):
         )
         content = messages[-1]["content"]
         self.assertIn("FULL TREE", content)
-        self.assertNotIn("UI element coordinates are 0-999", content)
+        self.assertNotIn("UI element coordinates are 0-1000", content)
 
     def test_keyboard_open_keys_filtered(self):
         keyboard = dict(
@@ -938,6 +940,70 @@ class A11yTopKCompressorTests(unittest.TestCase):
         self.assertIn("[i0]", lines)
         self.assertIn("#back_btn", lines)
         self.assertIn("ImageButton", lines)
+
+    def test_scores_unrankable_rejects_non_finite(self):
+        self.assertTrue(scores_unrankable([float("nan"), 1.0]))
+        self.assertTrue(scores_unrankable([float("inf"), 0.0]))
+        self.assertTrue(scores_unrankable([float("-inf"), 1.0]))
+        # Finite spread is still rankable.
+        self.assertFalse(scores_unrankable([0.1, 0.9]))
+
+    def test_goal_token_overlap_scores_weighted(self):
+        # One matching token -> OVERLAP_SCORE_WEIGHT (3.0), not a raw count of 1.0.
+        cands = ["turn on the light", "nothing here"]
+        scores = goal_token_overlap_scores("light", cands)
+        self.assertEqual(scores[0], OVERLAP_SCORE_WEIGHT)
+        self.assertEqual(scores[1], 0.0)
+
+    def test_compressed_line_clamps_at_1000(self):
+        corner = self._el("android.widget.Button", text="corner", clickable=True,
+                          bounds=(1079, 2399, 1080, 2400))
+        lines = format_compressed_a11y([corner], 1080, 2400, 8, [1.0])
+        self.assertIn("(1000,1000)", lines)
+        self.assertNotIn("(999,999)", lines)
+
+    def test_compressed_coord_note_literal(self):
+        self.assertEqual(
+            COMPRESSED_COORD_NOTE,
+            "UI element coordinates are 0-1000; emit tool outputs in 0-1000.",
+        )
+
+    def test_pinned_nodes_force_included_first(self):
+        # focused/editable/dialog nodes are pinned ahead of a higher-scored
+        # non-pinned node, in original element order.
+        high = self._el("android.widget.Button", text="OK", clickable=True,
+                        bounds=(100, 100, 200, 200))
+        focused = self._el("android.view.View", text="", focused=True,
+                           bounds=(0, 0, 50, 50))
+        editable = self._el("android.widget.EditText", text="", editable=True,
+                            bounds=(0, 0, 50, 50))
+        dialog = self._el("android.app.AlertDialog", text="", bounds=(0, 0, 50, 50))
+        elements = [high, focused, editable, dialog]
+        ranked = rank_a11y_elements(elements, 1080, 2400, 4, [50.0, 0.0, 0.0, 0.0])
+        self.assertEqual(len(ranked), 4)
+        self.assertIs(ranked[0][1], focused)
+        self.assertIs(ranked[1][1], editable)
+        self.assertIs(ranked[2][1], dialog)
+        self.assertIs(ranked[3][1], high)
+
+    def test_pinned_count_exceeding_top_k_keeps_first_pinned(self):
+        pinned = [
+            self._el("android.view.View", text=f"p{i}", focused=True,
+                     bounds=(0, 0, 50, 50))
+            for i in range(5)
+        ]
+        ranked = rank_a11y_elements(pinned, 1080, 2400, 3)
+        self.assertEqual(len(ranked), 3)
+        self.assertEqual([el["text"] for _score, el in ranked], ["p0", "p1", "p2"])
+
+    def test_non_focused_editable_dialog_nodes_are_never_pinned(self):
+        # None of these are focused/editable/dialog, so ordering stays pure score.
+        elements = [
+            self._el("android.widget.Button", text=f"b{i}", clickable=True)
+            for i in range(3)
+        ]
+        ranked = rank_a11y_elements(elements, 1080, 2400, 3, [0.0, 1.0, 0.5])
+        self.assertEqual([el["text"] for _score, el in ranked], ["b1", "b2", "b0"])
 
 
 if __name__ == "__main__":

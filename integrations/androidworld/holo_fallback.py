@@ -34,6 +34,7 @@ Coordinate convention: Holo emits integers in [0, 1000]; they are rescaled to th
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 from typing import Any, Callable, Dict, List, Optional, Tuple
@@ -169,9 +170,10 @@ HOLO_TOOLS: List[Dict[str, Any]] = [
 # Default number of ranked a11y nodes kept in an action-turn decision prompt.
 DEFAULT_HOLO_TOP_K = 8
 
-# Coordinate-convention note appended to compressed action-turn prompts.
+# Coordinate-convention note appended to compressed action-turn prompts. Deliberately
+# concise for a 4B model: the emitted 0-1000 coords are used verbatim by the VLM.
 COMPRESSED_COORD_NOTE = (
-    "UI element coordinates are 0-999; emit tool outputs in 0-1000 (auto-rescaled)"
+    "UI element coordinates are 0-1000; emit tool outputs in 0-1000."
 )
 
 # BONUS: exact class short-name matches are a strong decision signal. TextView
@@ -256,32 +258,49 @@ def candidate_node_text(el: Any) -> str:
 _WORD_RE = re.compile(r"[a-z0-9]+")
 
 
+# Overlap-derived scores are weighted so the additive _rank_score blend in
+# _rank_scored does not bury goal-matching nodes: mmbert scores are typically in
+# [0, 1] while _rank_score can reach ~12+, so a raw token count needs this
+# multiplier to stay competitive in the top-K selection.
+OVERLAP_SCORE_WEIGHT = 3.0
+
+
 def goal_token_overlap_scores(goal: str, cand_texts: List[str]) -> List[float]:
     """Fallback pre-rank when no scorer is available: goal-token overlap per candidate.
 
     Each candidate scores the number of lowercase alphanumeric goal tokens that
-    also appear in its text, so elements sharing words with the goal outrank the
-    rest. Deterministic and side-effect free (no scorer subprocess).
+    also appear in its text (multiplied by ``OVERLAP_SCORE_WEIGHT``), so elements
+    sharing words with the goal outrank the rest. Deterministic and side-effect
+    free (no scorer subprocess).
     """
     goal_tokens = set(_WORD_RE.findall((goal or "").lower()))
     out: List[float] = []
     for cand in cand_texts:
         cand_tokens = set(_WORD_RE.findall((cand or "").lower()))
-        out.append(float(len(goal_tokens & cand_tokens)) if goal_tokens else 0.0)
+        overlap = float(len(goal_tokens & cand_tokens))
+        out.append(OVERLAP_SCORE_WEIGHT * overlap if goal_tokens else 0.0)
     return out
 
 
 def scores_unrankable(scores: Optional[List[float]]) -> bool:
-    """True when the ranking signal is unusable (None/empty or all-equal scores).
+    """True when the ranking signal is unusable (None/empty, non-finite, or all-equal).
 
-    ``max(scores) - min(scores) < 1e-6`` covers all-equal-zero AND
+    Any non-finite score (NaN/±inf) poisons the spread computation, so the list is
+    unrankable. ``max(scores) - min(scores) < 1e-6`` covers all-equal-zero AND
     all-equal-nonzero: with no spread there is nothing to rank, so the caller
     must fall back to the full tree rather than blindly slicing to top-K.
     """
     if not scores:
         return True
     finite = [float(s) for s in scores]
+    if any(not math.isfinite(s) for s in finite):
+        return True
     return (max(finite) - min(finite)) < 1e-6
+
+
+def _el_is_dialog(el: Any) -> bool:
+    """True when the element's class short-name contains 'dialog' (e.g. AlertDialog)."""
+    return "dialog" in _el_class_short(el).lower()
 
 
 def _rank_scored(
@@ -291,12 +310,18 @@ def _rank_scored(
     top_k: int,
     element_scores: Optional[List[float]] = None,
 ) -> List[Tuple[float, int, Any]]:
-    """Return ``(score, original_idx, element)`` triples sorted desc, tie-broken by idx.
+    """Return ``(score, original_idx, element)`` triples, pinning key nodes first.
 
     Pre-filters invisible / keyboard / zero-area nodes out entirely (they never
     compete for a top-K slot). The final score is the additive blend
     ``_rank_score(el) + element_scores[idx]``; ``element_scores`` is aligned to
     the ORIGINAL ``elements`` order, so ``idx`` stays the pre-filter index.
+
+    Pinning (deterministic, element-property only): focused / editable / dialog
+    nodes are force-included FIRST in original element order, then the remaining
+    top-K slots are filled from the ranked (score-desc, idx-asc) list, skipping
+    already-pinned nodes. If the pinned count exceeds ``top_k``, the first
+    ``top_k`` pinned nodes (in element order) win.
     """
     if not elements or top_k <= 0:
         return []
@@ -313,8 +338,15 @@ def _rank_scored(
         final = _rank_score(el, width, height) + extra
         scored.append((final, idx, el))
     scored.sort(key=lambda t: (-t[0], t[1]))
-    k = min(top_k, len(scored))
-    return scored[:k]
+
+    pinned = sorted(
+        (t for t in scored
+         if _el_is_focused(t[2]) or _el_is_editable(t[2]) or _el_is_dialog(t[2])),
+        key=lambda t: t[1],
+    )
+    pinned_idxs = {t[1] for t in pinned}
+    rest = [t for t in scored if t[1] not in pinned_idxs]
+    return (pinned + rest)[:top_k]
 
 
 def rank_a11y_elements(
@@ -326,12 +358,13 @@ def rank_a11y_elements(
 ) -> List[Tuple[float, Any]]:
     """Rank UI ``elements`` by decision relevance and return the top-K.
 
-    Returns ``(score, element)`` pairs sorted by descending score, tie-broken by
-    input order. ``K = min(top_k, ranked_count)`` with no floor: empty input
-    yields an empty list and no padding is ever applied. ``top_k <= 0`` returns
-    an empty list (the caller disables compression entirely on ``top_k == 0``).
-    Pure: no environment, file, or scorer access — ``element_scores`` (when
-    given) is folded in additively per the pinned formula.
+    Returns ``(score, element)`` pairs. Focused / editable / dialog nodes are
+    pinned FIRST (in original element order); the remaining slots are filled by
+    descending score, tie-broken by input order. ``K = min(top_k, ranked_count)``
+    with no floor: empty input yields an empty list and no padding is ever
+    applied. ``top_k <= 0`` returns an empty list (the caller disables compression
+    entirely on ``top_k == 0``). Pure: no environment, file, or scorer access —
+    ``element_scores`` (when given) is folded in additively per the pinned formula.
     """
     return [(score, el) for score, _idx, el in _rank_scored(
         elements, width, height, top_k, element_scores
@@ -355,8 +388,8 @@ def _format_compressed_a11y_line(el: Any, idx: int, width: int, height: int) -> 
     if bounds is not None and width > 0 and height > 0:
         cx = (bounds[0] + bounds[2]) / 2.0
         cy = (bounds[1] + bounds[3]) / 2.0
-        nx = max(0, min(SCALE_MAX, int(round(cx * SCALE_MAX / max(1, width - 1)))))
-        ny = max(0, min(SCALE_MAX, int(round(cy * SCALE_MAX / max(1, height - 1)))))
+        nx = max(0, min(HOLO_SCALE_MAX, int(round(cx * HOLO_SCALE_MAX / max(1, width - 1)))))
+        ny = max(0, min(HOLO_SCALE_MAX, int(round(cy * HOLO_SCALE_MAX / max(1, height - 1)))))
         coord_part = f" ({nx},{ny})"
     flags: List[str] = []
     if _el_is_checked(el):
@@ -591,6 +624,11 @@ _STATUS_RE = re.compile(r"""["']?status["']?\s*[:=]\s*["']((?:\\.|[^"'\\])*)["']
 
 def _scale_coord(v: Any) -> int:
     """Rescale a Holo [0, 1000] coordinate to the normalized [0, 999] space."""
+    # NOTE: this 1000->999 rescale is the MAI-UI action-contract boundary and
+    # stays in place on the reply side. The compressed a11y lines above emit
+    # 0-1000 (HOLO_SCALE_MAX); only the model's *output* tool coordinates are
+    # rescaled back to 0-999 here. Do not mention auto-rescaling in any VLM-facing
+    # note — the model is always told it emits 0-1000.
     try:
         fv = float(v)
     except (TypeError, ValueError):
