@@ -14,8 +14,7 @@ suppress_early_commit: false
 ---
 
 ## Card
-Brightness: use `drag` (not `click`) across the `SeekBar` toward far left (min) or far right (max). Clipboard: if no text is on screen, open Chrome -> tap address/search bar -> `type` exact text -> `long_press` -> `Select all` -> `Copy`.
+System toggles (Wi-Fi, Bluetooth, etc.) flip on/off with a tap. For sliders (`SeekBar`) such as brightness, `drag` horizontally to the far left (minimum) or far right (maximum) rather than tapping the track.
 
 ## Pitfalls
-- Clicking a `SeekBar` often fails to hit min/max endpoints reliably; `drag` across the bar to far left or far right.
-- For clipboard tasks, use Chrome's omnibox to enter, `Select all`, and `Copy` the exact requested string.
+- Tapping a `SeekBar` often misses the min/max endpoints; drag across the bar to the far edge.

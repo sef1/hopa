@@ -16,8 +16,7 @@ suppress_early_commit: true
 ---
 
 ## Card
-Open VLC -> `Browse` tab -> `Internal memory` -> `VLCVideos` -> for each listed video in exact order tap `⋮` -> `Add to playlist` -> type/select playlist name -> OK. Never terminate right after creating an empty playlist or before every listed video is added.
+Open `Browse` -> `Internal memory` to navigate local media folders. Tap `⋮` on a media file and choose `Add to playlist`, then select or create the playlist and confirm.
 
 ## Pitfalls
-- Always check `Browse` -> `Internal memory` -> `VLCVideos` rather than `Files` app.
-- For two-playlist goals, complete every video for Playlist 1 in order, then create and populate Playlist 2 before terminating.
+- Add every requested media file to the playlist via `⋮` -> `Add to playlist` before finishing.

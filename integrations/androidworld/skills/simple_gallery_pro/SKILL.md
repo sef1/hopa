@@ -15,7 +15,7 @@ suppress_early_commit: false
 ---
 
 ## Card
-Open source folder (`DCIM`, etc.) -> open exact target image -> tap `⋮` -> `Copy to` -> select destination folder (`Download`) -> confirm `OK` keeping exact filename before terminating.
+Open an album, then the image, and tap `⋮` to reveal `Copy to` or `Move to`; pick a destination folder and confirm. `Copy to` leaves the original in place, `Move to` relocates it.
 
 ## Pitfalls
-- Use `Copy to` (not `Move to`) when asked to save a copy so the original file stays intact in `DCIM`.
+- Use `Copy to` when the original must stay in place; `Move to` moves rather than copies.

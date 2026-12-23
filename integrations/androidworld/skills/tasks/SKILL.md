@@ -14,7 +14,7 @@ suppress_early_commit: false
 ---
 
 ## Card
-High-priority tasks show a red checkbox/marker (or open `Sort` -> `By priority` -> press Back to dismiss the Sort sheet before reading task titles; never answer with a menu option like `"By priority"`).
+A red checkbox/marker flags high-priority tasks. To reorder, open `Sort`, choose an option, then press Back to dismiss the sort sheet before reading the task list.
 
 ## Pitfalls
-- Leaving the `Sort` bottom sheet open obscures the underlying task titles and causes QA hallucinations like `"By priority"`.
+- Dismiss the Sort sheet (Back) before reading titles; the open sheet covers the list.

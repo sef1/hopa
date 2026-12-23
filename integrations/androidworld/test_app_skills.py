@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import os
+import pathlib
+import re
 import sys
 import tempfile
 import unittest
@@ -31,6 +33,7 @@ EXPECTED_PACKAGES = {
     "camera": "com.android.camera2",
     "simple_gallery_pro": "com.simplemobiletools.gallery.pro",
     "simple_draw_pro": "com.simplemobiletools.draw.pro",
+    "chrome": "com.android.chrome",
 }
 
 EXPECTED_GOALS = {
@@ -56,6 +59,27 @@ EXPECTED_GOALS = {
 }
 
 
+# Anti-cheat-sheet guardrail: tokens that must never appear in a real-world
+# navigation manual. Exact (case-sensitive) bans target benchmark-specific
+# artifacts; boundary bans match generic leak-through terms case-insensitively
+# so legitimate manuals do not false-positive. The "terminate" stem is matched
+# with a leading word boundary so advice like "before terminating" is caught.
+EXACT_BAN_TOKENS = (
+    "sdk_gphone_x86_64",
+    "edited_",
+    "terminate('success')",
+    "VLCVideos",
+    "Health Care",
+    "By priority",
+    "my_note",
+    "05m 00s",
+    "Ideas",
+)
+
+BOUNDARY_BAN_WORDS = ("dcim", "download", "pictures", "evaluation")
+TERMINATE_STEM_RE = re.compile(r"\bterminat", re.IGNORECASE)
+
+
 class AppSkillsCatalogTests(unittest.TestCase):
     def setUp(self):
         self._orig_env = {
@@ -77,9 +101,9 @@ class AppSkillsCatalogTests(unittest.TestCase):
                 os.environ[name] = value
         app_skills.clear_cache()
 
-    def test_all_19_skills_load_and_cards_within_limit(self):
+    def test_all_20_skills_load_and_cards_within_limit(self):
         skills = app_skills.load_skills()
-        self.assertEqual(len(skills), 19)
+        self.assertEqual(len(skills), 20)
         by_name = {s.name: s for s in skills}
         self.assertEqual(set(by_name.keys()), set(EXPECTED_PACKAGES.keys()))
 
@@ -238,7 +262,7 @@ class AppSkillsCatalogTests(unittest.TestCase):
             )
         os.environ["HOPA_APP_SKILLS"] = "1"
         self.assertTrue(app_skills.is_enabled())
-        self.assertEqual(len(app_skills.load_skills()), 19)
+        self.assertEqual(len(app_skills.load_skills()), 20)
 
         # Explicit app name ('VLC') must beat generic keyword ('playlist' on retro_music)
         self.assertEqual(
@@ -323,6 +347,34 @@ class AppSkillFlagSemanticsTests(unittest.TestCase):
         self.assertFalse(app_skills.is_enabled())
         os.environ["HOPA_APP_SKILLS"] = "1"
         self.assertTrue(app_skills.is_enabled())
+
+
+class AntiCheatSheetGuardrailTests(unittest.TestCase):
+    """Every SKILL.md must be a real-world manual, free of benchmark artifacts."""
+
+    def test_no_banned_tokens_in_any_skill_file(self):
+        skills_root = pathlib.Path(os.path.dirname(os.path.abspath(__file__))) / "skills"
+        skill_files = sorted(skills_root.glob("*/SKILL.md"))
+        self.assertTrue(skill_files, "no SKILL.md files found under skills/")
+
+        violations = []
+        for skill_path in skill_files:
+            text = skill_path.read_text(encoding="utf-8")
+            for token in EXACT_BAN_TOKENS:
+                if token in text:
+                    violations.append((str(skill_path), f"exact {token!r}"))
+            for word in BOUNDARY_BAN_WORDS:
+                if re.search(rf"\b{re.escape(word)}\b", text, flags=re.IGNORECASE):
+                    violations.append((str(skill_path), f"word {word!r}"))
+            if TERMINATE_STEM_RE.search(text):
+                violations.append((str(skill_path), "terminate advice"))
+
+        self.assertEqual(
+            violations,
+            [],
+            "banned benchmark tokens found:\n"
+            + "\n".join(f"  {path}: {why}" for path, why in violations),
+        )
 
 
 if __name__ == "__main__":

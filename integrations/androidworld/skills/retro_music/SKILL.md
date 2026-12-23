@@ -14,7 +14,7 @@ suppress_early_commit: true
 ---
 
 ## Card
-Playlists tab -> `⋮` -> `New playlist` -> enter name -> `Create`. Then switch to Songs tab and add each requested song in exact order via `⋮` -> `Add to playlist` -> select the playlist. Do not terminate right after `Create`!
+Open the Playlists tab -> `⋮` -> `New playlist` -> enter a name -> `Create`. Then open the Songs tab and add each requested song in order via `⋮` -> `Add to playlist` -> pick the playlist.
 
 ## Pitfalls
-- Creating an empty playlist is only step 1; switch to `Songs` and add every requested song in the specified order.
+- Creating a playlist is only step one; switch to Songs and add every requested song in the given order.

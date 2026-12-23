@@ -15,7 +15,7 @@ suppress_early_commit: false
 ---
 
 ## Card
-Make a stroke (`swipe`) across the blank canvas -> tap Save icon (`⋮` or top floppy disk -> `Save`) -> navigate to `sdk_gphone_x86_64` -> `Pictures` -> enter exact target filename (watch `.png` extension so it isn't doubled) -> `Save`/`OK`.
+`swipe`/`drag` across the canvas to draw a stroke. Tap the Save icon (`⋮` or the floppy-disk icon) to open the storage picker, choose a destination folder, enter the filename, and confirm Save.
 
 ## Pitfalls
-- Saving before drawing at least one stroke on the canvas or saving to the wrong folder fails evaluation.
+- Draw at least one stroke before saving, and save into the requested folder with the exact name.

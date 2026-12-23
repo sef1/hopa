@@ -16,8 +16,8 @@ suppress_early_commit: false
 ---
 
 ## Card
-Create: tap `+` FAB -> fill Title & Description -> set Date, BOTH Start time AND End time (`start + duration`) -> tap `✓` Save. Query: read visible or sorted chronological header without opening/saving events. Delete: tap exact event matching title+date/time -> Trash -> `Yes`.
+Tap `+` FAB to create an event: fill Title and Description, set the Date, and choose both Start and End times, then tap `✓` to save. Open an event and tap Trash to delete it.
 
 ## Pitfalls
-- Setting only Start time leaves the default duration wrong; always verify End time equals `start + duration` before tapping `✓`.
-- For read/query goals, do not open or modify events when the chronological header/list already answers the question.
+- Set the End time (not just Start) before saving an event.
+- Delete an event from its detail view via Trash, then confirm.
