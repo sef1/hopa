@@ -1317,7 +1317,7 @@ class HopaAWAgentWithMaiFallback(p6.HopaAWAgentP6):
             and not self._skill_v0_owns_flow(req["goal"], v0_dec)
             and not self._slider_owns_flow(req["goal"])
         ):
-            if app_skills.is_enabled() and (
+            if app_skills is not None and app_skills.is_enabled() and (
                 step_idx >= 1
                 and skill is not None
                 and generic_guards.goal_requires_vlm_first(
@@ -1328,11 +1328,8 @@ class HopaAWAgentWithMaiFallback(p6.HopaAWAgentP6):
                 return self._return_vlm_fallback("unresolved_action")
             if self._is_prepend_header_on_nonempty_editor(req["goal"]):
                 return self._return_vlm_fallback("unresolved_action")
-            if app_skills.is_enabled() and (
-                skill is not None
-                and not self._form_guard_has_pending_fill(fg)
-                and self._is_in_skill_foreground(skill, req=req)
-                and getattr(self.state, "last_max_node_score", None) is not None
+            if (
+                getattr(self.state, "last_max_node_score", None) is not None
                 and float(self.state.last_max_node_score) < -15.0
                 and max(scores or [0.0]) < 1e6
             ):

@@ -299,8 +299,14 @@ def scores_unrankable(scores: Optional[List[float]]) -> bool:
 
 
 def _el_is_dialog(el: Any) -> bool:
-    """True when the element's class short-name contains 'dialog' (e.g. AlertDialog)."""
-    return "dialog" in _el_class_short(el).lower()
+    """True when the element's class short-name contains 'dialog' (e.g. AlertDialog),
+    or is a standard AlertDialog action button (class short-name 'Button' whose
+    resource-id tail is button1/button2/button3)."""
+    cls = _el_class_short(el).lower()
+    if "dialog" in cls:
+        return True
+    rid_tail = _el_rid(el).rsplit("/", 1)[-1].strip()
+    return cls == "button" and rid_tail in ("button1", "button2", "button3")
 
 
 def _rank_scored(

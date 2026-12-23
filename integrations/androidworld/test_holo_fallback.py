@@ -710,8 +710,8 @@ class A11yTopKCompressorTests(unittest.TestCase):
 
     @staticmethod
     def _el(cls, text="", clickable=False, editable=False, focused=False,
-            checked=False, bounds=(0, 0, 100, 100)):
-        return {
+            checked=False, bounds=(0, 0, 100, 100), rid=None):
+        el = {
             "class_name": cls,
             "text": text,
             "clickable": clickable,
@@ -720,6 +720,9 @@ class A11yTopKCompressorTests(unittest.TestCase):
             "checked": checked,
             "bounds": list(bounds),
         }
+        if rid is not None:
+            el["resource_id"] = rid
+        return el
 
     def test_k_cap_min_of_top_k_and_ranked_count(self):
         elements = [
@@ -985,6 +988,20 @@ class A11yTopKCompressorTests(unittest.TestCase):
         self.assertIs(ranked[1][1], editable)
         self.assertIs(ranked[2][1], dialog)
         self.assertIs(ranked[3][1], high)
+
+    def test_alert_dialog_button_pinned_as_dialog(self):
+        # A standard AlertDialog action button (class short-name "Button" whose
+        # resource-id tail is button1/button2/button3) is treated as a dialog node
+        # and pinned ahead of a higher-scored non-pinned node.
+        high = self._el("android.widget.Button", text="OK", clickable=True,
+                        bounds=(100, 100, 200, 200))
+        btn1 = self._el("android.widget.Button", text="Cancel", clickable=True,
+                        bounds=(0, 0, 50, 50), rid="android:id/button1")
+        elements = [high, btn1]
+        ranked = rank_a11y_elements(elements, 1080, 2400, 2, [50.0, 0.0])
+        self.assertEqual(len(ranked), 2)
+        self.assertIs(ranked[0][1], btn1)
+        self.assertIs(ranked[1][1], high)
 
     def test_pinned_count_exceeding_top_k_keeps_first_pinned(self):
         pinned = [

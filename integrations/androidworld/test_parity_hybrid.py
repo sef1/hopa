@@ -748,10 +748,11 @@ class HarnessSkillUpgradesTests(unittest.TestCase):
 
 class Phase1AppSkillHybridHooksTests(unittest.TestCase):
     def setUp(self):
-        # These tests exercise app-specific routing branches (skill card, vlm_first,
-        # OOD handoff), which are gated on the HOPA_APP_SKILLS flag (default OFF).
-        # Enable it so they keep testing the flag-ON behavior;
-        # AppSkillsFlagGatingTests covers the OFF path.
+        # These tests exercise app-specific routing branches (skill card, vlm_first),
+        # which are gated on the HOPA_APP_SKILLS flag (default OFF). Enable it so they
+        # keep testing the flag-ON behavior. The OOD score floor (< -15.0 AND
+        # max(scores) < 1e6) is ALWAYS-ON (not flag-gated); AppSkillsFlagGatingTests
+        # covers the OFF path for the flag-gated branches.
         self._orig_env = {
             k: os.environ.get(k) for k in ("HOPA_APP_SKILLS",)
         }
@@ -1041,7 +1042,7 @@ class Phase1AppSkillHybridHooksTests(unittest.TestCase):
 
 
 class AppSkillsFlagGatingTests(unittest.TestCase):
-    """HOPA_APP_SKILLS (default OFF) gates the app-specific routing branches (skill resolution, vlm_first, OOD handoff)."""
+    """HOPA_APP_SKILLS (default OFF) gates the app-specific routing branches (skill resolution, vlm_first). The OOD score floor (< -15.0 AND max(scores) < 1e6) is ALWAYS-ON and not flag-gated."""
 
     @staticmethod
     def _flag_clean_env():
@@ -1092,7 +1093,9 @@ class AppSkillsFlagGatingTests(unittest.TestCase):
             out1 = agent._timed_rank({"goal": "Create a timer for 5 minutes.", "step": 1, "candidates": cands})
             self.assertEqual(out1, {"fallback": True, "fallback_reason": "unresolved_action"})
 
-    def test_markor_ood_handoff_gated_by_flag(self):
+    def test_markor_ood_floor_always_on(self):
+        # The OOD score floor (< -15.0 AND max(scores) < 1e6) is ALWAYS-ON: it fires
+        # even with HOPA_APP_SKILLS OFF, and does not fire for a non-OOD score.
         goal_mk = "Create a new note in Markor named a.md with text: hello"
         cands = [
             {"kind": "node", "ref": "i0"},
@@ -1108,7 +1111,7 @@ class AppSkillsFlagGatingTests(unittest.TestCase):
             {"kind": "finish", "id": "finish"},
         ]
 
-        def build():
+        def build(last_max_node_score, rank_scores):
             agent = _make_stub_agent(
                 [_Elem(text="hello", editable=True), _Elem(text="Save", rid="net.gsantner.markor:id/action_save")],
                 goal_mk,
@@ -1116,27 +1119,28 @@ class AppSkillsFlagGatingTests(unittest.TestCase):
                 param_extractor=_FakeParamExtractor({"filename": "a.md", "body": "hello"}),
             )
             agent.dev.foreground = lambda: "net.gsantner.markor"
-            agent.state.last_max_node_score = -16.17
-            agent._rank = lambda req: [-16.17, -18.2, -19.0] + [-19.5] * 8
+            agent.state.last_max_node_score = last_max_node_score
+            agent._rank = lambda req: rank_scores
             agent.rank_log.append({"form_guard": {"promote": {}}, "skill_v0": {}, "skill_v1": {}})
             return agent
 
+        # (a) OOD score (< -15.0) fires the floor with the flag OFF.
         with mock.patch.dict(os.environ, self._flag_clean_env(), clear=True):
-            agent = build()
-            res = agent._timed_rank({"goal": goal_mk, "step": 5, "candidates": cands})
-            self.assertIsInstance(res, list)
-            self.assertEqual(res[:3], [-16.17, -18.2, -19.0])
-
-        enabled = self._flag_clean_env()
-        enabled["HOPA_APP_SKILLS"] = "1"
-        with mock.patch.dict(os.environ, enabled, clear=True):
-            agent = build()
+            agent = build(-16.17, [-16.17, -18.2, -19.0] + [-19.5] * 8)
             res = agent._timed_rank({"goal": goal_mk, "step": 5, "candidates": cands})
             self.assertEqual(res, {"fallback": True, "fallback_reason": "unresolved_action"})
 
-    def test_non_markor_ood_handoff_gated_by_flag(self):
-        # The OOD floor is app-agnostic (task 5.9 dropped the app-name check), so it
-        # must fire for a non-Markor skill (contacts) exactly as it does for Markor.
+        # (b) Non-OOD score (-5.0) does not fire the floor: normal scores list.
+        with mock.patch.dict(os.environ, self._flag_clean_env(), clear=True):
+            agent = build(-5.0, [-5.0, -6.0, -7.0] + [-8.0] * 8)
+            res = agent._timed_rank({"goal": goal_mk, "step": 5, "candidates": cands})
+            self.assertIsInstance(res, list)
+            self.assertEqual(res[:3], [-5.0, -6.0, -7.0])
+
+    def test_non_markor_ood_floor_always_on(self):
+        # The OOD floor is app-agnostic (task 5.9 dropped the app-name check) and
+        # ALWAYS-ON: it fires for a non-Markor skill (contacts) with the flag OFF,
+        # and does not fire for a non-OOD score.
         goal_contacts = "Create a new contact for Ada Lovelace with Home phone 555-0100."
         cands = [
             {"kind": "node", "ref": "i0"},
@@ -1152,7 +1156,7 @@ class AppSkillsFlagGatingTests(unittest.TestCase):
             {"kind": "finish", "id": "finish"},
         ]
 
-        def build():
+        def build(last_max_node_score, rank_scores):
             agent = _make_stub_agent(
                 [_Elem(text="Save", rid="com.google.android.contacts:id/menu_save")],
                 goal_contacts,
@@ -1160,23 +1164,23 @@ class AppSkillsFlagGatingTests(unittest.TestCase):
                 param_extractor=_FakeParamExtractor({"name": "Ada Lovelace", "phone": "555-0100"}),
             )
             agent.dev.foreground = lambda: "com.google.android.contacts"
-            agent.state.last_max_node_score = -16.17
-            agent._rank = lambda req: [-16.17, -18.2, -19.0] + [-19.5] * 8
+            agent.state.last_max_node_score = last_max_node_score
+            agent._rank = lambda req: rank_scores
             agent.rank_log.append({"form_guard": {"promote": {}}, "skill_v0": {}, "skill_v1": {}})
             return agent
 
+        # (a) OOD score (< -15.0) fires the floor with the flag OFF.
         with mock.patch.dict(os.environ, self._flag_clean_env(), clear=True):
-            agent = build()
-            res = agent._timed_rank({"goal": goal_contacts, "step": 5, "candidates": cands})
-            self.assertIsInstance(res, list)
-            self.assertEqual(res[:3], [-16.17, -18.2, -19.0])
-
-        enabled = self._flag_clean_env()
-        enabled["HOPA_APP_SKILLS"] = "1"
-        with mock.patch.dict(os.environ, enabled, clear=True):
-            agent = build()
+            agent = build(-16.17, [-16.17, -18.2, -19.0] + [-19.5] * 8)
             res = agent._timed_rank({"goal": goal_contacts, "step": 5, "candidates": cands})
             self.assertEqual(res, {"fallback": True, "fallback_reason": "unresolved_action"})
+
+        # (b) Non-OOD score (-5.0) does not fire the floor: normal scores list.
+        with mock.patch.dict(os.environ, self._flag_clean_env(), clear=True):
+            agent = build(-5.0, [-5.0, -6.0, -7.0] + [-8.0] * 8)
+            res = agent._timed_rank({"goal": goal_contacts, "step": 5, "candidates": cands})
+            self.assertIsInstance(res, list)
+            self.assertEqual(res[:3], [-5.0, -6.0, -7.0])
 
 
 class HoloConfigWiringTests(unittest.TestCase):
