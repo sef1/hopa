@@ -34,6 +34,7 @@ from holo_fallback import (
     HoloFallbackController,
     candidate_node_text,
     goal_token_overlap_scores,
+    holo_top_k,
     resolve_vlm_backend,
 )
 from mai_ui_fallback import (
@@ -823,6 +824,35 @@ class HopaAWAgentWithMaiFallback(p6.HopaAWAgentP6):
 
         return post_type_feedback, " ".join(focus_hints)
 
+    def _holo_pre_rank_from_rank_log(
+        self, els: Any, step_idx: int
+    ) -> Optional[list[float]]:
+        """Rebuild pre-rank ``element_scores`` from the current step's rank_log.
+
+        The rank stage (``_timed_rank``/``_rank``) already scored this observation,
+        so a hybrid Holo action turn reuses those scores instead of running the
+        scorer a second time. ``rank_log[-1]`` carries ``step``, ``scores``
+        (scored-node scores followed by 7 fixed rows) and ``refs`` (``"iN"``
+        strings meaning els index N). Returns ``None`` when there is no usable
+        current-step entry (e.g. ``_timed_rank`` early-returned), so the caller
+        falls back to a single scorer call or goal-token overlap.
+        """
+        last_log = self.rank_log[-1] if getattr(self, "rank_log", None) else None
+        if not isinstance(last_log, dict) or last_log.get("step") != step_idx:
+            return None
+        scores = last_log.get("scores")
+        refs = last_log.get("refs")
+        if not isinstance(scores, list) or not isinstance(refs, list):
+            return None
+        scored = scores[:-7]  # drop the trailing 7 fixed rows
+        by_ref: dict[str, float] = {}
+        for ref, sc in zip(refs, scored):
+            try:
+                by_ref[str(ref)] = float(sc)
+            except (TypeError, ValueError):
+                continue
+        return [by_ref.get(f"i{idx}", 0.0) for idx in range(len(els))]
+
     def _vlm_decide(self, req: dict) -> dict:
         if self.vlm_controller is None:
             return {"raw_response": ""}
@@ -873,15 +903,26 @@ class HopaAWAgentWithMaiFallback(p6.HopaAWAgentP6):
         except Exception:
             pass
         # Pre-rank the a11y nodes so the Holo top-K compressor slices by decision
-        # relevance: mmbert scores when a scorer is wired in, else goal-token
-        # overlap. Candidate texts mirror scorer_client.node_text; the returned
-        # scores stay aligned to `els` order (the base controller ignores them).
+        # relevance. This only runs on hybrid Holo action turns (Holo controller +
+        # non-query + a11y enabled + top-K > 0): MAI-UI, query, and disabled-
+        # compression turns skip the scorer entirely. On the dedupe path the
+        # rank-stage mmbert scores are reused instead of re-scoring the same
+        # observation (<=1 primary_scorer call per hybrid step).
         step_idx = int(req.get("step", 0))
         element_scores: Optional[list[float]] = None
-        if els:
+        if (
+            els
+            and isinstance(self.vlm_controller, HoloFallbackController)
+            and not is_q
+            and self.mai_config.a11y_in_vlm
+            and holo_top_k() > 0
+        ):
             plain_texts = [candidate_node_text(el) for el in els]
-            cand_texts = ["candidate: " + t for t in plain_texts]
-            if self.scorer is not None:
+            reused = self._holo_pre_rank_from_rank_log(els, step_idx)
+            if reused is not None:
+                element_scores = reused
+            elif self.scorer is not None:
+                cand_texts = ["candidate: " + t for t in plain_texts]
                 self.scorer.set_context(self._current_run_id, step_idx)
                 goal_text = "task: " + goal
                 hist_text = " | prior_actions: " + (
@@ -898,7 +939,7 @@ class HopaAWAgentWithMaiFallback(p6.HopaAWAgentP6):
                 except Exception:
                     element_scores = None
             else:
-                element_scores = goal_token_overlap_scores(goal, cand_texts)
+                element_scores = goal_token_overlap_scores(goal, plain_texts)
         # For read-only query goals, use a query-specific system prompt so the VLM emits
         # the "answer" action (which maps to Decision.Say -> done.answer) once the answer
         # is visible, instead of tapping around or "terminate" (whose text is thinking prose).

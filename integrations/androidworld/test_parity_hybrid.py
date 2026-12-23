@@ -1423,5 +1423,121 @@ class HoloConfigWiringTests(unittest.TestCase):
         self.assertTrue(agent.mai_config.redact_logs)
 
 
+class _CountingScorer:
+    """Minimal scorer stub that counts ``score()`` calls and returns fixed scores."""
+
+    def __init__(self, scores=None):
+        self.scores = list(scores or [])
+        self.calls = 0
+        self.score_args = []
+        self.set_context_args = []
+
+    def set_context(self, run_id, step_idx):
+        self.set_context_args.append((run_id, step_idx))
+
+    def score(self, goal_text, hist_text, screen_text, cand_texts):
+        self.calls += 1
+        self.score_args.append((goal_text, hist_text, screen_text, cand_texts))
+        return list(self.scores)
+
+
+def _make_holo_agent(els, goal, scores=None, rank_log=None, a11y_in_vlm=True):
+    """Build a stub agent whose VLM controller is a HoloFallbackController."""
+    agent = _make_stub_agent(els, goal, ["S0", "S1"])
+    agent.vlm_controller = amf.HoloFallbackController(agent.vlm_client, config=agent.mai_config)
+    agent.mai_config.a11y_in_vlm = a11y_in_vlm
+    agent.scorer = _CountingScorer(scores)
+    agent.rank_log = list(rank_log or [])
+    return agent
+
+
+def _spy_decide(agent):
+    """Replace ``decide`` with a kwargs-capturing spy that short-circuits the VLM."""
+    captured = {}
+
+    def decide(**kwargs):
+        captured.update(kwargs)
+        return {"stop": True, "action": {}}
+
+    agent.vlm_controller.decide = decide
+    return captured
+
+
+class VlmPreRankGatingTests(unittest.TestCase):
+    """The pre-rank block in ``_vlm_decide`` is gated to hybrid Holo action turns
+    and dedupes against the rank-stage mmbert scores (<=1 scorer call per step)."""
+
+    def test_mai_ui_controller_turn_scores_zero_times(self):
+        agent = _make_stub_agent([_Elem(text="Button")], "Run the stopwatch.", ["S0"])
+        agent.scorer = _CountingScorer([0.5])
+        captured = _spy_decide(agent)
+        agent._vlm_decide({"goal": "Run the stopwatch.", "step": 2, "reason": "unresolved_action", "screen_hash": "H1"})
+        self.assertEqual(agent.scorer.calls, 0)
+        self.assertIsNone(captured["element_scores"])
+
+    def test_query_goal_turn_scores_zero_times(self):
+        goal = "What is the title of the note?"
+        agent = _make_holo_agent([_Elem(text="hello")], goal, scores=[0.5])
+        captured = _spy_decide(agent)
+        agent._vlm_decide({"goal": goal, "step": 2, "reason": "unresolved_action", "screen_hash": "H1"})
+        self.assertTrue(amf.query_goal.is_query_goal(goal))
+        self.assertEqual(agent.scorer.calls, 0)
+        self.assertIsNone(captured["element_scores"])
+
+    def test_a11y_off_scores_zero_times(self):
+        agent = _make_holo_agent([_Elem(text="Button")], "Run the stopwatch.", scores=[0.5], a11y_in_vlm=False)
+        captured = _spy_decide(agent)
+        agent._vlm_decide({"goal": "Run the stopwatch.", "step": 2, "reason": "unresolved_action", "screen_hash": "H1"})
+        self.assertEqual(agent.scorer.calls, 0)
+        self.assertIsNone(captured["element_scores"])
+
+    def test_top_k_zero_scores_zero_times(self):
+        agent = _make_holo_agent([_Elem(text="Button")], "Run the stopwatch.", scores=[0.5])
+        captured = _spy_decide(agent)
+        with mock.patch.dict(os.environ, {"HOPA_HOLO_TOP_K": "0"}):
+            agent._vlm_decide({"goal": "Run the stopwatch.", "step": 2, "reason": "unresolved_action", "screen_hash": "H1"})
+        self.assertEqual(agent.scorer.calls, 0)
+        self.assertIsNone(captured["element_scores"])
+
+    def test_reuse_rank_log_entry_no_extra_scorer_calls(self):
+        els = [_Elem(text="A"), _Elem(text="B"), _Elem(text="C")]
+        rank_log = [{
+            "step": 2,
+            "scores": [0.9, 0.4, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0],  # 2 scored + 7 fixed
+            "refs": ["i0", "i1"],
+        }]
+        agent = _make_holo_agent(els, "Run the stopwatch.", scores=[0.1, 0.2, 0.3], rank_log=rank_log)
+        captured = _spy_decide(agent)
+        agent._vlm_decide({"goal": "Run the stopwatch.", "step": 2, "reason": "unresolved_action", "screen_hash": "H1"})
+        self.assertEqual(agent.scorer.calls, 0)
+        self.assertEqual(captured["element_scores"], [0.9, 0.4, 0.0])
+
+    def test_no_rank_log_entry_fallback_scores_once(self):
+        agent = _make_holo_agent([_Elem(text="A"), _Elem(text="B")], "Run the stopwatch.", scores=[0.5, 0.7])
+        captured = _spy_decide(agent)
+        agent._vlm_decide({"goal": "Run the stopwatch.", "step": 2, "reason": "unresolved_action", "screen_hash": "H1"})
+        self.assertEqual(agent.scorer.calls, 1)
+        self.assertEqual(captured["element_scores"], [0.5, 0.7])
+
+    def test_overlap_fallback_receives_plain_texts(self):
+        els = [_Elem(text="Button"), _Elem(text="Save")]
+        agent = _make_holo_agent(els, "Run the stopwatch.")
+        agent.scorer = None  # force the goal-token overlap fallback
+        captured = _spy_decide(agent)
+        overlap_calls = []
+
+        def fake_overlap(goal, texts):
+            overlap_calls.append((goal, list(texts)))
+            return [0.0] * len(texts)
+
+        with mock.patch.object(amf, "goal_token_overlap_scores", side_effect=fake_overlap):
+            agent._vlm_decide({"goal": "Run the stopwatch.", "step": 2, "reason": "unresolved_action", "screen_hash": "H1"})
+        self.assertEqual(len(overlap_calls), 1)
+        texts = overlap_calls[0][1]
+        self.assertTrue(texts)
+        self.assertTrue(all(not t.startswith("candidate: ") for t in texts))
+        self.assertEqual(texts, [amf.candidate_node_text(e) for e in agent.dev.els])
+
+
 if __name__ == "__main__":
     unittest.main()
