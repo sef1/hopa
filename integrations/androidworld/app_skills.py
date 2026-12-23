@@ -57,18 +57,12 @@ def _flag_state(value: Optional[str]) -> str:
 
 
 def is_enabled() -> bool:
-    """Return True only when a non-generic flag is explicitly enabled.
+    """Return True only when ``HOPA_APP_SKILLS`` is explicitly enabled.
 
-    ``HOPA_NON_GENERIC`` is the primary flag and ``HOPA_APP_SKILLS`` is a
-    backward-compatible alias. The default (both flags unset) is OFF. An
-    enabling value on either flag enables the feature, but an explicit disabling
-    value on either flag wins and disables it.
+    The default (flag unset) is OFF. An enabling value enables the feature; an
+    explicit disabling value (or any other non-empty value) disables it.
     """
-    non_generic = _flag_state(os.environ.get("HOPA_NON_GENERIC"))
-    app_skills = _flag_state(os.environ.get("HOPA_APP_SKILLS"))
-    if non_generic == "disabled" or app_skills == "disabled":
-        return False
-    return non_generic == "enabled" or app_skills == "enabled"
+    return _flag_state(os.environ.get("HOPA_APP_SKILLS")) == "enabled"
 
 
 def clear_cache() -> None:

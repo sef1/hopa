@@ -176,7 +176,6 @@ class LaunchBatchTests(unittest.TestCase):
     def test_build_batch_env_defaults_off_and_mai_ui(self):
         _, ov = lb.build_batch_env(quant="Q4_K_M", telemetry_path="build/q4.tel.jsonl")
         self.assertEqual(ov["HOPA_APP_SKILLS"], "0")
-        self.assertEqual(ov["HOPA_NON_GENERIC"], "0")
         self.assertEqual(ov["HOPA_VLM_BACKEND"], "mai_ui")
         self.assertNotIn("HOPA_HOLO_OPENAI_URL", ov)
 
@@ -185,28 +184,21 @@ class LaunchBatchTests(unittest.TestCase):
             quant="Q4_K_M",
             telemetry_path="build/q4.tel.jsonl",
             app_skills=True,
-            non_generic=True,
             vlm_backend="holo",
             holo_openai_url="http://127.0.0.1:8080/v1",
         )
         self.assertEqual(ov["HOPA_APP_SKILLS"], "1")
-        self.assertEqual(ov["HOPA_NON_GENERIC"], "1")
         self.assertEqual(ov["HOPA_VLM_BACKEND"], "holo")
         self.assertEqual(ov["HOPA_HOLO_OPENAI_URL"], "http://127.0.0.1:8080/v1")
 
     def test_app_skills_is_enabled_from_build_batch_env(self):
         env_default, _ = lb.build_batch_env(quant="Q4_K_M", telemetry_path="build/q4.tel.jsonl")
-        env_non_generic, _ = lb.build_batch_env(
-            quant="Q4_K_M", telemetry_path="build/q4.tel.jsonl", non_generic=True
-        )
         env_app_skills, _ = lb.build_batch_env(
             quant="Q4_K_M", telemetry_path="build/q4.tel.jsonl", app_skills=True
         )
 
         with mock.patch.dict(os.environ, env_default, clear=True):
             self.assertFalse(app_skills.is_enabled())
-        with mock.patch.dict(os.environ, env_non_generic, clear=True):
-            self.assertTrue(app_skills.is_enabled())
         with mock.patch.dict(os.environ, env_app_skills, clear=True):
             self.assertTrue(app_skills.is_enabled())
 
@@ -230,17 +222,15 @@ class LaunchBatchTests(unittest.TestCase):
     def test_arg_parser_flags_default_off(self):
         args = lb.build_arg_parser().parse_args(["--quant", "Q4_K_M"])
         self.assertFalse(args.app_skills)
-        self.assertFalse(args.non_generic)
         self.assertEqual(args.vlm_backend, "mai_ui")
         self.assertIsNone(args.holo_openai_url)
 
-    def test_arg_parser_app_skills_non_generic_holo(self):
+    def test_arg_parser_app_skills_holo(self):
         args = lb.build_arg_parser().parse_args(
-            ["--quant", "Q4_K_M", "--app-skills", "--non-generic", "--vlm-backend", "holo",
+            ["--quant", "Q4_K_M", "--app-skills", "--vlm-backend", "holo",
              "--holo-openai-url", "http://127.0.0.1:8080/v1"]
         )
         self.assertTrue(args.app_skills)
-        self.assertTrue(args.non_generic)
         self.assertEqual(args.vlm_backend, "holo")
         self.assertEqual(args.holo_openai_url, "http://127.0.0.1:8080/v1")
 
@@ -252,7 +242,6 @@ class LaunchBatchTests(unittest.TestCase):
             meta = lb.launch_batch(args)
             ov = meta["env_overrides"]
             self.assertEqual(ov["HOPA_APP_SKILLS"], "0")
-            self.assertEqual(ov["HOPA_NON_GENERIC"], "0")
             self.assertEqual(ov["HOPA_VLM_BACKEND"], "mai_ui")
             self.assertNotIn("HOPA_HOLO_OPENAI_URL", ov)
 
@@ -268,7 +257,6 @@ class LaunchBatchTests(unittest.TestCase):
                     tmp,
                     "--dry-run",
                     "--app-skills",
-                    "--non-generic",
                     "--vlm-backend",
                     "holo",
                     "--holo-openai-url",
@@ -278,7 +266,6 @@ class LaunchBatchTests(unittest.TestCase):
             meta = lb.launch_batch(args)
             ov = meta["env_overrides"]
             self.assertEqual(ov["HOPA_APP_SKILLS"], "1")
-            self.assertEqual(ov["HOPA_NON_GENERIC"], "1")
             self.assertEqual(ov["HOPA_VLM_BACKEND"], "holo")
             self.assertEqual(ov["HOPA_HOLO_OPENAI_URL"], "http://127.0.0.1:8080/v1")
 
@@ -300,7 +287,6 @@ class LaunchBatchTests(unittest.TestCase):
             meta = lb.launch_batch(args)
             ov = meta["env_overrides"]
             self.assertEqual(ov["HOPA_APP_SKILLS"], "0")
-            self.assertEqual(ov["HOPA_NON_GENERIC"], "0")
 
     def test_no_app_skills_alone_keeps_flags_off(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -319,7 +305,6 @@ class LaunchBatchTests(unittest.TestCase):
             meta = lb.launch_batch(args)
             ov = meta["env_overrides"]
             self.assertEqual(ov["HOPA_APP_SKILLS"], "0")
-            self.assertEqual(ov["HOPA_NON_GENERIC"], "0")
 
     def test_dry_run_writes_launch_json_without_spawning(self):
         with tempfile.TemporaryDirectory() as tmp:

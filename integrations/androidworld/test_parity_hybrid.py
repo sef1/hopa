@@ -749,14 +749,13 @@ class HarnessSkillUpgradesTests(unittest.TestCase):
 class Phase1AppSkillHybridHooksTests(unittest.TestCase):
     def setUp(self):
         # These tests exercise app-specific routing branches (skill card, vlm_first,
-        # OOD handoff), which are gated on the non-generic flag (default OFF). Enable
-        # it so they keep testing the flag-ON behavior; NonGenericFlagGatingTests
-        # covers the OFF path.
+        # OOD handoff), which are gated on the HOPA_APP_SKILLS flag (default OFF).
+        # Enable it so they keep testing the flag-ON behavior;
+        # AppSkillsFlagGatingTests covers the OFF path.
         self._orig_env = {
-            k: os.environ.get(k) for k in ("HOPA_NON_GENERIC", "HOPA_APP_SKILLS")
+            k: os.environ.get(k) for k in ("HOPA_APP_SKILLS",)
         }
-        os.environ["HOPA_NON_GENERIC"] = "1"
-        os.environ.pop("HOPA_APP_SKILLS", None)
+        os.environ["HOPA_APP_SKILLS"] = "1"
 
     def tearDown(self):
         for k, v in self._orig_env.items():
@@ -1041,12 +1040,12 @@ class Phase1AppSkillHybridHooksTests(unittest.TestCase):
         self.assertEqual(res_mk, {"fallback": True, "fallback_reason": "unresolved_action"})
 
 
-class NonGenericFlagGatingTests(unittest.TestCase):
-    """HOPA_NON_GENERIC (default OFF) gates the app-specific routing branches (skill resolution, vlm_first, OOD handoff)."""
+class AppSkillsFlagGatingTests(unittest.TestCase):
+    """HOPA_APP_SKILLS (default OFF) gates the app-specific routing branches (skill resolution, vlm_first, OOD handoff)."""
 
     @staticmethod
     def _flag_clean_env():
-        return {k: v for k, v in os.environ.items() if k not in ("HOPA_NON_GENERIC", "HOPA_APP_SKILLS")}
+        return {k: v for k, v in os.environ.items() if k != "HOPA_APP_SKILLS"}
 
     def test_resolve_active_skill_transitively_gated_by_flag(self):
         goal = "Run the stopwatch."
@@ -1060,7 +1059,7 @@ class NonGenericFlagGatingTests(unittest.TestCase):
             self.assertIsNone(build()._resolve_active_skill(goal))
 
         enabled = self._flag_clean_env()
-        enabled["HOPA_NON_GENERIC"] = "1"
+        enabled["HOPA_APP_SKILLS"] = "1"
         with mock.patch.dict(os.environ, enabled, clear=True):
             skill = build()._resolve_active_skill(goal)
             self.assertIsNotNone(skill)
@@ -1087,7 +1086,7 @@ class NonGenericFlagGatingTests(unittest.TestCase):
             self.assertEqual(out1, [8.0, p3.NEG, p3.NEG])
 
         enabled = self._flag_clean_env()
-        enabled["HOPA_NON_GENERIC"] = "1"
+        enabled["HOPA_APP_SKILLS"] = "1"
         with mock.patch.dict(os.environ, enabled, clear=True):
             agent = build()
             out1 = agent._timed_rank({"goal": "Create a timer for 5 minutes.", "step": 1, "candidates": cands})
@@ -1129,10 +1128,54 @@ class NonGenericFlagGatingTests(unittest.TestCase):
             self.assertEqual(res[:3], [-16.17, -18.2, -19.0])
 
         enabled = self._flag_clean_env()
-        enabled["HOPA_NON_GENERIC"] = "1"
+        enabled["HOPA_APP_SKILLS"] = "1"
         with mock.patch.dict(os.environ, enabled, clear=True):
             agent = build()
             res = agent._timed_rank({"goal": goal_mk, "step": 5, "candidates": cands})
+            self.assertEqual(res, {"fallback": True, "fallback_reason": "unresolved_action"})
+
+    def test_non_markor_ood_handoff_gated_by_flag(self):
+        # The OOD floor is app-agnostic (task 5.9 dropped the app-name check), so it
+        # must fire for a non-Markor skill (contacts) exactly as it does for Markor.
+        goal_contacts = "Create a new contact for Ada Lovelace with Home phone 555-0100."
+        cands = [
+            {"kind": "node", "ref": "i0"},
+            {"kind": "node", "ref": "i1"},
+            {"kind": "node", "ref": "i2"},
+            {"kind": "scroll", "id": "scroll:up"},
+            {"kind": "scroll", "id": "scroll:down"},
+            {"kind": "scroll", "id": "scroll:left"},
+            {"kind": "scroll", "id": "scroll:right"},
+            {"kind": "back", "id": "back"},
+            {"kind": "home", "id": "home"},
+            {"kind": "open_app", "id": "open_app"},
+            {"kind": "finish", "id": "finish"},
+        ]
+
+        def build():
+            agent = _make_stub_agent(
+                [_Elem(text="Save", rid="com.google.android.contacts:id/menu_save")],
+                goal_contacts,
+                ["S0", "S1"],
+                param_extractor=_FakeParamExtractor({"name": "Ada Lovelace", "phone": "555-0100"}),
+            )
+            agent.dev.foreground = lambda: "com.google.android.contacts"
+            agent.state.last_max_node_score = -16.17
+            agent._rank = lambda req: [-16.17, -18.2, -19.0] + [-19.5] * 8
+            agent.rank_log.append({"form_guard": {"promote": {}}, "skill_v0": {}, "skill_v1": {}})
+            return agent
+
+        with mock.patch.dict(os.environ, self._flag_clean_env(), clear=True):
+            agent = build()
+            res = agent._timed_rank({"goal": goal_contacts, "step": 5, "candidates": cands})
+            self.assertIsInstance(res, list)
+            self.assertEqual(res[:3], [-16.17, -18.2, -19.0])
+
+        enabled = self._flag_clean_env()
+        enabled["HOPA_APP_SKILLS"] = "1"
+        with mock.patch.dict(os.environ, enabled, clear=True):
+            agent = build()
+            res = agent._timed_rank({"goal": goal_contacts, "step": 5, "candidates": cands})
             self.assertEqual(res, {"fallback": True, "fallback_reason": "unresolved_action"})
 
 

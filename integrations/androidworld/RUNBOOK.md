@@ -63,8 +63,7 @@ $env:VULKAN_SDK = "C:\VulkanSDK\1.4.363.0"
 
 # Primary rule layer + MAI-UI-2B fallback configuration
 $env:HOPA_SKILLS_V1 = "1"
-$env:HOPA_NON_GENERIC = "0"          # non-generic/app-specific optimization flag (default 0 = OFF)
-$env:HOPA_APP_SKILLS = "0"           # backward-compatible alias for HOPA_NON_GENERIC (default 0 = OFF)
+$env:HOPA_APP_SKILLS = "0"           # app-specific skill hints flag (default 0 = OFF)
 $env:HOPA_MAI_UI_SERVER = "$REPO\integrations\androidworld\mai_ui_server\build\mai_ui_server.exe"
 $env:HOPA_MAI_UI_LLM_GGUF = "$REPO\integrations\androidworld\build\models\mai-ui-2b\MAI-UI-2B.Q8_0.gguf"
 $env:HOPA_MAI_UI_MMPROJ_GGUF = "$REPO\integrations\androidworld\build\models\mai-ui-2b\MAI-UI-2B.mmproj-Q8_0.gguf"
@@ -220,7 +219,7 @@ $env:HOPA_HOLO_TOP_K = "8"      # a11y top-K compressor for decision prompts; 0 
 > ranks the current a11y nodes by decision relevance and keeps only the top
 > `HOPA_HOLO_TOP_K` (default `8`, `0` disables → full tree). QA/query turns
 > always keep the full tree. Compressed prompts carry the note
-> `UI element coordinates are 0-999; emit tool outputs in 0-1000 (auto-rescaled)`.
+> `UI element coordinates are 0-1000; emit tool outputs in 0-1000.`
 
 > **Shared MAI-UI runtime knobs:** the holo branch seeds `self.mai_config` from
 > `MaiUiConfig.from_env()` before copying the five Holo fields
@@ -245,33 +244,30 @@ methodology.
 ## 6. Batch Runner (`launch_batch.py`)
 
 `launch_batch.py` builds the subprocess environment for `run_batch.py` from
-launch flags. The non-generic optimization is **OFF by default** — a plain
-`--quant` sweep emits `HOPA_APP_SKILLS=0`, `HOPA_NON_GENERIC=0`, and
-`HOPA_VLM_BACKEND=mai_ui`.
+launch flags. App-specific skill hints are **OFF by default** — a plain
+`--quant` sweep emits `HOPA_APP_SKILLS=0` and `HOPA_VLM_BACKEND=mai_ui`.
 
 ### Launch flags
 
 | Flag | Env emitted | Default |
 | --- | --- | --- |
-| `--app-skills` | `HOPA_APP_SKILLS=1`, `HOPA_NON_GENERIC=1` | off (`0`) |
-| `--non-generic` | `HOPA_APP_SKILLS=1`, `HOPA_NON_GENERIC=1` | off (`0`) |
+| `--app-skills` | `HOPA_APP_SKILLS=1` | off (`0`) |
 | `--vlm-backend {mai_ui,holo}` | `HOPA_VLM_BACKEND=<value>` | `mai_ui` |
 | `--holo-openai-url <url>` | `HOPA_HOLO_OPENAI_URL=<url>` (only when `--vlm-backend holo`) | omitted |
 | `--holo-top-k <n>` | `HOPA_HOLO_TOP_K=<n>` (only when `--vlm-backend holo`) | omitted (default `8`) |
 
-- `HOPA_NON_GENERIC` is the primary flag and `HOPA_APP_SKILLS` is a
-  backward-compatible alias; enabling either turns on the app-specific
-  hints/vetos/routing in `aw_agent_mai_fallback.py` (see `app_skills.is_enabled()`).
+- `HOPA_APP_SKILLS` gates the app-specific hints/vetos/routing in
+  `aw_agent_mai_fallback.py` (see `app_skills.is_enabled()`).
 - Reproducing the **v5 benchmark** behavior (app-specific skill cards enabled)
-  requires an explicit `--app-skills` or `--non-generic`; the generic-only
-  default matches a fresh `HOPA_NON_GENERIC=0` environment.
+  requires an explicit `--app-skills`; the generic-only default matches a fresh
+  `HOPA_APP_SKILLS=0` environment.
 
 ```powershell
 # generic-only sweep (default)
 & $py launch_batch.py --quant Q8_0 --dry-run
 
-# reproduce v5 non-generic behavior
-& $py launch_batch.py --quant Q8_0 --non-generic --dry-run
+# reproduce v5 app-specific skill-hint behavior
+& $py launch_batch.py --quant Q8_0 --app-skills --dry-run
 
 # holo fallback backend
 & $py launch_batch.py --quant Q8_0 --vlm-only --vlm-backend holo `

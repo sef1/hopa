@@ -122,7 +122,6 @@ def build_batch_env(
     sticky_vlm: str = "0",
     skills_v1: bool = True,
     app_skills: bool = False,
-    non_generic: bool = False,
     vlm_backend: str = "mai_ui",
     holo_openai_url: Optional[str] = None,
     holo_top_k: Optional[int] = None,
@@ -131,14 +130,13 @@ def build_batch_env(
 ) -> Tuple[Dict[str, str], Dict[str, str]]:
     """Build subprocess env and explicit override dict for run_batch.py."""
     llm_gguf = resolve_quant_gguf(quant, mai_ui_gguf)
-    effective = bool(app_skills or non_generic)
+    effective = bool(app_skills)
     overrides: Dict[str, str] = {
         "NO_PROXY": "127.0.0.1,localhost",
         "no_proxy": "127.0.0.1,localhost",
         "PYTHONUTF8": "1",
         "HOPA_SKILLS_V1": "1" if skills_v1 else "0",
         "HOPA_APP_SKILLS": "1" if effective else "0",
-        "HOPA_NON_GENERIC": "1" if effective else "0",
         "HOPA_VLM_BACKEND": vlm_backend,
         "HOPA_MAI_UI_STICKY_VLM": str(sticky_vlm),
         "HOPA_MAI_UI_SERVER": mai_ui_server,
@@ -267,7 +265,6 @@ def launch_batch(args: argparse.Namespace) -> Dict[str, Any]:
         sticky_vlm=args.sticky_vlm,
         skills_v1=not args.no_skills_v1,
         app_skills=app_skills,
-        non_generic=args.non_generic,
         vlm_backend=args.vlm_backend,
         holo_openai_url=args.holo_openai_url,
         holo_top_k=args.holo_top_k,
@@ -376,8 +373,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--no-a11y-in-vlm", action="store_true")
     ap.add_argument("--no-skills-v1", action="store_true")
     ap.add_argument("--no-app-skills", action="store_true")
-    ap.add_argument("--app-skills", action="store_true", help="enable app-specific (non-generic) skill hints")
-    ap.add_argument("--non-generic", action="store_true", help="enable the non-generic optimization flag (HOPA_NON_GENERIC=1)")
+    ap.add_argument("--app-skills", action="store_true", help="enable app-specific skill hints")
     ap.add_argument(
         "--vlm-backend",
         default="mai_ui",
