@@ -48,18 +48,6 @@ from param_extractor import ParamExtractor, is_value_used
 from runtime_logger import ModelRuntimeLogger, TimedScorer
 
 
-def non_generic_enabled() -> bool:
-    """True when the non-generic/app-specific optimization flag is enabled.
-
-    Mirrors ``app_skills.is_enabled()`` so every app-specific hint/veto/routing
-    branch in this module is controlled by the same flag (``HOPA_NON_GENERIC``,
-    default OFF; ``HOPA_APP_SKILLS`` kept as a backward-compatible alias).
-    """
-    if app_skills is None:
-        return False
-    return bool(app_skills.is_enabled())
-
-
 def apply_holo_config(mai_config: MaiUiConfig, holo_config: HoloConfig) -> None:
     """Copy Holo3.1-4B runtime settings onto an env-seeded ``MaiUiConfig``.
 
@@ -607,7 +595,7 @@ class HopaAWAgentWithMaiFallback(p6.HopaAWAgentP6):
         goal: str = "",
         skill: Any = None,
     ) -> tuple[str, str]:
-        """Build read-only post-type readback, focus, stopwatch, selection, and target hints from `els`."""
+        """Build read-only post-type readback, focus, selection, and target hints from `els`."""
         post_type_feedback = ""
         focus_hints: list[str] = []
         last_act = prior[-1] if (prior and isinstance(prior[-1], dict)) else None
@@ -1329,7 +1317,7 @@ class HopaAWAgentWithMaiFallback(p6.HopaAWAgentP6):
             and not self._skill_v0_owns_flow(req["goal"], v0_dec)
             and not self._slider_owns_flow(req["goal"])
         ):
-            if non_generic_enabled() and (
+            if app_skills.is_enabled() and (
                 step_idx >= 1
                 and skill is not None
                 and generic_guards.goal_requires_vlm_first(
@@ -1340,7 +1328,7 @@ class HopaAWAgentWithMaiFallback(p6.HopaAWAgentP6):
                 return self._return_vlm_fallback("unresolved_action")
             if self._is_prepend_header_on_nonempty_editor(req["goal"]):
                 return self._return_vlm_fallback("unresolved_action")
-            if non_generic_enabled() and (
+            if app_skills.is_enabled() and (
                 skill is not None
                 and not self._form_guard_has_pending_fill(fg)
                 and self._is_in_skill_foreground(skill, req=req)
