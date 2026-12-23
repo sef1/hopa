@@ -16,7 +16,7 @@ suppress_early_commit: false
 ---
 
 ## Card
-Scroll to locate every track recorded on the target date; open each matching track to read its activity type/category (e.g. running, cycling, hiking) before answering.
+Scroll the track list to find a track; open it to view its full details and activity category (e.g. running, cycling, hiking).
 
 ## Pitfalls
-- The track list alone may omit or truncate the activity category; open each track on the target date to verify before answering.
+- The track list may omit or truncate the activity category; open the track to see it in full.
