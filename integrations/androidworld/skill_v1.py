@@ -21,8 +21,6 @@ Not claimed: any of this works on a real app. Not built: delete goals that name 
 """
 import re
 
-import app_skills
-
 NEG = -1e30
 SCROLL_PROMOTE = 5e7     # above checkpoint scores, below open_app 1e8 and all p3 finish tiers
 FINISH_PROMOTE = 5e8     # same as skill_v0.FINISH_PROMOTE_SCORE; below p3 forced finish 1e9
@@ -226,15 +224,13 @@ def scroll_to_find(goal, rows, candidates, scrolls_used, foreground=None, sig_sc
 def _target_in_text(target, text):
     """Exact filename/token-boundary match so prefix variants like `edited_<target>` never match.
 
-    The token-boundary (distractor) guard is an app-specific optimization; when the
-    non-generic flag is OFF it is skipped and a plain substring match is used.
+    The token-boundary (distractor) guard is always on: `foo.mp3` must not match
+    `edited_foo.mp3`, and `foo.txt` must not match `my_foo.txt`.
     """
     tt = _norm(target)
     nt = _norm(text)
     if not tt or not nt:
         return False
-    if not app_skills.is_enabled():
-        return tt in nt
     return bool(re.search(rf"(?<![a-z0-9_.\-]){re.escape(tt)}(?![a-z0-9_.\-])", nt))
 
 

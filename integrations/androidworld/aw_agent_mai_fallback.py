@@ -393,7 +393,6 @@ class HopaAWAgentWithMaiFallback(p6.HopaAWAgentP6):
         r"\b(?:label|type)\s+(?:as|to|is|=|:)?\s*(home|work|main|fax|other)\b|\b(home|work)\s+(?:phone|number)\b",
         re.I,
     )
-    _PLAYLIST_ITEMS_GOAL_RE = re.compile(r"\b(?:songs?|tracks?|add\s+to|following\s+songs?)\b", re.I)
 
     def set_max_steps(self, n: int) -> None:
         super().set_max_steps(n)
@@ -583,44 +582,6 @@ class HopaAWAgentWithMaiFallback(p6.HopaAWAgentP6):
                         selector_texts.append(str(val).strip().lower())
         return " | ".join(selector_texts) if selector_texts else visible_blob
 
-    def _category_chip_location_hint(self, els: Any) -> str:
-        """Return normalized ' around [x, y]' for a visible category chip/row, or ''."""
-        screen = getattr(self.dev, "screen", None) or (1080, 2400)
-        sw = int(screen[0]) if len(screen) >= 2 and screen[0] else 1080
-        sh = int(screen[1]) if len(screen) >= 2 and screen[1] else 2400
-        known_chips = {"food", "income", "housing", "social", "entertainment"}
-        rid_hit: Optional[tuple[int, int, int, int]] = None
-        text_hit: Optional[tuple[int, int, int, int]] = None
-        for e in (els or ()):
-            vis = (e.get("visible", True) is not False) if isinstance(e, dict) else (getattr(e, "is_visible", True) is not False)
-            is_ed = bool(e.get("editable", False)) if isinstance(e, dict) else bool(getattr(e, "is_editable", False))
-            if not vis or is_ed:
-                continue
-            bb = _el_bbox_tuple(e)
-            if bb is None or bb[2] <= bb[0] or bb[3] <= bb[1]:
-                continue
-            rid = (
-                (e.get("resource_id") or e.get("rid") or "")
-                if isinstance(e, dict)
-                else (getattr(e, "resource_id", None) or "")
-            ).lower()
-            if "category" in rid:
-                rid_hit = bb
-                break
-            txt = (
-                (e.get("text") or e.get("description") or e.get("content_description") or "")
-                if isinstance(e, dict)
-                else (getattr(e, "text", None) or getattr(e, "content_description", None) or "")
-            ).strip().lower()
-            if text_hit is None and txt in known_chips:
-                text_hit = bb
-        bb = rid_hit or text_hit
-        if bb is None:
-            return ""
-        nx = max(0, min(999, int(round(((bb[0] + bb[2]) / 2.0) * 999.0 / sw))))
-        ny = max(0, min(999, int(round(((bb[1] + bb[3]) / 2.0) * 999.0 / sh))))
-        return f" around [{nx}, {ny}]"
-
     @staticmethod
     def _visible_text_blob(els: Any) -> str:
         visible_texts: list[str] = []
@@ -691,34 +652,6 @@ class HopaAWAgentWithMaiFallback(p6.HopaAWAgentP6):
                         lbl = hit if isinstance(hit, str) else ((side_lbl or last_act.get("label") or last_tap or "").strip() or "The input field")
                         focus_hints.append(f"'{lbl}' is already focused and empty — emit type(...) now instead of clicking it again.")
 
-        if non_generic_enabled():
-            goal_low = (goal or "").lower()
-            is_clock = (skill is not None and getattr(skill, "name", "") == "clock") or "clock" in (getattr(self, "app", None) or "").lower()
-            if is_clock and "stopwatch" in goal_low and els:
-                has_pause = False
-                has_start = False
-                for e in els:
-                    vis = (e.get("visible", True) is not False) if isinstance(e, dict) else (getattr(e, "is_visible", True) is not False)
-                    if not vis:
-                        continue
-                    txt = (e.get("text") if isinstance(e, dict) else getattr(e, "text", None)) or ""
-                    desc = (e.get("description") or e.get("content_description") if isinstance(e, dict) else getattr(e, "content_description", None)) or ""
-                    tok = str(txt or desc).strip().lower()
-                    if tok == "pause":
-                        has_pause = True
-                    elif tok == "start":
-                        has_start = True
-                if has_pause:
-                    focus_hints.append(
-                        "Stopwatch button currently reads 'Pause', meaning it IS RUNNING right now — "
-                        "emit terminate('success') immediately; DO NOT click Pause."
-                    )
-                elif has_start:
-                    focus_hints.append(
-                        "Stopwatch button currently reads 'Start' (PAUSED) — "
-                        "tap 'Start' once so it changes to 'Pause'."
-                    )
-
         extracted = getattr(self, "_extracted_params", None)
         if extracted and els:
             prior_labels = getattr(self.dev, "prior_labels", None) or {}
@@ -731,21 +664,6 @@ class HopaAWAgentWithMaiFallback(p6.HopaAWAgentP6):
             pending_sel: list[str] = []
             visible_blob = self._visible_text_blob(els)
             label_blob = self._dropdown_label_blob(els, visible_blob)
-            if non_generic_enabled():
-                pending_cats = [
-                    cat for cat in self._extracted_category_values(extracted)
-                    if not is_value_used(cat, tapped_labels) and not is_value_used(cat, typed_used)
-                ]
-                for cat in pending_cats:
-                    if not re.search(rf"\b{re.escape(cat.lower())}\b", visible_blob):
-                        chip_loc = self._category_chip_location_hint(els)
-                        focus_hints.append(
-                            f"Category '{cat}' is NOT selected yet (scrolled off-screen — swipe left "
-                            f"horizontally on the category chip row{chip_loc} to reveal '{cat}', select it, "
-                            f"and only then tap Save)."
-                        )
-                        break
-                    pending_sel.append(cat)
             for lk in ("phone_label", "label", "type"):
                 lv = str(extracted.get(lk) or "").strip()
                 if lv and not re.search(rf"\b{re.escape(lv.lower())}\b", label_blob):
@@ -1052,83 +970,6 @@ class HopaAWAgentWithMaiFallback(p6.HopaAWAgentP6):
             except Exception:
                 pass
 
-    @staticmethod
-    def _parse_hhmm(val: str) -> Optional[tuple[int, int]]:
-        m = re.match(r"^\s*(\d{1,2})(?::(\d{2})|\s*h(?:\s*(\d{2}))?)\s*(am|pm)?\s*$", val or "", re.I)
-        if not m:
-            return None
-        hh = int(m.group(1))
-        mm = int(m.group(2) or m.group(3) or 0)
-        ap = (m.group(4) or "").lower()
-        if ap == "pm" and hh < 12:
-            hh += 12
-        elif ap == "am" and hh == 12:
-            hh = 0
-        if not (0 <= hh <= 23 and 0 <= mm <= 59):
-            return None
-        return (hh, mm)
-
-    @classmethod
-    def _expected_calendar_end_time(cls, slots: dict, goal: str) -> Optional[str]:
-        raw_end = str(slots.get("end_time") or "").strip()
-        if raw_end:
-            parsed = cls._parse_hhmm(raw_end)
-            return f"{parsed[0]:02d}:{parsed[1]:02d}" if parsed else raw_end
-        raw_dur = str(slots.get("duration") or "").strip()
-        if not raw_dur:
-            return None
-        dm = re.match(r"^\s*(\d+(?:\.\d+)?)\s*(h|hr|hrs|hours?|m|min|mins|minutes?)?\s*$", raw_dur, re.I)
-        if not dm:
-            return None
-        num = float(dm.group(1))
-        unit = (dm.group(2) or "m").lower()
-        dur_mins = int(round(num * 60)) if unit.startswith("h") else int(round(num))
-        if dur_mins <= 0:
-            return None
-        start_raw = str(slots.get("start_time") or "").strip()
-        start_hm = cls._parse_hhmm(start_raw) if start_raw else None
-        if start_hm is None:
-            mg = re.search(r"\b(?:at|from)\s+(\d{1,2}(?::\d{2})?(?:\s*(?:am|pm))?|\d{1,2}\s*h(?:\s*\d{2})?)\b", goal or "", re.I)
-            if mg:
-                start_hm = cls._parse_hhmm(mg.group(1))
-        if start_hm is None:
-            return None
-        tot = (start_hm[0] * 60 + start_hm[1] + dur_mins) % (24 * 60)
-        return f"{tot // 60:02d}:{tot % 60:02d}"
-
-    def _is_calendar_end_time_missing(self, goal: str, typed_used: set, skill: Any) -> bool:
-        is_cal = (
-            (skill is not None and getattr(skill, "name", "") == "simple_calendar_pro")
-            or any(w in (goal or "").lower() for w in ("calendar", "event"))
-        )
-        if not is_cal or not self._extracted_params:
-            return False
-        exp_end = self._expected_calendar_end_time(self._extracted_params, goal)
-        if not exp_end:
-            return False
-        hm = self._parse_hhmm(exp_end)
-        variants = {exp_end.lower()}
-        if hm is not None:
-            hh, mm = hm
-            variants.add(f"{hh:02d}:{mm:02d}")
-            variants.add(f"{hh}:{mm:02d}")
-            h12 = 12 if (hh % 12 == 0) else (hh % 12)
-            ap = "am" if hh < 12 else "pm"
-            variants.add(f"{h12}:{mm:02d} {ap}")
-            variants.add(f"{h12}:{mm:02d}{ap}")
-        blobs = [str(u).lower() for u in typed_used if u]
-        prior_labels = getattr(self.dev, "prior_labels", None) or {}
-        blobs.extend(str(v).lower() for v in prior_labels.values() if v)
-        for e in (getattr(self.dev, "els", None) or ()):
-            for attr in ("text", "content_description", "hint_text"):
-                val = getattr(e, attr, None)
-                if val:
-                    blobs.append(str(val).lower())
-        tracker = getattr(self, "tracker", None)
-        if tracker is not None:
-            blobs.extend(str(t).lower() for t in getattr(tracker, "seen", ()))
-        return not any(var in blob for var in variants for blob in blobs)
-
     def _is_prepend_header_on_nonempty_editor(self, goal: str) -> bool:
         if not self._PREPEND_HEADER_GOAL_RE.search(goal or ""):
             return False
@@ -1159,36 +1000,6 @@ class HopaAWAgentWithMaiFallback(p6.HopaAWAgentP6):
         if not fg and req:
             fg = str(req.get("app") or "").split("/")[0].strip().lower()
         return fg in pkgs
-
-    def _is_markor_delete_stalled(self, goal: str, step_idx: int, skill: Any, last_log: dict) -> bool:
-        if step_idx < 3 or skill_v1.goal_verb(goal) != "delete":
-            return False
-        fg = ""
-        fg_fn = getattr(self.dev, "foreground", None)
-        if callable(fg_fn):
-            try:
-                fg = (fg_fn() or "").lower()
-            except Exception:
-                fg = ""
-        is_markor = (
-            "net.gsantner.markor" in fg
-            or (skill is not None and getattr(skill, "name", "") == "markor")
-            or "markor" in (getattr(self, "app", None) or "").lower()
-        )
-        if not is_markor:
-            return False
-        v1_rec = last_log.get("skill_v1") or {}
-        if (v1_rec.get("dialog") or {}).get("active"):
-            return False
-        sigs = getattr(self.dev, "sigs", None) or ()
-        tracker = getattr(self, "tracker", None)
-        if tracker is not None:
-            if sigs and tracker.delete_triggered(sigs[-1]):
-                return False
-            for _s, kind, lab in getattr(tracker, "hist", ()):
-                if kind == "tap" and lab and any(w in lab for w in ("delete", "trash", "remove", "ok", "confirm")):
-                    return False
-        return True
 
     def _prepare_param_slots(self, req: dict) -> None:
         from aw_policy_p3 import COMMIT
@@ -1324,12 +1135,8 @@ class HopaAWAgentWithMaiFallback(p6.HopaAWAgentP6):
                     self.allow_commit = False
                 prior_labels = getattr(self.dev, "prior_labels", None) or {}
                 tapped_labels = [str(v).strip() for v in prior_labels.values() if v]
-                tapped_low = [v.lower() for v in tapped_labels]
                 last_tap_low = (getattr(self.dev, "last_tap", None) or "").strip().lower()
                 multi_cnt = getattr(self.param_extractor, "_multi_item_count", 0) or 0
-                if non_generic_enabled() and last_tap_low == "create" and not any("add to playlist" in lb for lb in tapped_low):
-                    if multi_cnt >= 2 or self._PLAYLIST_ITEMS_GOAL_RE.search(goal or ""):
-                        self.allow_commit = False
                 if getattr(skill, "multi_item", False) and multi_cnt >= 2:
                     save_idxs = {
                         idx for idx, lbl in prior_labels.items()
@@ -1349,8 +1156,6 @@ class HopaAWAgentWithMaiFallback(p6.HopaAWAgentP6):
                     for c in cats
                 ):
                     self.allow_commit = False
-            if non_generic_enabled() and self._is_calendar_end_time_missing(goal, typed_used, skill):
-                self.allow_commit = False
             if self._is_prepend_header_on_nonempty_editor(goal) and (not typed_any or pending):
                 self.allow_commit = False
 
@@ -1533,13 +1338,10 @@ class HopaAWAgentWithMaiFallback(p6.HopaAWAgentP6):
                 and self._is_in_skill_foreground(skill, req=req)
             ):
                 return self._return_vlm_fallback("unresolved_action")
-            if non_generic_enabled() and self._is_markor_delete_stalled(req["goal"], step_idx, skill, last_log):
-                return self._return_vlm_fallback("unresolved_action")
             if self._is_prepend_header_on_nonempty_editor(req["goal"]):
                 return self._return_vlm_fallback("unresolved_action")
             if non_generic_enabled() and (
                 skill is not None
-                and skill.name == "markor"
                 and not self._form_guard_has_pending_fill(fg)
                 and self._is_in_skill_foreground(skill, req=req)
                 and getattr(self.state, "last_max_node_score", None) is not None

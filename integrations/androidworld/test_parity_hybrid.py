@@ -748,9 +748,10 @@ class HarnessSkillUpgradesTests(unittest.TestCase):
 
 class Phase1AppSkillHybridHooksTests(unittest.TestCase):
     def setUp(self):
-        # These tests exercise app-specific hint/veto/routing branches, which are now
-        # gated on the non-generic flag (default OFF). Enable it so they keep testing
-        # the flag-ON behavior; NonGenericFlagGatingTests covers the OFF path.
+        # These tests exercise app-specific routing branches (skill card, vlm_first,
+        # OOD handoff), which are gated on the non-generic flag (default OFF). Enable
+        # it so they keep testing the flag-ON behavior; NonGenericFlagGatingTests
+        # covers the OFF path.
         self._orig_env = {
             k: os.environ.get(k) for k in ("HOPA_NON_GENERIC", "HOPA_APP_SKILLS")
         }
@@ -782,10 +783,10 @@ class Phase1AppSkillHybridHooksTests(unittest.TestCase):
             msgs_off = agent.vlm_client.calls[-1]["messages"]
             self.assertNotIn("App guide (", msgs_off[-1]["content"])
 
-    def test_vlm_first_clock_and_markor_delete_routing(self):
+    def test_vlm_first_clock_routing(self):
         cands = [{"kind": "node", "ref": "i0"}, {"kind": "open_app", "id": "open_app"}, {"kind": "finish", "id": "finish"}]
 
-        # 1. Clock (vlm_first=True): step 0 stays on open_app; step 1 routes to VLM.
+        # Clock (vlm_first=True): step 0 stays on open_app; step 1 routes to VLM.
         def rank_clock(req):
             a = agent_clk
             a.state.coverage.append({"step": req["step"]})
@@ -800,20 +801,6 @@ class Phase1AppSkillHybridHooksTests(unittest.TestCase):
             self.assertEqual(out0[1], 1e8)
             out1 = agent_clk._timed_rank({"goal": "Create a timer for 5 minutes.", "step": 1, "candidates": cands})
             self.assertEqual(out1, {"fallback": True, "fallback_reason": "unresolved_action"})
-
-        # 2. Markor delete stalled at step >= 3 without dialog/delete tap -> routes to VLM.
-        def rank_mk(req):
-            agent_mk.state.coverage.append({"step": req["step"]})
-            agent_mk.rank_log.append({"step": req["step"], "skill_v0": {}, "form_guard": {}, "skill_v1": {"dialog": {"active": False}}})
-            return [6.0, p3.NEG, p3.NEG]
-
-        agent_mk = _make_stub_agent([_Elem(text="foo.md")], "Delete the note named foo.md in Markor", ["S1"], rank_fn=rank_mk)
-        agent_mk.app = "markor"
-        agent_mk.dev.foreground = lambda: "net.gsantner.markor"
-        self.assertEqual(
-            agent_mk._timed_rank({"goal": "Delete the note named foo.md in Markor", "step": 3, "candidates": cands}),
-            {"fallback": True, "fallback_reason": "unresolved_action"},
-        )
 
     def test_sticky_vlm_ignores_search_and_picker_editables(self):
         goal = "Delete the event 'Team Sync' in Simple Calendar Pro"
@@ -835,7 +822,7 @@ class Phase1AppSkillHybridHooksTests(unittest.TestCase):
             agent._vlm_decide({"goal": goal, "step": 3, "reason": "low_confidence"})
             self.assertTrue(agent._vlm_sticky)
 
-    def test_prepare_param_slots_guards_multi_item_category_playlist_and_calendar_end_time(self):
+    def test_prepare_param_slots_guards_multi_item_category(self):
         cands = [{"kind": "node", "ref": "i0"}, {"kind": "finish", "id": "finish"}]
 
         # 1. ExpenseAddMultiple: multi-item array not all typed -> allow_commit=False on SAVE.
@@ -885,42 +872,6 @@ class Phase1AppSkillHybridHooksTests(unittest.TestCase):
         agent_single._prepare_param_slots({"goal": single_goal, "step": 4, "candidates": cands})
         self.assertTrue(agent_single.allow_commit)
 
-        # 3. RetroCreatePlaylist: "Create" tapped before adding songs -> allow_commit=False.
-        retro_goal = "Create a playlist named Chill Mix and add songs Song A, Song B, Song C in Retro Music."
-        agent_retro = _make_stub_agent(
-            [],
-            retro_goal,
-            ["S1", "S2"],
-            prior=[{"action_type": "input_text", "text": "Chill Mix"}, {"action_type": "click", "x": 700, "y": 1300}],
-            last_tap="Create",
-            param_extractor=_FakeParamExtractor({"name": "Chill Mix"}),
-        )
-        agent_retro.app = "retro music"
-        agent_retro.dev.foreground = lambda: "code.name.monkey.retromusic"
-        agent_retro.dev.prior_labels = {1: "Create"}
-        agent_retro.used = {"Chill Mix"}
-        agent_retro._prepare_param_slots({"goal": retro_goal, "step": 5, "candidates": cands})
-        self.assertFalse(agent_retro.allow_commit)
-
-        # 4. SimpleCalendarAddOneEvent: end_time (14:00) not reflected -> allow_commit=False; reflected -> True.
-        cal_goal = "Create a calendar event Team Sync at 13:00 lasting 60 mins."
-        agent_cal = _make_stub_agent(
-            [_Elem(text="13:00"), _Elem(text="13:30")],
-            cal_goal,
-            ["S1", "S2"],
-            prior=[{"action_type": "input_text", "text": "Team Sync"}, {"action_type": "click", "x": 900, "y": 120}],
-            last_tap="Save",
-            param_extractor=_FakeParamExtractor({"title": "Team Sync", "start_time": "13:00", "duration": "60 mins"}),
-        )
-        agent_cal.app = "simple calendar pro"
-        agent_cal.dev.foreground = lambda: "com.simplemobiletools.calendar.pro"
-        agent_cal.used = {"Team Sync"}
-        agent_cal._prepare_param_slots({"goal": cal_goal, "step": 6, "candidates": cands})
-        self.assertFalse(agent_cal.allow_commit)
-        agent_cal.dev.els = [_Elem(text="13:00"), _Elem(text="14:00")]
-        agent_cal._prepare_param_slots({"goal": cal_goal, "step": 6, "candidates": cands})
-        self.assertTrue(agent_cal.allow_commit)
-
     def test_markor_add_note_header_routes_to_vlm_and_negative_commit_checks_phone_label(self):
         cands = [{"kind": "node", "ref": "i0"}, {"kind": "finish", "id": "finish"}]
 
@@ -965,7 +916,7 @@ class Phase1AppSkillHybridHooksTests(unittest.TestCase):
         agent_c.dev.els = [fn, ln, ph, _Elem(text="Work", editable=False)]
         self.assertTrue(agent_c._is_negative_commit_draft_satisfied(goal_c, {}))
 
-    def test_round2_category_name_multi_save_clock_stopwatch_contacts_and_files_hints(self):
+    def test_round2_category_name_multi_save_contacts_and_files_hints(self):
         import form_guard
         cands = [{"kind": "node", "ref": "i0"}, {"kind": "finish", "id": "finish"}]
 
@@ -985,17 +936,6 @@ class Phase1AppSkillHybridHooksTests(unittest.TestCase):
         agent_s.used = {"Coffee", "12.50"}
         agent_s._prepare_param_slots({"goal": goal_single, "step": 4, "candidates": cands})
         self.assertFalse(agent_s.allow_commit)
-
-        # VLM on form screen sees strong Category NOT-selected hint + chip coords when "Health Care" is off-screen.
-        agent_s.dev.els = [
-            _Elem(text="Coffee", hint="Name", editable=True),
-            _Elem(text="Food", rid="com.arduia.expense:id/cd_category", bbox=(450, 750, 630, 850)),
-            _Elem(text="SAVE"),
-        ]
-        agent_s._vlm_decide({"goal": goal_single, "step": 4, "reason": "unresolved_action", "screen_hash": "H1"})
-        vlm_prompt = agent_s.vlm_client.calls[-1]["messages"][-1]["content"]
-        self.assertIn("Category 'Health Care' is NOT selected yet", vlm_prompt)
-        self.assertIn("swipe left horizontally on the category chip row around [500, 333]", vlm_prompt)
 
         agent_s.dev.els = [_Elem(text="Coffee", editable=False)]
         agent_s.dev.prior_labels = {2: "Health Care", 3: "SAVE"}
@@ -1031,20 +971,7 @@ class Phase1AppSkillHybridHooksTests(unittest.TestCase):
         agent_m._prepare_param_slots({"goal": goal_multi, "step": 8, "candidates": cands})
         self.assertTrue(agent_m.allow_commit)
 
-        # 3. Clock Stopwatch focus_hint: Pause (running) vs Start (paused).
-        goal_sw = "Run the stopwatch."
-        agent_sw = _make_stub_agent([_Elem(text="Pause", bbox=[400, 1800, 680, 2000])], goal_sw, ["S0", "S1"])
-        agent_sw.dev.foreground = lambda: "com.google.android.deskclock"
-        agent_sw._vlm_decide({"goal": goal_sw, "step": 2, "reason": "unresolved_action", "screen_hash": "H_SW1"})
-        sw_msg_running = agent_sw.vlm_client.calls[-1]["messages"][-1]["content"]
-        self.assertIn("Stopwatch button currently reads 'Pause', meaning it IS RUNNING right now", sw_msg_running)
-
-        agent_sw.dev.els = [_Elem(text="Start", bbox=[400, 1800, 680, 2000])]
-        agent_sw._vlm_decide({"goal": goal_sw, "step": 3, "reason": "unresolved_action", "screen_hash": "H_SW2"})
-        sw_msg_paused = agent_sw.vlm_client.calls[-1]["messages"][-1]["content"]
-        self.assertIn("Stopwatch button currently reads 'Start' (PAUSED)", sw_msg_paused)
-
-        # 4. Contacts dropdown field excluded from sticky check + Pending selection hint for Work.
+        # 3. Contacts dropdown field excluded from sticky check + Pending selection hint for Work.
         goal_c = "Create a new contact for Hugo Pereira. Work phone +13920741751. Do NOT hit save."
         dropdown = _Elem(
             text="Mobile",
@@ -1058,7 +985,7 @@ class Phase1AppSkillHybridHooksTests(unittest.TestCase):
         agent_dd._vlm_decide({"goal": goal_c, "step": 3, "reason": "low_confidence", "screen_hash": "H_DD"})
         self.assertIn("Pending selection: tap/select 'Work'", agent_dd.vlm_client.calls[-1]["messages"][-1]["content"])
 
-        # 5. FilesDeleteFile prefix disambiguation hint when both exact & edited_<target> appear.
+        # 4. FilesDeleteFile prefix disambiguation hint when both exact & edited_<target> appear.
         goal_del = "Delete the file q2a8_fancy_banana.mp3 from Files"
         agent_del = _make_stub_agent(
             [
@@ -1115,7 +1042,7 @@ class Phase1AppSkillHybridHooksTests(unittest.TestCase):
 
 
 class NonGenericFlagGatingTests(unittest.TestCase):
-    """HOPA_NON_GENERIC (default OFF) gates the app-specific hint/veto/routing branches."""
+    """HOPA_NON_GENERIC (default OFF) gates the app-specific routing branches (skill resolution, vlm_first, OOD handoff)."""
 
     @staticmethod
     def _flag_clean_env():
@@ -1138,118 +1065,6 @@ class NonGenericFlagGatingTests(unittest.TestCase):
             skill = build()._resolve_active_skill(goal)
             self.assertIsNotNone(skill)
             self.assertEqual(skill.name, "clock")
-
-    def test_clock_stopwatch_hint_gated_by_flag(self):
-        goal = "Run the stopwatch."
-        pause_btn = _Elem(text="Pause", bbox=[400, 1800, 680, 2000])
-
-        def build():
-            agent = _make_stub_agent([pause_btn], goal, ["S0", "S1"])
-            agent.dev.foreground = lambda: "com.google.android.deskclock"
-            return agent
-
-        with mock.patch.dict(os.environ, self._flag_clean_env(), clear=True):
-            agent = build()
-            agent._vlm_decide({"goal": goal, "step": 2, "reason": "unresolved_action", "screen_hash": "H1"})
-            content = agent.vlm_client.calls[-1]["messages"][-1]["content"]
-            self.assertNotIn("Stopwatch button currently reads", content)
-
-        enabled = self._flag_clean_env()
-        enabled["HOPA_NON_GENERIC"] = "1"
-        with mock.patch.dict(os.environ, enabled, clear=True):
-            agent = build()
-            agent._vlm_decide({"goal": goal, "step": 2, "reason": "unresolved_action", "screen_hash": "H2"})
-            content = agent.vlm_client.calls[-1]["messages"][-1]["content"]
-            self.assertIn("Stopwatch button currently reads 'Pause', meaning it IS RUNNING right now", content)
-
-    def test_pro_expense_category_chip_hint_gated_by_flag(self):
-        goal = "Add an expense Coffee for $12.50 under Health Care in Pro Expense."
-
-        def build():
-            agent = _make_stub_agent(
-                [_Elem(text="Coffee", hint="Name", editable=True), _Elem(text="SAVE")],
-                goal,
-                ["S1", "S2"],
-            )
-            agent.app = "pro expense"
-            agent.dev.foreground = lambda: "com.arduia.expense"
-            agent._extracted_params = {"category_name": "Health Care"}
-            return agent
-
-        with mock.patch.dict(os.environ, self._flag_clean_env(), clear=True):
-            agent = build()
-            agent._vlm_decide({"goal": goal, "step": 4, "reason": "unresolved_action", "screen_hash": "H1"})
-            content = agent.vlm_client.calls[-1]["messages"][-1]["content"]
-            self.assertNotIn("Category 'Health Care' is NOT selected yet", content)
-
-        enabled = self._flag_clean_env()
-        enabled["HOPA_NON_GENERIC"] = "1"
-        with mock.patch.dict(os.environ, enabled, clear=True):
-            agent = build()
-            agent._vlm_decide({"goal": goal, "step": 4, "reason": "unresolved_action", "screen_hash": "H2"})
-            content = agent.vlm_client.calls[-1]["messages"][-1]["content"]
-            self.assertIn("Category 'Health Care' is NOT selected yet", content)
-
-    def test_playlist_create_veto_gated_by_flag(self):
-        cands = [{"kind": "node", "ref": "i0"}, {"kind": "finish", "id": "finish"}]
-        retro_goal = "Create a playlist named Chill Mix and add songs Song A, Song B, Song C in Retro Music."
-
-        def build():
-            agent = _make_stub_agent(
-                [],
-                retro_goal,
-                ["S1", "S2"],
-                prior=[{"action_type": "input_text", "text": "Chill Mix"}, {"action_type": "click", "x": 700, "y": 1300}],
-                last_tap="Create",
-                param_extractor=_FakeParamExtractor({"name": "Chill Mix"}),
-            )
-            agent.app = "retro music"
-            agent.dev.foreground = lambda: "code.name.monkey.retromusic"
-            agent.dev.prior_labels = {1: "Create"}
-            agent.used = {"Chill Mix"}
-            return agent
-
-        with mock.patch.dict(os.environ, self._flag_clean_env(), clear=True):
-            agent = build()
-            agent._prepare_param_slots({"goal": retro_goal, "step": 5, "candidates": cands})
-            self.assertTrue(agent.allow_commit)
-
-        enabled = self._flag_clean_env()
-        enabled["HOPA_NON_GENERIC"] = "1"
-        with mock.patch.dict(os.environ, enabled, clear=True):
-            agent = build()
-            agent._prepare_param_slots({"goal": retro_goal, "step": 5, "candidates": cands})
-            self.assertFalse(agent.allow_commit)
-
-    def test_calendar_end_time_guard_gated_by_flag(self):
-        cands = [{"kind": "node", "ref": "i0"}, {"kind": "finish", "id": "finish"}]
-        cal_goal = "Create a calendar event Team Sync at 13:00 lasting 60 mins."
-
-        def build():
-            agent = _make_stub_agent(
-                [_Elem(text="13:00"), _Elem(text="13:30")],
-                cal_goal,
-                ["S1", "S2"],
-                prior=[{"action_type": "input_text", "text": "Team Sync"}, {"action_type": "click", "x": 900, "y": 120}],
-                last_tap="Save",
-                param_extractor=_FakeParamExtractor({"title": "Team Sync", "start_time": "13:00", "duration": "60 mins"}),
-            )
-            agent.app = "simple calendar pro"
-            agent.dev.foreground = lambda: "com.simplemobiletools.calendar.pro"
-            agent.used = {"Team Sync"}
-            return agent
-
-        with mock.patch.dict(os.environ, self._flag_clean_env(), clear=True):
-            agent = build()
-            agent._prepare_param_slots({"goal": cal_goal, "step": 6, "candidates": cands})
-            self.assertTrue(agent.allow_commit)
-
-        enabled = self._flag_clean_env()
-        enabled["HOPA_NON_GENERIC"] = "1"
-        with mock.patch.dict(os.environ, enabled, clear=True):
-            agent = build()
-            agent._prepare_param_slots({"goal": cal_goal, "step": 6, "candidates": cands})
-            self.assertFalse(agent.allow_commit)
 
     def test_vlm_first_routing_gated_by_flag(self):
         cands = [{"kind": "node", "ref": "i0"}, {"kind": "open_app", "id": "open_app"}, {"kind": "finish", "id": "finish"}]
@@ -1277,44 +1092,6 @@ class NonGenericFlagGatingTests(unittest.TestCase):
             agent = build()
             out1 = agent._timed_rank({"goal": "Create a timer for 5 minutes.", "step": 1, "candidates": cands})
             self.assertEqual(out1, {"fallback": True, "fallback_reason": "unresolved_action"})
-
-    def test_markor_delete_stalled_gated_by_flag(self):
-        cands = [{"kind": "node", "ref": "i0"}, {"kind": "open_app", "id": "open_app"}, {"kind": "finish", "id": "finish"}]
-        goal = "Delete the note named foo.md in Markor"
-
-        def build():
-            def rank(req):
-                a = agent
-                a.state.coverage.append({"step": req["step"]})
-                a.rank_log.append({"step": req["step"], "skill_v0": {}, "form_guard": {}, "skill_v1": {"dialog": {"active": False}}})
-                return [6.0, p3.NEG, p3.NEG]
-
-            agent = _make_stub_agent([_Elem(text="foo.md")], goal, ["S1"], rank_fn=rank)
-            agent.app = "markor"
-            # Leave dev.foreground at the stub default ("com.example.app") so
-            # _is_in_skill_foreground(skill) is False: the vlm_first intent branch
-            # (L1452) returns the same {"fallback": "unresolved_action"} dict and
-            # would otherwise fire first and mask the delete-stalled branch. Markor
-            # is still resolved via agent.app / skill.name, so the delete-stalled
-            # branch (L1461) is what genuinely fires in the ON case.
-            return agent
-
-        with mock.patch.dict(os.environ, self._flag_clean_env(), clear=True):
-            agent = build()
-            out = agent._timed_rank({"goal": goal, "step": 3, "candidates": cands})
-            self.assertEqual(out, [6.0, p3.NEG, p3.NEG])
-
-        enabled = self._flag_clean_env()
-        enabled["HOPA_NON_GENERIC"] = "1"
-        with mock.patch.dict(os.environ, enabled, clear=True):
-            agent = build()
-            with mock.patch.object(
-                agent, "_is_markor_delete_stalled", wraps=agent._is_markor_delete_stalled
-            ) as stalled_spy:
-                out = agent._timed_rank({"goal": goal, "step": 3, "candidates": cands})
-            self.assertEqual(out, {"fallback": True, "fallback_reason": "unresolved_action"})
-            self.assertTrue(stalled_spy.called, "_is_markor_delete_stalled must be reached")
-            self.assertTrue(stalled_spy.return_value, "delete-stalled branch must fire")
 
     def test_markor_ood_handoff_gated_by_flag(self):
         goal_mk = "Create a new note in Markor named a.md with text: hello"
