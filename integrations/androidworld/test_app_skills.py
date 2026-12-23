@@ -218,7 +218,7 @@ class AppSkillsCatalogTests(unittest.TestCase):
         skill = app_skills.resolve_skill(foreground_pkg="com.google.android.deskclock")
         formatted = app_skills.format_skill_card(skill)
         self.assertTrue(formatted.startswith("App guide (clock): "))
-        self.assertIn("Stopwatch:", formatted)
+        self.assertIn("Stopwatch center button toggles Start/Pause", formatted)
         self.assertEqual(app_skills.format_skill_card(None), "")
         self.assertEqual(app_skills.format_skill_card(app_skills.AppSkill(name="empty")), "")
 
