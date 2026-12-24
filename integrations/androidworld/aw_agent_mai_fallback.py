@@ -45,7 +45,7 @@ from mai_ui_fallback import (
     format_prior_actions,
     select_type_target_ref,
 )
-from param_extractor import ParamExtractor, _REL_DATE_RE, is_value_used
+from param_extractor import ParamExtractor, _REL_DATE_RE, _WEEKDAY_MAP, is_value_used
 from runtime_logger import ModelRuntimeLogger, TimedScorer
 
 
@@ -137,10 +137,10 @@ def _read_device_date(env: Any) -> dict[str, str]:
     try:
         from android_world.env import adb_utils  # type: ignore
 
-        resp = adb_utils.issue_generic_request(["shell", "date", "+%Y-%m-%d %A"], ctrl)
+        resp = adb_utils.issue_generic_request(["shell", "date", "+%Y-%m-%d_%A"], ctrl)
         raw = getattr(getattr(resp, "generic", None), "output", b"")
         text = raw.decode("utf-8", errors="ignore").strip() if isinstance(raw, (bytes, bytearray)) else str(raw).strip()
-        m = re.search(r"(\d{4}-\d{2}-\d{2})\s+([A-Za-z]+)", text)
+        m = re.search(r"(\d{4}-\d{2}-\d{2})_([A-Za-z]+)", text)
         if m:
             return {"current_date": m.group(1), "current_weekday": m.group(2)}
     except Exception:
@@ -694,6 +694,44 @@ class HopaAWAgentWithMaiFallback(p6.HopaAWAgentP6):
                     visible_texts.append(str(val).strip().lower())
         return " | ".join(visible_texts)
 
+    def _date_context_hint(self, goal: str) -> str:
+        """Return device 'Today: YYYY-MM-DD (Weekday).' plus resolved relative target date when applicable."""
+        import datetime as _dt
+
+        hints = self._ensure_device_date_hints(goal)
+        cur = hints.get("current_date") or ""
+        if not cur:
+            return ""
+        wk = hints.get("current_weekday") or ""
+        msg = f"Today: {cur} ({wk})." if wk else f"Today: {cur}."
+        try:
+            ref = _dt.date.fromisoformat(cur)
+        except ValueError:
+            return msg
+        g_low = (goal or "").lower()
+        target: Optional[_dt.date] = None
+        if re.search(r"\b(?:two|2)\s+weeks\b", g_low):
+            target = ref + _dt.timedelta(days=14)
+        elif re.search(r"\btomorrow\b", g_low):
+            target = ref + _dt.timedelta(days=1)
+        elif re.search(r"\byesterday\b", g_low):
+            target = ref - _dt.timedelta(days=1)
+        elif re.search(r"\btoday\b", g_low):
+            target = ref
+        else:
+            for wname, widx in _WEEKDAY_MAP.items():
+                if re.search(rf"\bthis\s+{wname}\b", g_low):
+                    delta = (widx - ref.weekday()) % 7
+                    target = ref + _dt.timedelta(days=delta)
+                    break
+                if re.search(rf"\bnext\s+{wname}\b", g_low):
+                    delta = ((widx - ref.weekday()) % 7) or 7
+                    target = ref + _dt.timedelta(days=delta + (7 if delta < 7 else 0))
+                    break
+        if target is not None:
+            msg += f" Target date: {target.isoformat()} ({target.strftime('%A')})."
+        return msg
+
     def _build_vlm_turn_feedback(
         self,
         els: Any,
@@ -705,6 +743,9 @@ class HopaAWAgentWithMaiFallback(p6.HopaAWAgentP6):
         """Build read-only post-type readback, focus, selection, and target hints from `els`."""
         post_type_feedback = ""
         focus_hints: list[str] = []
+        date_ctx = self._date_context_hint(goal)
+        if date_ctx:
+            focus_hints.append(date_ctx)
         last_act = prior[-1] if (prior and isinstance(prior[-1], dict)) else None
         last_kind = str(last_act.get("action_type") or last_act.get("action") or "") if last_act else ""
 

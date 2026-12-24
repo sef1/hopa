@@ -1041,6 +1041,17 @@ class Phase1AppSkillHybridHooksTests(unittest.TestCase):
             agent_nodate = _make_stub_agent([], "Add coffee expense", ["S0"])
             self.assertEqual(agent_nodate._ensure_device_date_hints("Add coffee expense"), {})
             self.assertEqual(m_rd.call_count, 1)
+            # _date_context_hint surfaces Today + exact Target date for VLM prompts.
+            agent_2w = _make_stub_agent([], "Create a meeting in two weeks", ["S0"])
+            self.assertEqual(
+                agent_2w._date_context_hint("Create a meeting in two weeks"),
+                "Today: 2023-10-15 (Sunday). Target date: 2023-10-29 (Sunday).",
+            )
+            agent_thu = _make_stub_agent([], "Create event this Thursday at 5h", ["S0"])
+            self.assertEqual(
+                agent_thu._date_context_hint("Create event this Thursday at 5h"),
+                "Today: 2023-10-15 (Sunday). Target date: 2023-10-19 (Thursday).",
+            )
 
         # 3e. Derived end_time hint when start_time + duration != visible end time, and no scroll hint inside picker.
         form_els = [
