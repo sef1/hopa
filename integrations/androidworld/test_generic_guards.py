@@ -145,6 +145,24 @@ class GenericGuardsTests(unittest.TestCase):
         sc_hint = gg.scrollable_unfilled_hint(scroll_els, ["1 cup lettuce"], [scroll_els[1]])
         self.assertIn("below the fold", sc_hint)
 
+        # Wide shallow horizontal strip: emits horizontal hint, does NOT trigger vertical "below the fold".
+        h_els = [
+            _El(cls="androidx.recyclerview.widget.RecyclerView", scrollable=True, bbox=[0, 1000, 1080, 1240]),
+            _El(text="Filled", editable=True, bbox=[50, 300, 900, 400]),
+        ]
+        h_hint = gg.horizontal_scrollable_hint(h_els, screen=(1080, 2400))
+        self.assertIn("Horizontal scrollable row at y=466", h_hint)
+        self.assertIn("swipe left along y=466", h_hint)
+        self.assertEqual(gg.scrollable_unfilled_hint(h_els, ["Health Care"], [h_els[1]], screen=(1080, 2400)), "")
+        # Full-screen vertical ScrollView is never treated as a horizontal row.
+        self.assertEqual(gg.horizontal_scrollable_hint(scroll_els, screen=(1080, 2400)), "")
+        # Explicit HorizontalScrollView wins over a wide-shallow scrollable band.
+        both_h = [
+            _El(cls="androidx.recyclerview.widget.RecyclerView", scrollable=True, bbox=[0, 800, 1080, 1000]),
+            _El(cls="android.widget.HorizontalScrollView", scrollable=True, bbox=[40, 1200, 1040, 1360]),
+        ]
+        self.assertIn("Horizontal scrollable row at y=533", gg.horizontal_scrollable_hint(both_h, screen=(1080, 2400)))
+
     def test_multi_item_queue_advances_cleanly(self):
         q = gg.MultiItemQueue.from_raw_lists(
             {"name": ["Coffee", "Lunch"], "amount": ["5.00", "12.50"], "category": ["Food", "Others"]}

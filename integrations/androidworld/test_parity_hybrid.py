@@ -985,6 +985,50 @@ class Phase1AppSkillHybridHooksTests(unittest.TestCase):
         agent_dd._vlm_decide({"goal": goal_c, "step": 3, "reason": "low_confidence", "screen_hash": "H_DD"})
         self.assertIn("Pending selection: tap/select 'Work'", agent_dd.vlm_client.calls[-1]["messages"][-1]["content"])
 
+        # 3b. Off-screen category slot emits pending-selection + horizontal scroll row hint (not "below the fold").
+        h_strip = _Elem(
+            cls="androidx.recyclerview.widget.RecyclerView",
+            bbox=[0, 1200, 1080, 1440],
+        )
+        h_strip.is_scrollable = True
+        filled_edt = _Elem(text="Therapy Sessions", editable=True, bbox=[50, 300, 900, 400])
+        agent_cat = _make_stub_agent([filled_edt, h_strip], "Add expense category Health Care", ["S0", "S1"])
+        agent_cat._extracted_params = {"name": "Therapy Sessions", "category": "Health Care"}
+        agent_cat.used = {"Therapy Sessions"}
+        _ptf, hint_cat = agent_cat._build_vlm_turn_feedback(
+            agent_cat.dev.els, agent_cat.dev.prior, agent_cat.dev.last_tap, goal="Add expense category Health Care"
+        )
+        self.assertIn("Pending selection: 'Health Care' is not currently visible", hint_cat)
+        self.assertIn("Horizontal scrollable row at y=549", hint_cat)
+        self.assertNotIn("below the fold", hint_cat)
+        # Once tapped, both category and horizontal hints clear.
+        agent_cat.dev.prior_labels = {0: "Health Care"}
+        _ptf2, hint_cat2 = agent_cat._build_vlm_turn_feedback(
+            agent_cat.dev.els, agent_cat.dev.prior, agent_cat.dev.last_tap, goal="Add expense category Health Care"
+        )
+        self.assertNotIn("Health Care", hint_cat2)
+        self.assertNotIn("Horizontal scrollable row", hint_cat2)
+        # When visible on screen, emits direct tap/select hint without horizontal scroll hint.
+        chip_vis = _Elem(text="Health Care", bbox=[200, 1220, 420, 1340])
+        agent_cat_vis = _make_stub_agent([filled_edt, h_strip, chip_vis], "Add expense category Health Care", ["S0", "S1"])
+        agent_cat_vis._extracted_params = {"name": "Therapy Sessions", "category": "Health Care"}
+        _ptf3, hint_cat3 = agent_cat_vis._build_vlm_turn_feedback(
+            agent_cat_vis.dev.els,
+            agent_cat_vis.dev.prior,
+            agent_cat_vis.dev.last_tap,
+            goal="Add expense category Health Care",
+        )
+        self.assertIn("Pending selection: tap/select 'Health Care'", hint_cat3)
+        self.assertNotIn("Horizontal scrollable row", hint_cat3)
+
+        # 3c. Repeated non-numeric tap helper escalates before AgentLoop aborts.
+        fn_rep = amf._is_repeated_noop_tap
+        self.assertTrue(fn_rep([("click", "housing"), ("click", "housing")], ["S5", "S6", "S6"]))
+        self.assertFalse(fn_rep([("click", "housing"), ("click", "housing")], ["S5", "S6"]))
+        self.assertTrue(fn_rep([("click", "housing")] * 3, ["S1", "S2", "S3"]))
+        self.assertFalse(fn_rep([("click", "1")] * 3, ["S1", "S1", "S1"]))
+        self.assertFalse(fn_rep([("click", "a"), ("click", "b")], ["S1", "S1"]))
+
         # 4. FilesDeleteFile prefix disambiguation hint when both exact & edited_<target> appear.
         goal_del = "Delete the file q2a8_fancy_banana.mp3 from Files"
         agent_del = _make_stub_agent(

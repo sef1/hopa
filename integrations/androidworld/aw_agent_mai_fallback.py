@@ -86,6 +86,30 @@ def _is_ping_pong_taps(tap_trace: Any) -> bool:
     return labels[0] == labels[2] and labels[1] == labels[3] and labels[0] != labels[1]
 
 
+def _is_repeated_noop_tap(tap_trace: Any, sigs: Any) -> bool:
+    """True when the same non-numeric control is tapped repeatedly without progress."""
+    if not tap_trace:
+        return False
+    if len(tap_trace) >= 2:
+        t2 = tap_trace[-2:]
+        if (
+            all(kind in _TAP_ACTION_TYPES and lbl and not lbl.isdigit() for kind, lbl in t2)
+            and t2[0][1] == t2[1][1]
+            and bool(sigs)
+            and len(sigs) >= 2
+            and sigs[-1] == sigs[-2]
+        ):
+            return True
+    if len(tap_trace) >= 3:
+        t3 = tap_trace[-3:]
+        if (
+            all(kind in _TAP_ACTION_TYPES and lbl and not lbl.isdigit() for kind, lbl in t3)
+            and t3[0][1] == t3[1][1] == t3[2][1]
+        ):
+            return True
+    return False
+
+
 def _read_device_clipboard(env: Any) -> str:
     """Safely read device clipboard via `adb_utils` without crashing when unavailable."""
     ctrl = getattr(env, "controller", None)
@@ -641,6 +665,10 @@ class HopaAWAgentWithMaiFallback(p6.HopaAWAgentP6):
                         focus_hints.append(f"'{lbl}' is already focused and empty — emit type(...) now instead of clicking it again.")
 
         extracted = getattr(self, "_extracted_params", None)
+        pending_cats: list[str] = []
+        tapped_labels: list[str] = []
+        typed_used: set[Any] = set()
+        visible_blob = ""
         if extracted and els:
             prior_labels = getattr(self.dev, "prior_labels", None) or {}
             tapped_labels = [str(v).strip() for v in prior_labels.values() if v]
@@ -656,8 +684,25 @@ class HopaAWAgentWithMaiFallback(p6.HopaAWAgentP6):
                 lv = str(extracted.get(lk) or "").strip()
                 if lv and not re.search(rf"\b{re.escape(lv.lower())}\b", label_blob):
                     pending_sel.append(lv)
+            seen_sel = {s.lower() for s in pending_sel}
+            for cat in self._extracted_category_values(extracted):
+                if (
+                    cat.lower() not in seen_sel
+                    and not is_value_used(cat, tapped_labels)
+                    and not is_value_used(cat, typed_used)
+                ):
+                    pending_cats.append(cat)
+                    seen_sel.add(cat.lower())
             if pending_sel:
                 focus_hints.append(f"Pending selection: tap/select '{pending_sel[0]}' before saving or finishing.")
+            elif pending_cats:
+                cat0 = pending_cats[0]
+                if re.search(rf"\b{re.escape(cat0.lower())}\b", visible_blob):
+                    focus_hints.append(f"Pending selection: tap/select '{cat0}' before saving or finishing.")
+                else:
+                    focus_hints.append(
+                        f"Pending selection: '{cat0}' is not currently visible — scroll/swipe to reveal and tap it before saving or finishing."
+                    )
 
         if goal and skill_v1.goal_verb(goal) == "delete" and els:
             target = skill_v1.named_target(goal)
@@ -703,10 +748,24 @@ class HopaAWAgentWithMaiFallback(p6.HopaAWAgentP6):
             if pk_hint:
                 focus_hints.append(pk_hint)
             if extracted:
+                h_hint = ""
+                missing_cat_offscreen = any(
+                    not re.search(rf"\b{re.escape(c.lower())}\b", visible_blob)
+                    for c in pending_cats
+                )
+                if missing_cat_offscreen:
+                    h_hint = generic_guards.horizontal_scrollable_hint(els, screen=screen_pair)
+                    if h_hint:
+                        focus_hints.append(h_hint)
+                used_scroll_vals = set(typed_used) | set(tapped_labels)
+                cat_lows = {c.lower() for c in pending_cats} if h_hint else set()
                 pending_scroll_vals = [
                     str(v)
                     for v in extracted.values()
-                    if v is not None and str(v).strip() and not is_value_used(str(v), typed_used)
+                    if v is not None
+                    and str(v).strip()
+                    and not is_value_used(str(v), used_scroll_vals)
+                    and str(v).strip().lower() not in cat_lows
                 ]
                 vis_editables = [
                     e for e in els
@@ -721,7 +780,9 @@ class HopaAWAgentWithMaiFallback(p6.HopaAWAgentP6):
                         else bool(getattr(e, "is_editable", False))
                     )
                 ]
-                sc_hint = generic_guards.scrollable_unfilled_hint(els, pending_scroll_vals, vis_editables)
+                sc_hint = generic_guards.scrollable_unfilled_hint(
+                    els, pending_scroll_vals, vis_editables, screen=screen_pair
+                )
                 if sc_hint:
                     focus_hints.append(sc_hint)
             tb_hint = generic_guards.toolbar_action_hints(els, screen=screen_pair)
@@ -1342,7 +1403,8 @@ class HopaAWAgentWithMaiFallback(p6.HopaAWAgentP6):
         tap_trace = self._sync_tap_trace()
         is_stuck = bool(cov.get("stuck") or cov.get("stop") == "no_change")
         is_ping_pong = _is_ping_pong_sigs(sigs) or _is_ping_pong_taps(tap_trace)
-        if is_stuck or is_ping_pong:
+        is_repeat_tap = _is_repeated_noop_tap(tap_trace, sigs)
+        if is_stuck or is_ping_pong or is_repeat_tap:
             if self.vlm_controller is not None:
                 return self._return_vlm_fallback("unresolved_action")
             return self._return_external_scores(req, scores)

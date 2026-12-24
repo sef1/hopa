@@ -362,12 +362,71 @@ def picker_mode_hint(els: Any, screen: Tuple[int, int] = (1080, 2400)) -> str:
     return "Picker dialog open — select exact target time/date or switch to text input, then tap OK."
 
 
-def scrollable_unfilled_hint(els: Any, pending_values: Sequence[str], visible_editables: Sequence[Any]) -> str:
-    """Warn when extracted slots remain unused on a scrollable screen without matching EditTexts."""
+def _is_horizontal_scrollable(el: Any, screen: Tuple[int, int] = (1080, 2400)) -> bool:
+    """True when ``el`` is a visible horizontal scroll container or wide shallow scrollable band."""
+    if not _el_bool(el, "is_visible", True):
+        return False
+    cls_low = _el_str(el, "class_name", "cls").lower()
+    bb = _el_bbox(el)
+    if "horizontalscrollview" in cls_low:
+        if bb is None:
+            return True
+        sw = max(1, int(screen[0] or 1080))
+        return bb[2] > bb[0] and bb[3] > bb[1] and (bb[2] - bb[0]) >= 0.3 * sw
+    if not _el_bool(el, "is_scrollable", False) or bb is None:
+        return False
+    sw = max(1, int(screen[0] or 1080))
+    sh = max(1, int(screen[1] or 2400))
+    w = bb[2] - bb[0]
+    h = bb[3] - bb[1]
+    return w >= 0.6 * sw and 0 < h <= 0.25 * sh
+
+
+def horizontal_scrollable_hint(els: Any, screen: Tuple[int, int] = (1080, 2400)) -> str:
+    """Return normalized swipe coordinates for a visible horizontal scrollable row, or ''."""
+    sw = max(1, int(screen[0] or 1080))
+    best: Optional[Tuple[int, Tuple[int, int, int, int], int]] = None
+    for e in (els or ()):
+        if not _is_horizontal_scrollable(e, screen=screen):
+            continue
+        bb = _el_bbox(e)
+        coords = _el_coords(e, screen)
+        if bb is None or coords is None:
+            continue
+        cls_low = _el_str(e, "class_name", "cls").lower()
+        prio = 0 if "horizontalscrollview" in cls_low else 1
+        cand = (prio, bb, coords[1][1])
+        if best is None or cand[0] < best[0]:
+            best = cand
+            if prio == 0:
+                break
+    if best is None:
+        return ""
+    _, bb, ny = best
+    x1 = max(0, min(999, int(round(bb[0] * 999.0 / sw))))
+    x2 = max(0, min(999, int(round(bb[2] * 999.0 / sw))))
+    pad = max(1, int(round((x2 - x1) * 0.15)))
+    x_lo = min(x2, x1 + pad)
+    x_hi = max(x1, x2 - pad)
+    return (
+        f"Horizontal scrollable row at y={ny} (x={x1}..{x2}): "
+        f"swipe left along y={ny} (e.g. [{x_hi}, {ny}] -> [{x_lo}, {ny}]) to reveal hidden items."
+    )
+
+
+def scrollable_unfilled_hint(
+    els: Any,
+    pending_values: Sequence[str],
+    visible_editables: Sequence[Any],
+    screen: Tuple[int, int] = (1080, 2400),
+) -> str:
+    """Warn when extracted slots remain unused on a vertically scrollable screen without matching EditTexts."""
     if not pending_values:
         return ""
     has_scrollable = any(
-        _el_bool(e, "is_visible", True) and _el_bool(e, "is_scrollable", False)
+        _el_bool(e, "is_visible", True)
+        and _el_bool(e, "is_scrollable", False)
+        and not _is_horizontal_scrollable(e, screen=screen)
         for e in (els or ())
     )
     if not has_scrollable:

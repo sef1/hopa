@@ -106,8 +106,9 @@ object MaiUiActionAdapter {
 
             MaiUiActionType.SWIPE -> {
                 val dir = action.direction!!.lowercase(Locale.US)
-                val hopaAction = if (action.coordinate != null) {
-                    val start = CoordinateMapper.toPixels(action.coordinate, geometry)
+                val startPoint = action.coordinate ?: action.startCoordinate
+                val hopaAction = if (startPoint != null) {
+                    val start = CoordinateMapper.toPixels(startPoint, geometry)
                     // Prefer the model's explicit end point (from `end_coordinate`) over
                     // a hardcoded fraction-of-screen swipe.
                     val end = action.endCoordinate?.let { CoordinateMapper.toPixels(it, geometry) }

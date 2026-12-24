@@ -285,6 +285,28 @@ class MaiUiParserAndMapperTest {
     }
 
     @Test
+    fun swipe_with_start_coordinate_maps_to_ui_swipe_preserving_endpoints() {
+        val geometry = DisplayGeometry(width = 1080, height = 2400)
+        val parsed = MaiUiOutputParser.parse(
+            """<tool_call>{"name":"mobile_use","arguments":{"action":"swipe","start_coordinate":[836,342],"end_coordinate":[163,342],"direction":"left"}}</tool_call>""",
+        )
+        assertEquals(null, parsed.action.coordinate)
+        assertEquals(NormalizedPoint(836, 342), parsed.action.startCoordinate)
+        assertEquals(NormalizedPoint(163, 342), parsed.action.endCoordinate)
+
+        val adapted = MaiUiActionAdapter.toDecision(parsed, geometry)
+        val act = (adapted.decision as Decision.Act).action
+        assertEquals(ActionKind.UI_SWIPE.wire, act.kind)
+        assertEquals("left", act.direction)
+        val expectedStart = CoordinateMapper.toPixels(NormalizedPoint(836, 342), geometry)
+        val expectedEnd = CoordinateMapper.toPixels(NormalizedPoint(163, 342), geometry)
+        assertEquals(expectedStart.x, act.x)
+        assertEquals(expectedStart.y, act.y)
+        assertEquals(expectedEnd.x, act.toX)
+        assertEquals(expectedEnd.y, act.toY)
+    }
+
+    @Test
     fun repairs_q8_stray_arguments_quote_and_trailing_slash_comments() {
         // STRAY_ARGS_QUOTE: `" "arguments"` before the arguments object.
         val strayArgs = "<tool_call>{\"name\":\"mobile_use\", \" \"arguments\":" +
