@@ -248,6 +248,7 @@ class TimePickerSession:
         self._toggled_text_mode: bool = False
         self._typed_hour: bool = False
         self._typed_minute: bool = False
+        self._focused_minute: bool = False
         self._tapped_period: bool = False
         self._steps_in_session: int = 0
         self._completed_roles: set[str] = set()
@@ -266,6 +267,7 @@ class TimePickerSession:
         self._toggled_text_mode = False
         self._typed_hour = False
         self._typed_minute = False
+        self._focused_minute = False
         self._tapped_period = False
         self._steps_in_session = 0
 
@@ -339,6 +341,28 @@ class TimePickerSession:
                 rep = _type_reply(f"i{hour_idx}", target_h_str, f"set {self._active_role} hour to {target_h_str}")
                 self._pending_reply = rep
                 return rep
+            if (
+                min_idx is None
+                and not self._typed_minute
+                and not self._focused_minute
+                and int(target_m_str) != 0
+            ):
+                bb = gg._el_bbox(els[hour_idx])
+                if bb is not None and bb[2] > bb[0] and bb[3] > bb[1]:
+                    sw = max(1, int(screen[0] or 1080))
+                    sh = max(1, int(screen[1] or 2400))
+                    hw = bb[2] - bb[0]
+                    mx = min(int(sw * 0.85), max(sw // 2 + 10, int(bb[2] + hw * 0.75)))
+                    my = (bb[1] + bb[3]) // 2
+                    nx = max(0, min(999, int(round(mx * 999.0 / sw))))
+                    ny = max(0, min(999, int(round(my * 999.0 / sh))))
+                    # Hour already matched target (`h_ok` is True), so don't re-type it after focusing minute.
+                    self._typed_hour = True
+                    self._focused_minute = True
+                    self._steps_in_session += 1
+                    rep = _click_reply((mx, my), (nx, ny), f"focus {self._active_role} minute box for {target_m_str}")
+                    self._pending_reply = rep
+                    return rep
 
         if min_idx is not None:
             cur_m = gg._el_str(els[min_idx], "text")

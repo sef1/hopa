@@ -469,6 +469,36 @@ class MultiItemQueue:
                 items.append(row)
         return cls(items) if len(items) >= 2 else None
 
+    @classmethod
+    def from_numbered_dict(cls, params: Optional[Dict[str, Any]]) -> Optional["MultiItemQueue"]:
+        """Build a queue from flattened numbered keys like `expense_1_amount`, `item_2_name`."""
+        if not params or not isinstance(params, dict):
+            return None
+        pat = re.compile(r"^([a-z]+)_?(\d+)_([a-z0-9_]+)$", re.I)
+        grouped: Dict[Tuple[str, int], Dict[str, str]] = {}
+        prefixes: Dict[str, set[int]] = {}
+        for raw_k, raw_v in params.items():
+            if raw_v is None or not str(raw_v).strip():
+                continue
+            m = pat.fullmatch(str(raw_k).strip())
+            if not m:
+                continue
+            prefix = m.group(1).lower()
+            idx = int(m.group(2))
+            field = m.group(3).lower()
+            grouped.setdefault((prefix, idx), {})[field] = str(raw_v).strip()
+            prefixes.setdefault(prefix, set()).add(idx)
+        best_prefix = ""
+        best_len = 1
+        for pref, idxs in prefixes.items():
+            if len(idxs) > best_len:
+                best_len = len(idxs)
+                best_prefix = pref
+        if not best_prefix:
+            return None
+        items = [grouped[(best_prefix, idx)] for idx in sorted(prefixes[best_prefix])]
+        return cls(items) if len(items) >= 2 else None
+
     def active_item(self) -> Dict[str, str]:
         if not self.items or self.current_idx >= len(self.items):
             return {}

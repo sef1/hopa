@@ -198,6 +198,22 @@ class TimePickerRuleTests(unittest.TestCase):
         min_30 = [_El(cls="android.widget.EditText", text="30", editable=True, bbox=[571, 723, 823, 933])] + min_only[1:]
         self.assertIn("confirm start time 06:30", sess2.plan_next_action(min_30, params2)["thinking"])
 
+        # When hour already matches target (20 == 20) and target minute is non-zero (30),
+        # focus the right-side minute box instead of clicking OK prematurely.
+        sess3 = pr.TimePickerSession()
+        params3 = {"start_time": "20:00", "duration": 30}
+        hour_20 = [_El(cls="android.widget.EditText", text="20", editable=True, bbox=[256, 723, 508, 933])] + hour_only[1:]
+        f1 = sess3.plan_next_action(hour_20, params3, last_tap_rid="com.app:id/event_end_time")
+        self.assertEqual(f1["action"]["action"], "click")
+        self.assertEqual(f1["action"]["pixel_coordinate"], [697, 828])
+        self.assertIn("focus end minute box for 30", f1["thinking"])
+        f2 = sess3.plan_next_action(min_only, params3)
+        self.assertEqual(f2["action"], {"action": "type", "text": "30", "ref": "i0"})
+        # Even if hour box reappears empty/stale after typing minute, don't re-type hour.
+        hour_stale = [_El(cls="android.widget.EditText", text="", editable=True, bbox=[256, 723, 508, 933])] + hour_only[1:]
+        f3 = sess3.plan_next_action(hour_stale, params3)
+        self.assertIn("confirm end time 20:30", f3["thinking"])
+
 
 if __name__ == "__main__":
     unittest.main()

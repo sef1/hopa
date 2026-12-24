@@ -238,6 +238,21 @@ class GenericGuardsTests(unittest.TestCase):
         ex.ensure_goal_values(goal)
         self.assertEqual(ex._multi_item_slots["playlist_files"], ["clip_1.mp4", "clip_2.mp4"])
 
+    def test_multi_item_queue_from_numbered_dict(self):
+        q = gg.MultiItemQueue.from_numbered_dict({
+            "expense_1_name": "Social Club Dues",
+            "expense_1_amount": "67.41",
+            "expense_2_name": "Legal Fees",
+            "expense_2_amount": "10.14",
+            "expense_3_name": "Stationery",
+            "expense_3_amount": "5.00",
+        })
+        self.assertIsNotNone(q)
+        self.assertEqual(len(q.items), 3)
+        self.assertEqual(q.active_item(), {"name": "Social Club Dues", "amount": "67.41"})
+        self.assertIn("active item 1/3", q.prompt_hint())
+        self.assertIsNone(gg.MultiItemQueue.from_numbered_dict({"expense_1_name": "Only one"}))
+
     def test_query_observation_buffer_accumulates_prior_screens(self):
         buf = gg.QueryObservationBuffer()
         buf.record("H1", [_El(text="Oct 01"), _El(text="Running 5.2 km")])

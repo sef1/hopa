@@ -768,7 +768,9 @@ class HopaAWAgentWithMaiFallback(p6.HopaAWAgentP6):
                 if lv and not re.search(rf"\b{re.escape(lv.lower())}\b", label_blob):
                     pending_sel.append(lv)
             seen_sel = {s.lower() for s in pending_sel}
-            for cat in self._extracted_category_values(extracted):
+            mq_cur = getattr(self, "_multi_queue", None)
+            cat_source = (mq_cur.active_item() if (mq_cur is not None and mq_cur.active_item()) else extracted)
+            for cat in self._extracted_category_values(cat_source):
                 if (
                     cat.lower() not in seen_sel
                     and not is_value_used(cat, tapped_labels)
@@ -1214,7 +1216,10 @@ class HopaAWAgentWithMaiFallback(p6.HopaAWAgentP6):
                 )
             if getattr(self, "_multi_queue", None) is None:
                 raw_lists = getattr(self.param_extractor, "_multi_item_slots", None)
-                self._multi_queue = generic_guards.MultiItemQueue.from_raw_lists(raw_lists)
+                self._multi_queue = (
+                    generic_guards.MultiItemQueue.from_raw_lists(raw_lists)
+                    or generic_guards.MultiItemQueue.from_numbered_dict(self._extracted_params)
+                )
             mq = getattr(self, "_multi_queue", None)
             if mq is not None:
                 prior_labels = getattr(self.dev, "prior_labels", None) or {}
