@@ -207,6 +207,9 @@ class HoloOpenAiClient:
             "temperature": float(temperature),
             "top_p": float(top_p),
             "top_k": int(top_k),
+            # Plain-text callers (ParamExtractor, QA) use small token budgets
+            # and expect direct answers, not reasoning traces that exhaust max_tokens.
+            "chat_template_kwargs": {"enable_thinking": False},
         })
         return self._to_completion(data, parse_tools=False)
 

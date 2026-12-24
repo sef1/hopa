@@ -81,6 +81,7 @@ class HoloOpenAiClientTests(unittest.TestCase):
         self.assertEqual(body["temperature"], 0.7)
         self.assertEqual(body["top_p"], 0.9)
         self.assertEqual(body["top_k"], 40)
+        self.assertEqual(body["chat_template_kwargs"], {"enable_thinking": False})
 
         user_content = body["messages"][1]["content"]
         self.assertEqual(len(user_content), 3)
@@ -102,6 +103,7 @@ class HoloOpenAiClientTests(unittest.TestCase):
 
         self.assertEqual(res.text, "hi")
         self.assertEqual(captured["payload"]["messages"], messages)
+        self.assertEqual(captured["payload"]["chat_template_kwargs"], {"enable_thinking": False})
 
     def test_complete_tools_request_includes_tools_and_thinking(self):
         captured = {}
@@ -151,6 +153,7 @@ class HoloOpenAiClientTests(unittest.TestCase):
         body = captured["payload"]
         self.assertEqual(body["top_p"], 0.9)
         self.assertEqual(body["top_k"], 40)
+        self.assertEqual(body["chat_template_kwargs"], {"enable_thinking": True})
 
     def test_complete_tools_omits_top_p_top_k_when_none(self):
         captured = {}
