@@ -44,7 +44,7 @@ from mai_ui_fallback import (
     format_prior_actions,
     select_type_target_ref,
 )
-from param_extractor import ParamExtractor, is_value_used
+from param_extractor import ParamExtractor, _REL_DATE_RE, is_value_used
 from runtime_logger import ModelRuntimeLogger, TimedScorer
 
 
@@ -126,6 +126,25 @@ def _read_device_clipboard(env: Any) -> str:
     except Exception:
         pass
     return ""
+
+
+def _read_device_date(env: Any) -> dict[str, str]:
+    """Safely read device calendar date (`YYYY-MM-DD`, weekday) via `adb_utils`."""
+    ctrl = getattr(env, "controller", None)
+    if ctrl is None:
+        return {}
+    try:
+        from android_world.env import adb_utils  # type: ignore
+
+        resp = adb_utils.issue_generic_request(["shell", "date", "+%Y-%m-%d %A"], ctrl)
+        raw = getattr(getattr(resp, "generic", None), "output", b"")
+        text = raw.decode("utf-8", errors="ignore").strip() if isinstance(raw, (bytes, bytearray)) else str(raw).strip()
+        m = re.search(r"(\d{4}-\d{2}-\d{2})\s+([A-Za-z]+)", text)
+        if m:
+            return {"current_date": m.group(1), "current_weekday": m.group(2)}
+    except Exception:
+        pass
+    return {}
 
 
 def _el_bbox_tuple(el: Any) -> Optional[tuple[int, int, int, int]]:
@@ -381,6 +400,8 @@ class HopaAWAgentWithMaiFallback(p6.HopaAWAgentP6):
         self.allow_commit = True
         self._clipboard_text = ""
         self._clipboard_loaded = False
+        self._device_date_hints = {}
+        self._device_date_loaded = False
         self._tap_trace: list[tuple[str, str]] = []
         self._tap_trace_prior_len = 0
         self._last_step_was_vlm = False
@@ -561,6 +582,14 @@ class HopaAWAgentWithMaiFallback(p6.HopaAWAgentP6):
             self._clipboard_text = _read_device_clipboard(getattr(self, "env", None))
             self._clipboard_loaded = True
         return getattr(self, "_clipboard_text", "") or ""
+
+    def _ensure_device_date_hints(self, goal: str) -> dict[str, str]:
+        if not goal or not _REL_DATE_RE.search(goal):
+            return {}
+        if not getattr(self, "_device_date_loaded", False):
+            self._device_date_hints = _read_device_date(getattr(self, "env", None))
+            self._device_date_loaded = True
+        return dict(getattr(self, "_device_date_hints", None) or {})
 
     @staticmethod
     def _extracted_category_values(extracted_params: Optional[dict]) -> list[str]:
@@ -1066,6 +1095,8 @@ class HopaAWAgentWithMaiFallback(p6.HopaAWAgentP6):
         if query_goal.is_query_goal(goal):
             return
         clipboard_text = self._ensure_clipboard(goal)
+        date_hints = self._ensure_device_date_hints(goal)
+        hint_kwargs: dict[str, Any] = {"context_hints": date_hints} if date_hints else {}
         run_id = getattr(self, "_current_run_id", "aw-ep-0")
         step_idx = int(req.get("step", 0))
         editables = [
@@ -1096,12 +1127,14 @@ class HopaAWAgentWithMaiFallback(p6.HopaAWAgentP6):
                     typed_used,
                     request_id=run_id,
                     step_index=step_idx,
+                    **hint_kwargs,
                 )
             elif editables or would_commit:
                 self._extracted_params = self.param_extractor.ensure_goal_values(
                     goal,
                     request_id=run_id,
                     step_index=step_idx,
+                    **hint_kwargs,
                 )
             if getattr(self, "_multi_queue", None) is None:
                 raw_lists = getattr(self.param_extractor, "_multi_item_slots", None)
@@ -1144,6 +1177,7 @@ class HopaAWAgentWithMaiFallback(p6.HopaAWAgentP6):
                     typed_used,
                     request_id=run_id,
                     step_index=step_idx,
+                    **hint_kwargs,
                 )
             elif self._extracted_params:
                 pending = [
@@ -1455,6 +1489,8 @@ class HopaAWAgentWithMaiFallback(p6.HopaAWAgentP6):
         self.allow_commit = True
         self._clipboard_text = ""
         self._clipboard_loaded = False
+        self._device_date_hints = {}
+        self._device_date_loaded = False
         self._tap_trace = []
         self._tap_trace_prior_len = 0
         self._last_step_was_vlm = False

@@ -445,6 +445,53 @@ class MaiUiFallbackTests(unittest.TestCase):
         self.assertEqual(ans_norm, "Task A")
         self.assertNotIn("Sort/Filter", vlm.calls[2][0][-1]["content"])
 
+    def test_trajectory_oscillation_warning(self):
+        from mai_ui_fallback import _detect_trajectory_oscillation, _TrajectoryItem
+
+        # Fewer than 4 actions -> no oscillation
+        self.assertIsNone(_detect_trajectory_oscillation([
+            _TrajectoryItem(0, "", {"action": "click", "coordinate": [890, 513]}),
+            _TrajectoryItem(1, "", {"action": "click", "coordinate": [773, 759]}),
+            _TrajectoryItem(2, "", {"action": "click", "coordinate": [890, 513]}),
+        ]))
+        # Jittered A -> B -> A -> B clicks (including across grid boundaries: 890 vs 856) trigger warning
+        pair = _detect_trajectory_oscillation([
+            _TrajectoryItem(0, "", {"action": "click", "coordinate": [890, 513]}),
+            _TrajectoryItem(1, "", {"action": "click", "coordinate": [773, 759]}),
+            _TrajectoryItem(2, "", {"action": "click", "coordinate": [856, 515]}),
+            _TrajectoryItem(3, "", {"action": "click", "coordinate": [770, 755]}),
+        ])
+        self.assertIsNotNone(pair)
+        # Non-alternating A -> B -> C -> D -> no oscillation
+        self.assertIsNone(_detect_trajectory_oscillation([
+            _TrajectoryItem(0, "", {"action": "click", "coordinate": [100, 100]}),
+            _TrajectoryItem(1, "", {"action": "click", "coordinate": [200, 200]}),
+            _TrajectoryItem(2, "", {"action": "click", "coordinate": [300, 300]}),
+            _TrajectoryItem(3, "", {"action": "click", "coordinate": [400, 400]}),
+        ]))
+        # Controller injects Loop detected warning when trajectory oscillates
+        vlm = _StubVlm([
+            '<thinking>ok</thinking><tool_call>{"name":"mobile_use","arguments":{"action":"click","coordinate":[500,500]}}</tool_call>'
+        ])
+        ctrl = MaiUiFallbackController(vlm, config=MaiUiConfig(temperature=0.0))
+        ctrl.trajectory = [
+            _TrajectoryItem(0, "", {"action": "click", "coordinate": [890, 513]}),
+            _TrajectoryItem(1, "", {"action": "click", "coordinate": [773, 759]}),
+            _TrajectoryItem(2, "", {"action": "click", "coordinate": [890, 513]}),
+            _TrajectoryItem(3, "", {"action": "click", "coordinate": [773, 759]}),
+        ]
+        ctrl.decide(
+            request_id="r_osc",
+            goal="Save event",
+            step=4,
+            screenshot_bytes=b"\x89PNG\r\n\x1a\n",
+            screen_width=1080,
+            screen_height=2400,
+            screen_hash="H_DIFF",
+        )
+        prompt = vlm.calls[-1][0][-1]["content"]
+        self.assertIn("Loop detected: you have alternated", prompt)
+
 
 if __name__ == "__main__":
     unittest.main()

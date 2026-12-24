@@ -36,7 +36,10 @@ _SYSTEM_EXTRACT = (
     "email, title, description, category, servings, prep_time, ingredients, directions, "
     "date, start_time, end_time, duration, repeat, amount, currency, source, url, notes) "
     "to the value to enter (literal substring, or normalized YYYY-MM-DD date / HH:MM time / "
-    "minutes duration / label). Never include empty strings or ungrounded values."
+    "minutes duration / label). Treat bare 'Nh'/'N:MM' times without am/pm as literal 24-hour "
+    "notation (e.g. '5h' -> '05:00', '17h' -> '17:00'). When context gives current_date, resolve "
+    "'this <weekday>' to the nearest upcoming occurrence within 0..6 days (and 'next <weekday>' "
+    "to 7..13 days). Never include empty strings or ungrounded values."
 )
 
 _SYSTEM_MAP_FIELDS = (

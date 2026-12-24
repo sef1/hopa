@@ -999,6 +999,56 @@ def compute_a11y_diff(
     return "\n".join(lines)
 
 
+def _actions_match_coarse(a: Dict[str, Any], b: Dict[str, Any]) -> bool:
+    """True when two VLM actions target the same control (tolerant of small pixel jitter)."""
+    ka = str(a.get("action") or "unknown").lower()
+    kb = str(b.get("action") or "unknown").lower()
+    if ka != kb:
+        return False
+    if ka in ("click", "long_press"):
+        ca = a.get("coordinate") or a.get("pixel_coordinate")
+        cb = b.get("coordinate") or b.get("pixel_coordinate")
+        if isinstance(ca, (list, tuple)) and len(ca) >= 2 and isinstance(cb, (list, tuple)) and len(cb) >= 2:
+            return abs(int(ca[0]) - int(cb[0])) <= 60 and abs(int(ca[1]) - int(cb[1])) <= 60
+        return False
+    if ka in ("swipe", "drag"):
+        sa, ea = a.get("start_coordinate"), a.get("end_coordinate")
+        sb, eb = b.get("start_coordinate"), b.get("end_coordinate")
+        if (
+            isinstance(sa, (list, tuple)) and len(sa) >= 2
+            and isinstance(ea, (list, tuple)) and len(ea) >= 2
+            and isinstance(sb, (list, tuple)) and len(sb) >= 2
+            and isinstance(eb, (list, tuple)) and len(eb) >= 2
+        ):
+            return (
+                abs(int(sa[0]) - int(sb[0])) <= 80
+                and abs(int(sa[1]) - int(sb[1])) <= 80
+                and abs(int(ea[0]) - int(eb[0])) <= 80
+                and abs(int(ea[1]) - int(eb[1])) <= 80
+            )
+        return str(a.get("direction") or "") == str(b.get("direction") or "")
+    if ka == "type":
+        return str(a.get("text") or "").strip().lower() == str(b.get("text") or "").strip().lower()
+    return json.dumps(a, sort_keys=True) == json.dumps(b, sort_keys=True)
+
+
+def _detect_trajectory_oscillation(trajectory: Any) -> Optional[Tuple[str, str]]:
+    """Return ``(desc_a, desc_b)`` when the last 4 VLM actions alternate A -> B -> A -> B."""
+    if not trajectory or len(trajectory) < 4:
+        return None
+    tail = trajectory[-4:]
+    actions = [getattr(item, "action", item) for item in tail]
+    if not all(isinstance(a, dict) for a in actions):
+        return None
+    if (
+        _actions_match_coarse(actions[0], actions[2])
+        and _actions_match_coarse(actions[1], actions[3])
+        and not _actions_match_coarse(actions[0], actions[1])
+    ):
+        return (_format_action_desc(actions[0]), _format_action_desc(actions[1]))
+    return None
+
+
 def _format_action_desc(act: Dict[str, Any], elements: Optional[List[Any]] = None) -> str:
     kind = str(act.get("action") or "unknown")
     if kind in ("click", "long_press"):
@@ -1521,8 +1571,16 @@ class MaiUiFallbackController:
             and self._last_act_sig.endswith("|" + screen_hash)
             and self._seen_action_screens.get(self._last_act_sig, 0) >= 1
         )
+        osc_pair = _detect_trajectory_oscillation(self.trajectory)
         loop_warning = early_loop_warning
-        if repeat_risk and not loop_warning:
+        if osc_pair and not loop_warning:
+            desc_a, desc_b = osc_pair
+            loop_warning = (
+                f"Loop detected: you have alternated between the same two actions "
+                f"({desc_a} <-> {desc_b}). Do NOT repeat either one — inspect the "
+                "screen and pick a different control (e.g. Save/Done/Confirm if fields are already set)."
+            )
+        elif repeat_risk and not loop_warning:
             desc = self._last_action_desc or "previous action"
             loop_warning = (
                 f"Your last action ({desc}) left the screen unchanged — pick a "
@@ -1531,7 +1589,7 @@ class MaiUiFallbackController:
         call_temperature = (
             float(temperature_override)
             if temperature_override is not None
-            else (max(self.config.temperature, 0.2) if repeat_risk else self.config.temperature)
+            else (max(self.config.temperature, 0.2) if (repeat_risk or osc_pair) else self.config.temperature)
         )
 
         shot_b64, pre_ms, _, _ = preprocess_screenshot(screenshot_bytes, self.config)

@@ -1029,6 +1029,19 @@ class Phase1AppSkillHybridHooksTests(unittest.TestCase):
         self.assertFalse(fn_rep([("click", "1")] * 3, ["S1", "S1", "S1"]))
         self.assertFalse(fn_rep([("click", "a"), ("click", "b")], ["S1", "S1"]))
 
+        # 3d. Relative-date goal triggers cached device-date context_hints into ParamExtractor.
+        agent_date = _make_stub_agent([], "Create event this Thursday at 5h", ["S0"])
+        with mock.patch.object(amf, "_read_device_date", return_value={"current_date": "2023-10-15", "current_weekday": "Sunday"}) as m_rd:
+            h1 = agent_date._ensure_device_date_hints("Create event this Thursday at 5h")
+            h2 = agent_date._ensure_device_date_hints("Create event this Thursday at 5h")
+            self.assertEqual(h1, {"current_date": "2023-10-15", "current_weekday": "Sunday"})
+            self.assertEqual(h2, h1)
+            self.assertEqual(m_rd.call_count, 1)
+            # Non-date goal skips ADB date call entirely.
+            agent_nodate = _make_stub_agent([], "Add coffee expense", ["S0"])
+            self.assertEqual(agent_nodate._ensure_device_date_hints("Add coffee expense"), {})
+            self.assertEqual(m_rd.call_count, 1)
+
         # 4. FilesDeleteFile prefix disambiguation hint when both exact & edited_<target> appear.
         goal_del = "Delete the file q2a8_fancy_banana.mp3 from Files"
         agent_del = _make_stub_agent(
