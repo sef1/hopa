@@ -792,22 +792,39 @@ class A11yTopKCompressorTests(unittest.TestCase):
         ctrl = HoloFallbackController(_FakeToolClient(_completion()), config=cfg)
         elements = [
             self._el("android.widget.Button", text=f"button {i}", clickable=True)
-            for i in range(12)
+            for i in range(20)
         ]
         messages, _ = ctrl._build_decision_messages(
             goal="g", current_b64="shot", step=0,
             screen_width=1080, screen_height=2400,
             screen_text="FULL TREE", elements=elements,
-            element_scores=[float(i) for i in range(12)],
+            element_scores=[float(i) for i in range(20)],
         )
         content = messages[-1]["content"]
-        # Full tree text is replaced by the compressed top-K (8 of 12) lines.
+        # Full tree text is replaced by the compressed top-K (8 of 20) lines.
         self.assertNotIn("FULL TREE", content)
         self.assertIn("UI element coordinates are 0-1000; emit tool outputs in 0-1000.", content)
         # Additive blend: identical heuristics, so mmbert scores (i) decide the
         # order — the highest-scored elements survive, the lowest are dropped.
-        self.assertIn("button 11", content)
+        self.assertIn("button 19", content)
         self.assertNotIn("button 0", content)
+
+    def test_sparse_screen_keeps_full_tree(self):
+        cfg = MaiUiConfig(model_name="Holo3.1-4B", quantization="Q4_K_M")
+        ctrl = HoloFallbackController(_FakeToolClient(_completion()), config=cfg)
+        elements = [
+            self._el("android.widget.Button", text=f"button {i}", clickable=True)
+            for i in range(13)
+        ]
+        messages, _ = ctrl._build_decision_messages(
+            goal="g", current_b64="shot", step=0,
+            screen_width=1080, screen_height=2400,
+            screen_text="FULL TREE", elements=elements,
+            element_scores=[float(i) for i in range(13)],
+        )
+        content = messages[-1]["content"]
+        self.assertIn("FULL TREE", content)
+        self.assertNotIn("UI element coordinates are 0-1000", content)
 
     def test_a11y_in_vlm_false_disables_compression(self):
         cfg = MaiUiConfig(model_name="Holo3.1-4B", quantization="Q4_K_M", a11y_in_vlm=False)

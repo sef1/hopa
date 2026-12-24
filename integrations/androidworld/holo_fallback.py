@@ -170,6 +170,11 @@ HOLO_TOOLS: List[Dict[str, Any]] = [
 # Default number of ranked a11y nodes kept in an action-turn decision prompt.
 DEFAULT_HOLO_TOP_K = 8
 
+# Skip top-K compression when a screen has at most this many visible, non-keyboard,
+# non-zero-area elements: compressing sparse screens (e.g. dialogs, camera, toggles)
+# saves almost no tokens while risking dropping non-clickable state indicators.
+DEFAULT_HOLO_COMPRESS_MIN_NODES = 16
+
 # Coordinate-convention note appended to compressed action-turn prompts. Deliberately
 # concise for a 4B model: the emitted 0-1000 coords are used verbatim by the VLM.
 COMPRESSED_COORD_NOTE = (
@@ -309,6 +314,18 @@ def _el_is_dialog(el: Any) -> bool:
     return cls == "button" and rid_tail in ("button1", "button2", "button3")
 
 
+def _el_is_rankable_a11y(el: Any) -> bool:
+    """True when ``el`` is visible, non-keyboard, and has non-zero bounds (if present)."""
+    if not _el_is_visible(el):
+        return False
+    if _el_is_keyboard(el):
+        return False
+    bounds = _el_bounds(el)
+    if bounds is not None and (bounds[2] <= bounds[0] or bounds[3] <= bounds[1]):
+        return False
+    return True
+
+
 def _rank_scored(
     elements: Optional[List[Any]],
     width: int,
@@ -333,12 +350,7 @@ def _rank_scored(
         return []
     scored: List[Tuple[float, int, Any]] = []
     for idx, el in enumerate(elements):
-        if not _el_is_visible(el):
-            continue
-        if _el_is_keyboard(el):
-            continue
-        bounds = _el_bounds(el)
-        if bounds is not None and (bounds[2] <= bounds[0] or bounds[3] <= bounds[1]):
+        if not _el_is_rankable_a11y(el):
             continue
         extra = float(element_scores[idx]) if element_scores and idx < len(element_scores) else 0.0
         final = _rank_score(el, width, height) + extra
@@ -934,13 +946,23 @@ class HoloFallbackController(MaiUiFallbackController):
 
         Action turns (``query=False``) compress ``elements`` to the top-K ranked
         a11y nodes (ordered by the additive ``_rank_score + element_scores``
-        blend) and append the coordinate note; query turns keep the full
+        blend) and append the coordinate note; query turns and sparse screens
+        (``<= DEFAULT_HOLO_COMPRESS_MIN_NODES`` rankable nodes) keep the full
         ``screen_text`` unchanged. When ``element_scores`` is ``None``/unrankable
         (all-equal) the full tree is kept instead of a blind top-K slice.
         """
         top_k = holo_top_k()
+        rankable_count = (
+            sum(1 for el in elements if _el_is_rankable_a11y(el))
+            if elements is not None
+            else 0
+        )
         compress = bool(
-            self.config.a11y_in_vlm and elements is not None and not query and top_k > 0
+            self.config.a11y_in_vlm
+            and elements is not None
+            and not query
+            and top_k > 0
+            and rankable_count > DEFAULT_HOLO_COMPRESS_MIN_NODES
         )
         if compress and not scores_unrankable(element_scores):
             effective_screen_text = format_compressed_a11y(
