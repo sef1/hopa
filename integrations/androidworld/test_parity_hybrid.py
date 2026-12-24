@@ -1042,6 +1042,45 @@ class Phase1AppSkillHybridHooksTests(unittest.TestCase):
             self.assertEqual(agent_nodate._ensure_device_date_hints("Add coffee expense"), {})
             self.assertEqual(m_rd.call_count, 1)
 
+        # 3e. Derived end_time hint when start_time + duration != visible end time, and no scroll hint inside picker.
+        form_els = [
+            _Elem(text="05:00", bbox=[700, 1050, 950, 1120]),
+            _Elem(text="05:00", bbox=[700, 1200, 950, 1270]),
+        ]
+        agent_et = _make_stub_agent(form_els, "Create event at 5h for 60 mins", ["S0"])
+        agent_et._extracted_params = {"start_time": "05:00", "duration": "60", "date": "2023-10-19"}
+        _p, hint_et = agent_et._build_vlm_turn_feedback(
+            agent_et.dev.els, agent_et.dev.prior, agent_et.dev.last_tap, goal="Create event at 5h for 60 mins"
+        )
+        self.assertIn("05:00 + 60 mins = 06:00", hint_et)
+        # Once 06:00 is visible, hint clears.
+        form_els_ok = [
+            _Elem(text="05:00", bbox=[700, 1050, 950, 1120]),
+            _Elem(text="06:00", bbox=[700, 1200, 950, 1270]),
+        ]
+        _p2, hint_et_ok = agent_et._build_vlm_turn_feedback(
+            form_els_ok, agent_et.dev.prior, agent_et.dev.last_tap, goal="Create event at 5h for 60 mins"
+        )
+        self.assertNotIn("End time mismatch", hint_et_ok)
+        # Inside picker dialog: emits target times and suppresses scrollable "below the fold" hint.
+        picker_els = [
+            _Elem(cls="android.widget.TimePicker", rid="android:id/timePicker", bbox=[100, 400, 980, 1400]),
+            _Elem(cls="android.widget.ScrollView", bbox=[0, 100, 1080, 2200]),
+        ]
+        picker_els[1].is_scrollable = True
+        _p3, hint_pk = agent_et._build_vlm_turn_feedback(
+            picker_els, agent_et.dev.prior, agent_et.dev.last_tap, goal="Create event at 5h for 60 mins"
+        )
+        self.assertIn("Target times: start=05:00, end=06:00 (60 mins after start)", hint_pk)
+        self.assertNotIn("below the fold", hint_pk)
+        # _prepare_param_slots skips redundant ParamExtractor calls inside an open TimePicker with target times.
+        boom_pe = mock.Mock()
+        agent_pk = _make_stub_agent(picker_els, "Create event at 5h for 60 mins", ["S0"], param_extractor=boom_pe)
+        agent_pk._extracted_params = {"start_time": "05:00", "duration": "60", "date": "2023-10-19"}
+        agent_pk._prepare_param_slots({"goal": "Create event at 5h for 60 mins", "step": 10, "candidates": []})
+        boom_pe.map_fields.assert_not_called()
+        boom_pe.ensure_goal_values.assert_not_called()
+
         # 4. FilesDeleteFile prefix disambiguation hint when both exact & edited_<target> appear.
         goal_del = "Delete the file q2a8_fancy_banana.mp3 from Files"
         agent_del = _make_stub_agent(

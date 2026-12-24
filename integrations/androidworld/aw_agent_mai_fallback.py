@@ -20,6 +20,7 @@ import goal_rules
 import hopa_rpc
 import mai_ui_fallback
 import p4_set_toggle
+import picker_rule
 import query_goal
 import skill_v0
 import skill_v1
@@ -402,6 +403,7 @@ class HopaAWAgentWithMaiFallback(p6.HopaAWAgentP6):
         self._clipboard_loaded = False
         self._device_date_hints = {}
         self._device_date_loaded = False
+        self._picker_session = picker_rule.TimePickerSession()
         self._tap_trace: list[tuple[str, str]] = []
         self._tap_trace_prior_len = 0
         self._last_step_was_vlm = False
@@ -590,6 +592,58 @@ class HopaAWAgentWithMaiFallback(p6.HopaAWAgentP6):
             self._device_date_hints = _read_device_date(getattr(self, "env", None))
             self._device_date_loaded = True
         return dict(getattr(self, "_device_date_hints", None) or {})
+
+    def _plan_picker_action(self) -> Optional[dict]:
+        session = getattr(self, "_picker_session", None)
+        if session is None:
+            return None
+        els = getattr(self.dev, "els", None)
+        screen = tuple(getattr(self.dev, "screen", (1080, 2400)) or (1080, 2400))
+        screen_pair = (int(screen[0]), int(screen[1]))
+        return session.plan_next_action(
+            els,
+            getattr(self, "_extracted_params", None),
+            screen=screen_pair,
+            last_tap_label=str(getattr(self.dev, "last_tap", None) or ""),
+            last_tap_rid=str(getattr(self.dev, "last_tap_rid", None) or ""),
+        )
+
+    @staticmethod
+    def _derived_end_time_hint(
+        extracted_params: Optional[dict],
+        visible_blob: str,
+        picker_open: bool = False,
+    ) -> str:
+        """Emit a generic start+duration -> end_time reminder when end time isn't visible yet."""
+        targets = picker_rule.resolve_target_times(extracted_params)
+        if not targets or not targets["end_24"]:
+            return ""
+        start_24 = targets["start_24"]
+        end_24 = targets["end_24"]
+        dur_mins = targets["duration_mins"]
+        sh, sm = (int(p) for p in start_24.split(":"))
+        eh, em = (int(p) for p in end_24.split(":"))
+        start_12 = f"{sh % 12 or 12}:{sm:02d}"
+        end_12 = f"{eh % 12 or 12}:{em:02d}"
+        blob = (visible_blob or "").lower()
+        start_vis = start_24 in blob or bool(re.search(rf"\b{re.escape(start_12)}\b", blob))
+        end_vis = end_24 in blob or bool(re.search(rf"\b{re.escape(end_12)}\b", blob))
+        if end_vis:
+            return ""
+        if picker_open:
+            dur_note = f" ({dur_mins} mins after start)" if dur_mins else ""
+            return f"Target times: start={start_24}, end={end_24}{dur_note}."
+        if not start_vis:
+            return ""
+        if dur_mins:
+            return (
+                f"End time mismatch: {start_24} + {dur_mins} mins = {end_24}, "
+                f"but '{end_24}' is not shown yet — set end time to {end_24} before saving."
+            )
+        return (
+            f"End time mismatch: target end time is {end_24}, "
+            f"but '{end_24}' is not shown yet — set end time to {end_24} before saving."
+        )
 
     @staticmethod
     def _extracted_category_values(extracted_params: Optional[dict]) -> list[str]:
@@ -809,11 +863,15 @@ class HopaAWAgentWithMaiFallback(p6.HopaAWAgentP6):
                         else bool(getattr(e, "is_editable", False))
                     )
                 ]
-                sc_hint = generic_guards.scrollable_unfilled_hint(
-                    els, pending_scroll_vals, vis_editables, screen=screen_pair
-                )
-                if sc_hint:
-                    focus_hints.append(sc_hint)
+                et_hint = self._derived_end_time_hint(extracted, visible_blob, picker_open=bool(pk_hint))
+                if et_hint:
+                    focus_hints.append(et_hint)
+                if not pk_hint:
+                    sc_hint = generic_guards.scrollable_unfilled_hint(
+                        els, pending_scroll_vals, vis_editables, screen=screen_pair
+                    )
+                    if sc_hint:
+                        focus_hints.append(sc_hint)
             tb_hint = generic_guards.toolbar_action_hints(els, screen=screen_pair)
             if tb_hint:
                 focus_hints.append(tb_hint)
@@ -850,6 +908,16 @@ class HopaAWAgentWithMaiFallback(p6.HopaAWAgentP6):
         return [by_ref.get(f"i{idx}", 0.0) for idx in range(len(els))]
 
     def _vlm_decide(self, req: dict) -> dict:
+        session = getattr(self, "_picker_session", None)
+        if session is not None:
+            picker_rep = session.consume_pending()
+            if picker_rep is None:
+                picker_rep = self._plan_picker_action()
+                if picker_rep is not None:
+                    session.consume_pending()
+            if picker_rep is not None:
+                self._last_step_was_vlm = True
+                return picker_rep
         if self.vlm_controller is None:
             return {"raw_response": ""}
         self._last_step_was_vlm = True
@@ -1093,6 +1161,14 @@ class HopaAWAgentWithMaiFallback(p6.HopaAWAgentP6):
         # Read-only query goals have nothing to type; extracting slots would only
         # waste latency and can mis-fire on e.g. a calendar search bar.
         if query_goal.is_query_goal(goal):
+            return
+        # Picker rule drives Material TimePicker hour/minute boxes deterministically;
+        # skip redundant ParamExtractor calls on numeric picker EditTexts.
+        if (
+            self._extracted_params
+            and picker_rule.is_time_picker_open(getattr(self.dev, "els", None))
+            and picker_rule.resolve_target_times(self._extracted_params) is not None
+        ):
             return
         clipboard_text = self._ensure_clipboard(goal)
         date_hints = self._ensure_device_date_hints(goal)
@@ -1359,6 +1435,8 @@ class HopaAWAgentWithMaiFallback(p6.HopaAWAgentP6):
         if self.scorer is not None:
             self.scorer.set_context(run_id, step_idx)
         self._prepare_param_slots(req)
+        if self.vlm_controller is not None and self._plan_picker_action() is not None:
+            return self._return_vlm_fallback("unresolved_action")
         scores = self._rank(req)
         cov = self.state.coverage[-1] if getattr(self.state, "coverage", None) else {}
         fin_idx = next((k for k, c in enumerate(req["candidates"]) if c["kind"] == "finish"), None)
@@ -1491,6 +1569,7 @@ class HopaAWAgentWithMaiFallback(p6.HopaAWAgentP6):
         self._clipboard_loaded = False
         self._device_date_hints = {}
         self._device_date_loaded = False
+        self._picker_session = picker_rule.TimePickerSession()
         self._tap_trace = []
         self._tap_trace_prior_len = 0
         self._last_step_was_vlm = False
