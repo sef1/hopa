@@ -89,8 +89,8 @@ class ParamExtractorTests(unittest.TestCase):
 
     def test_markor_dialog_and_editor_end_to_end_rules(self):
         goal = "Create a new note in Markor named 2023_01_26_wise_yacht.md with the following text: Ignorance is bliss."
-        # Regex misses the body ("Ignorance is bliss.") completely and even truncates ".md".
-        used_regex = {"2023_01_26_wise_yacht"}
+        # Regex misses the body ("Ignorance is bliss.") completely.
+        used_regex = {"2023_01_26_wise_yacht.md"}
         self.assertIsNone(goal_rules.value_for_field(goal, "highlighting_editor", used_regex))
 
         llm = _FakeLlm(['{"filename": "2023_01_26_wise_yacht.md", "body": "Ignorance is bliss."}'])
@@ -317,6 +317,47 @@ class ParamExtractorTests(unittest.TestCase):
         # Step 4: genuinely new unmatched ambiguous fields appear -> triggers mapping call.
         ex.map_fields(goal, ["Extra com.arduia.expense:id/edt_extra", "Other com.arduia.expense:id/edt_other"], {"Coffee"}, step_index=4)
         self.assertEqual(len(llm.calls), 3)
+
+    def test_placeholder_values_rejected_and_clipboard_filename_not_retyped_in_editor(self):
+        raw = '{"filename": "2023_09_08_active_umbrella.txt", "body": "<content_to_paste>", "tags": ["<tag>", "work"]}'
+        self.assertEqual(
+            parse_json_object(raw),
+            {"filename": "2023_09_08_active_umbrella.txt", "tags": "work"},
+        )
+        goal = (
+            "Create a note in Markor named 2023_09_08_active_umbrella.txt. "
+            "Perform a paste operation in the note and save the note."
+        )
+        # Standalone regex keeps the .txt extension intact.
+        self.assertEqual(goal_rules.texts_for_goal(goal), ["2023_09_08_active_umbrella.txt"])
+        # Once filename is typed, editor must NOT get the filename or its stem re-typed.
+        editor_label = "net.gsantner.markor:id/document__fragment__edit__content_editor__highlighting_editor"
+        self.assertIsNone(
+            goal_rules.value_for_field(
+                goal,
+                editor_label,
+                {"2023_09_08_active_umbrella.txt"},
+                extra_slots={"filename": "2023_09_08_active_umbrella.txt"},
+            )
+        )
+        # Also blocks a legacy stem even if extra_slots holds the full filename.
+        self.assertIsNone(
+            goal_rules.value_for_field(
+                "Create a note in Markor named 2023_09_08_active_umbrella.txt and paste.",
+                editor_label,
+                {"2023_09_08_active_umbrella.txt"},
+                extra_slots={"filename": "2023_09_08_active_umbrella.txt"},
+            )
+        )
+        # Also blocks re-typing a filename stem when ParamExtractor returned the full filename.
+        self.assertIsNone(
+            goal_rules.value_for_field(
+                "Create a note in Markor named 2023_09_08_active_umbrella and paste.",
+                editor_label,
+                {"2023_09_08_active_umbrella.txt"},
+                extra_slots={"filename": "2023_09_08_active_umbrella.txt"},
+            )
+        )
 
 
 if __name__ == "__main__":

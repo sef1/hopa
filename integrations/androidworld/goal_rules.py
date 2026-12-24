@@ -31,7 +31,7 @@ def app_for_goal(goal):
     return None
 
 _Q = re.compile(r"""["“'‘]([^"”’\n]{1,200}?)["”’'](?![a-z])""")
-_N = re.compile(r"(?:named|called|titled|with (?:the )?(?:name|title|text)|text)\s+([A-Za-z0-9_.@+\- ]{1,60}?)(?=(?:\s+(?:and|with|in|to|at|on|for)\b)|[.,;]|$)", re.I)
+_N = re.compile(r"(?:named|called|titled|with (?:the )?(?:name|title|text)|text)\s+([A-Za-z0-9_.@+\- ]{1,60}?)(?=(?:\s+(?:and|with|in|to|at|on|for)\b)|[.,;](?=\s|$)|$)", re.I)
 def texts_for_goal(goal):
     out = [m.group(1).strip() for m in _Q.finditer(goal)]
     if not out:
@@ -130,12 +130,27 @@ def value_for_field(goal, label, used, extra_slots=None, n_editable=None):
             return matched
         if _pe._matches_used_slot(label, extra_slots, used):
             return None
+        slot_norms = {" ".join(_pe._norm_tokens(str(sv))) for sv in extra_slots.values()}
+        used_slot_norms = [
+            " ".join(_pe._norm_tokens(str(sv)))
+            for sv in extra_slots.values()
+            if _pe.is_value_used(sv, used)
+        ]
         if has_quotes and n_editable is not None and n_editable > 1:
-            slot_norms = {" ".join(_pe._norm_tokens(str(sv))) for sv in extra_slots.values()}
             for q in v["quoted"]:
-                if q not in used and " ".join(_pe._norm_tokens(q)) not in slot_norms:
+                if q in used or _pe.is_value_used(q, used):
+                    continue
+                if " ".join(_pe._norm_tokens(q)) not in slot_norms:
                     return q
             return None
+        for q in v["quoted"]:
+            if q in used or _pe.is_value_used(q, used):
+                continue
+            q_norm = " ".join(_pe._norm_tokens(q))
+            if q_norm and any(q_norm in usn for usn in used_slot_norms):
+                continue
+            return q
+        return None
     for q in v["quoted"]:
         if q not in used: return q
     return None

@@ -17,6 +17,7 @@ from typing import Any, Dict, Iterable, List, Optional, Tuple
 _THINK_RE = re.compile(r"<think(?:ing)?>.*?</think(?:ing)?>", re.IGNORECASE | re.DOTALL)
 _FENCE_RE = re.compile(r"^```(?:json)?\s*|\s*```$", re.IGNORECASE)
 _TRAILING_COMMA_RE = re.compile(r",\s*([}\]])")
+_PLACEHOLDER_VAL_RE = re.compile(r"^<[a-z0-9_ -]+>$", re.I)
 _NON_ALNUM_RE = re.compile(r"[^a-z0-9]+")
 _CAMEL_RE = re.compile(r"([a-z0-9])([A-Z])")
 _LIST_JOIN_KEYS = frozenset((
@@ -295,7 +296,7 @@ def parse_json_object_with_lists(raw_text: str) -> Tuple[Dict[str, str], Dict[st
                     s = str(item).strip()
                 else:
                     continue
-                if s and s.lower() not in ("none", "null", "n/a", "<none>"):
+                if s and s.lower() not in ("none", "null", "n/a", "<none>") and not _PLACEHOLDER_VAL_RE.fullmatch(s):
                     items.append(s)
             if not items:
                 continue
@@ -303,7 +304,7 @@ def parse_json_object_with_lists(raw_text: str) -> Tuple[Dict[str, str], Dict[st
             val = ", ".join(items)
         else:
             continue
-        if not val or val.lower() in ("none", "null", "n/a", "<none>"):
+        if not val or val.lower() in ("none", "null", "n/a", "<none>") or _PLACEHOLDER_VAL_RE.fullmatch(val):
             continue
         out[key] = val
     return out, raw_lists

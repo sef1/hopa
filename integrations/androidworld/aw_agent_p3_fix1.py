@@ -376,6 +376,21 @@ class AWDevice(hopa_rpc.Device):
         rid = (getattr(e, "resource_id", None) or "").lower()
         return any(k in rid for k in ("content_editor", "note_editor", "document__fragment__edit__content"))
     @classmethod
+    def _is_compact_numeric_input(cls, e, screen=(1080, 2400)):
+        """True for compact 1-2 digit numeric chips (e.g. Material TimePicker hour/minute
+        boxes) where KEYCODE_DEL on an empty box jumps focus to the previous field."""
+        if e is None:
+            return False
+        cur = (getattr(e, "text", None) or "").strip()
+        if not (1 <= len(cur) <= 2 and cur.isdigit()):
+            return False
+        b = getattr(e, "bbox_pixels", None)
+        if b is None:
+            return False
+        sw = max(1, int(screen[0] or 1080))
+        w, h = b.x_max - b.x_min, b.y_max - b.y_min
+        return 0 < w <= int(0.45 * sw) and 0 < h < 240
+    @classmethod
     def _should_clear_before_type(cls, e):
         """Clear existing text only when replacing a placeholder/hint or single-line value;
         never wipe existing multi-line/note editor content or unknown targets (ref=None)."""
@@ -454,12 +469,21 @@ class AWDevice(hopa_rpc.Device):
                 adb_utils.tap_screen(int(tap_xy[0]), int(tap_xy[1]), self.env.controller)
                 time.sleep(self.TYPE_FOCUS_SLEEP)
             if clear:
-                adb_utils.issue_generic_request(
-                    ["shell", "input", "keycombination", "113", "29", "&&", "input", "keyevent", "67"],
-                    self.env.controller,
-                )
-                time.sleep(self.TYPE_CLEAR_SLEEP)
-                self._verify_and_finish_clear(e, tap_xy)
+                if self._is_compact_numeric_input(e, self.screen):
+                    # Select-all without KEYCODE_DEL: AndroidX Material TimePicker moves
+                    # focus from minute back to hour on KEYCODE_DEL when emptied.
+                    adb_utils.issue_generic_request(
+                        ["shell", "input", "keycombination", "113", "29"],
+                        self.env.controller,
+                    )
+                    time.sleep(self.TYPE_CLEAR_SLEEP)
+                else:
+                    adb_utils.issue_generic_request(
+                        ["shell", "input", "keycombination", "113", "29", "&&", "input", "keyevent", "67"],
+                        self.env.controller,
+                    )
+                    time.sleep(self.TYPE_CLEAR_SLEEP)
+                    self._verify_and_finish_clear(e, tap_xy)
             if text:
                 adb_utils.type_text(text, self.env.controller, timeout_sec=10)
             self.exec_total += time.time() - _t

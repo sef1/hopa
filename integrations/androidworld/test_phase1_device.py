@@ -271,6 +271,18 @@ class AWDeviceSafeTypeTests(unittest.TestCase):
         m_type.assert_called_once_with("hello", self.env.controller, timeout_sec=10)
         m_enter.assert_not_called()
 
+    def test_compact_numeric_timepicker_selects_all_without_delete(self):
+        minute_chip = _elem(text="00", rid=None, bbox=(571, 723, 823, 933))
+        m_tap, m_req, m_type, m_enter = self._run_type(minute_chip, "30", ref="i0")
+        m_tap.assert_called_once_with(697, 828, self.env.controller)
+        # Must send Ctrl+A only (no KEYCODE_DEL=67, which jumps focus back to hour).
+        m_req.assert_called_once_with(
+            ["shell", "input", "keycombination", "113", "29"],
+            self.env.controller,
+        )
+        m_type.assert_called_once_with("30", self.env.controller, timeout_sec=10)
+        m_enter.assert_not_called()
+
 
 class AWDeviceRecoveryAndLaunchTests(unittest.TestCase):
     def test_launch_resolves_package_and_retries_start_activity(self):
