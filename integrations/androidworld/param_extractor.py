@@ -728,6 +728,22 @@ def _is_grounded_dropdown_or_bool(slot_key: str, value: str, corpus: str) -> boo
     return False
 
 
+def _composed_path_basename(value: str, corpus: str) -> Optional[str]:
+    """If `value` is a composed `dir/file` path with both parts grounded in `corpus`, return `file`."""
+    if "/" not in (value or ""):
+        return None
+    parent, base = (value or "").rsplit("/", 1)
+    parent, base = parent.strip(), base.strip()
+    if not parent or not base or base not in (corpus or ""):
+        return None
+    if parent in corpus:
+        return base
+    p_norm = " ".join(_norm_tokens(parent))
+    if p_norm and p_norm in " ".join(_norm_tokens(corpus)):
+        return base
+    return None
+
+
 def _is_grounded_value(
     slot_key: str,
     value: str,
@@ -897,10 +913,15 @@ class ParamExtractor:
             multi_count = 0
             for k, v in parsed.items():
                 if k in raw_lists:
-                    grounded_items = [
-                        it for it in raw_lists[k]
-                        if _is_grounded_value(k, it, goal, clean_hints)
-                    ]
+                    corpus_hints = " ".join([goal] + list(clean_hints.values()))
+                    grounded_items = []
+                    for it in raw_lists[k]:
+                        if _is_grounded_value(k, it, goal, clean_hints):
+                            grounded_items.append(it)
+                        else:
+                            base = _composed_path_basename(it, corpus_hints)
+                            if base is not None:
+                                grounded_items.append(base)
                     if grounded_items:
                         k_low = k.strip().lower()
                         distinct = []

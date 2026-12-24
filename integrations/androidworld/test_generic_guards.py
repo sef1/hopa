@@ -191,6 +191,53 @@ class GenericGuardsTests(unittest.TestCase):
         self.assertEqual(q.active_item(), {"name": "Lunch", "amount": "12.50", "category": "Others"})
         self.assertIn("active item 2/2", q.prompt_hint())
 
+        # "Add to playlist" opens the dialog; it must NOT prematurely advance the queue.
+        q_pl = gg.MultiItemQueue.from_raw_lists({"playlist_files": ["clip1.mp4", "clip2.mp4", "clip3.mp4"]})
+        self.assertFalse(
+            q_pl.advance_if_saved(
+                prior=[{"action_type": "click"}],
+                prior_labels={0: "Add to playlist"},
+                screen_hash="H3",
+                els=[],
+            )
+        )
+        self.assertTrue(
+            q_pl.advance_if_saved(
+                prior=[{"action_type": "click"}, {"action_type": "click"}],
+                prior_labels={0: "Add to playlist", 1: "SAVE"},
+                screen_hash="H4",
+                els=[],
+            )
+        )
+        self.assertEqual(q_pl.active_item(), {"playlist_files": "clip2.mp4"})
+        # After all items are saved, queue marks COMPLETE and stops re-prompting the last item.
+        self.assertTrue(
+            q.advance_if_saved(
+                prior=[{"action_type": "click"}, {"action_type": "click"}],
+                prior_labels={0: "SAVE", 1: "SAVE"},
+                screen_hash="H5",
+                els=[],
+            )
+        )
+        self.assertTrue(q.is_complete())
+        self.assertEqual(q.active_item(), {})
+        self.assertIn("COMPLETE (2/2 items saved)", q.prompt_hint())
+
+    def test_composed_path_basename_grounding(self):
+        import param_extractor as pe
+
+        goal = (
+            'Create a playlist titled "Series" with the following files '
+            "(located in Internal Memory/Videos), in order: clip_1.mp4, clip_2.mp4"
+        )
+        raw = (
+            '{"title": "Series", "playlist_files": '
+            '["Internal Memory/Videos/clip_1.mp4", "Internal Memory/Videos/clip_2.mp4"]}'
+        )
+        ex = pe.ParamExtractor(type("L", (), {"complete": lambda _s, *a, **k: type("R", (), {"text": raw})()})())
+        ex.ensure_goal_values(goal)
+        self.assertEqual(ex._multi_item_slots["playlist_files"], ["clip_1.mp4", "clip_2.mp4"])
+
     def test_query_observation_buffer_accumulates_prior_screens(self):
         buf = gg.QueryObservationBuffer()
         buf.record("H1", [_El(text="Oct 01"), _El(text="Running 5.2 km")])

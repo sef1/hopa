@@ -470,10 +470,12 @@ class MultiItemQueue:
         return cls(items) if len(items) >= 2 else None
 
     def active_item(self) -> Dict[str, str]:
-        if not self.items:
+        if not self.items or self.current_idx >= len(self.items):
             return {}
-        idx = min(self.current_idx, len(self.items) - 1)
-        return dict(self.items[idx])
+        return dict(self.items[self.current_idx])
+
+    def is_complete(self) -> bool:
+        return bool(self.items) and self.current_idx >= len(self.items)
 
     def advance_if_saved(
         self,
@@ -483,11 +485,11 @@ class MultiItemQueue:
         screen_hash: str,
         els: Any,
     ) -> bool:
-        """Advance cursor when a Save/Done/Add click closed or reset the item form."""
-        if not self.items or self.current_idx >= len(self.items) - 1 or not prior:
+        """Advance cursor when a Save/Done/Create click closed or reset the item form."""
+        if not self.items or self.current_idx >= len(self.items) or not prior:
             return False
         pl = prior_labels if isinstance(prior_labels, dict) else {}
-        save_re = re.compile(r"^(?:save|done|ok|create)$|add to playlist", re.I)
+        save_re = re.compile(r"^(?:save|done|ok|create)$", re.I)
         has_editable = any(
             _el_bool(e, "is_visible", True) and _el_bool(e, "is_editable", False)
             for e in (els or ())
@@ -501,7 +503,7 @@ class MultiItemQueue:
             lbl = str(pl.get(idx) or act.get("label") or "").strip()
             if lbl and save_re.search(lbl) and (idx, "") not in self.seen_save_sigs:
                 self.seen_save_sigs.add((idx, ""))
-                if self.current_idx < len(self.items) - 1:
+                if self.current_idx < len(self.items):
                     self.current_idx += 1
                     return True
         return False
@@ -509,8 +511,13 @@ class MultiItemQueue:
     def prompt_hint(self) -> str:
         if len(self.items) < 2:
             return ""
-        cur = min(self.current_idx + 1, len(self.items))
         total = len(self.items)
+        if self.is_complete():
+            return (
+                f"Multi-item queue COMPLETE ({total}/{total} items saved). "
+                "Stop and finish/terminate now — do NOT add or repeat earlier items."
+            )
+        cur = self.current_idx + 1
         fields = ", ".join(f"{k}='{v}'" for k, v in self.active_item().items())
         return (
             f"Multi-item queue (active item {cur}/{total}): handle ONLY {{{fields}}} now, "
