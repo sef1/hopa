@@ -671,7 +671,7 @@ class MultiItemQueue:
 class QueryObservationBuffer:
     """Compact cross-screen A11y snippet accumulator for multi-screen IR query episodes."""
 
-    def __init__(self, max_screens: int = 6, max_chars_per_screen: int = 240) -> None:
+    def __init__(self, max_screens: int = 12, max_chars_per_screen: int = 420) -> None:
         self.max_screens = max_screens
         self.max_chars_per_screen = max_chars_per_screen
         self._seen_hashes: Dict[str, int] = {}
@@ -714,5 +714,5 @@ class QueryObservationBuffer:
         prior = [(i + 1, s) for i, (h, s) in enumerate(self._entries) if h != current_hash]
         if not prior:
             return ""
-        lines = [f"Screen #{idx}: {txt}" for idx, txt in prior[-4:]]
+        lines = [f"Screen #{idx}: {txt}" for idx, txt in prior[-8:]]
         return "Previously viewed screens (for multi-screen comparison/counts):\n" + "\n".join(lines)

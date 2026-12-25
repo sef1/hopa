@@ -1032,6 +1032,41 @@ def _actions_match_coarse(a: Dict[str, Any], b: Dict[str, Any]) -> bool:
     return json.dumps(a, sort_keys=True) == json.dumps(b, sort_keys=True)
 
 
+def _swipe_direction(act: Dict[str, Any]) -> str:
+    d = str(act.get("direction") or "").strip().lower()
+    if d in ("up", "down", "left", "right"):
+        return d
+    s, e = act.get("start_coordinate"), act.get("end_coordinate")
+    if isinstance(s, (list, tuple)) and len(s) >= 2 and isinstance(e, (list, tuple)) and len(e) >= 2:
+        dx = int(e[0]) - int(s[0])
+        dy = int(e[1]) - int(s[1])
+        if abs(dy) >= abs(dx) and abs(dy) >= 40:
+            return "up" if dy < 0 else "down"
+        if abs(dx) > abs(dy) and abs(dx) >= 40:
+            return "left" if dx < 0 else "right"
+    return ""
+
+
+def _detect_repeated_swipes(trajectory: Any, min_run: int = 4) -> Optional[Tuple[str, int]]:
+    """Return ``(direction, count)`` when the last `min_run`+ VLM actions are same-direction swipes."""
+    if not trajectory or len(trajectory) < min_run:
+        return None
+    dirs: List[str] = []
+    for item in reversed(trajectory):
+        act = getattr(item, "action", item)
+        if not isinstance(act, dict) or str(act.get("action") or "").lower() != "swipe":
+            break
+        d = _swipe_direction(act)
+        if not d:
+            break
+        if dirs and d != dirs[0]:
+            break
+        dirs.append(d)
+    if len(dirs) >= min_run:
+        return dirs[0], len(dirs)
+    return None
+
+
 def _detect_trajectory_oscillation(trajectory: Any) -> Optional[Tuple[str, str]]:
     """Return ``(desc_a, desc_b)`` when the last 4 VLM actions alternate A -> B -> A -> B."""
     if not trajectory or len(trajectory) < 4:
@@ -1572,6 +1607,9 @@ class MaiUiFallbackController:
             and self._seen_action_screens.get(self._last_act_sig, 0) >= 1
         )
         osc_pair = _detect_trajectory_oscillation(self.trajectory)
+        swipe_run = _detect_repeated_swipes(self.trajectory)
+        last_traj_act = getattr(self.trajectory[-1], "action", None) if self.trajectory else None
+        last_was_swipe = isinstance(last_traj_act, dict) and str(last_traj_act.get("action") or "").lower() == "swipe"
         loop_warning = early_loop_warning
         if osc_pair and not loop_warning:
             desc_a, desc_b = osc_pair
@@ -1580,11 +1618,25 @@ class MaiUiFallbackController:
                 f"({desc_a} <-> {desc_b}). Do NOT repeat either one — inspect the "
                 "screen and pick a different control (e.g. Save/Done/Confirm if fields are already set)."
             )
+        elif repeat_risk and last_was_swipe and not loop_warning:
+            desc = self._last_action_desc or "previous swipe"
+            loop_warning = (
+                f"Scroll edge reached: your last swipe ({desc}) left the screen unchanged — "
+                "you are at the top/bottom of the scrollable list. Do NOT swipe in this "
+                "direction again; answer from collected observations or switch view/filter."
+            )
         elif repeat_risk and not loop_warning:
             desc = self._last_action_desc or "previous action"
             loop_warning = (
                 f"Your last action ({desc}) left the screen unchanged — pick a "
                 "different control or action instead of repeating it."
+            )
+        elif swipe_run and not loop_warning:
+            sdir, scnt = swipe_run
+            loop_warning = (
+                f"Repeated scrolling detected: you have swiped {sdir} {scnt} times in a row. "
+                "Stop blind scrolling — use the collected observations to answer, open a filter/sort, "
+                "or change direction if needed."
             )
         call_temperature = (
             float(temperature_override)
@@ -1722,8 +1774,13 @@ class MaiUiFallbackController:
                         "action": act,
                     }
 
-        # Loop detection on unchanged screen hash
-        sig = json.dumps(act, sort_keys=True) + "|" + screen_hash
+        # Loop detection on unchanged screen hash (coarse swipe direction prevents
+        # minor coordinate jitter from bypassing scroll-edge termination).
+        if kind == "swipe":
+            sdir = _swipe_direction(act) or "unknown"
+            sig = f"swipe:{sdir}|{screen_hash}"
+        else:
+            sig = json.dumps(act, sort_keys=True) + "|" + screen_hash
         self._seen_action_screens[sig] = self._seen_action_screens.get(sig, 0) + 1
         self._last_act_sig = sig
         self._last_action_desc = _format_action_desc(act, elements=elements)

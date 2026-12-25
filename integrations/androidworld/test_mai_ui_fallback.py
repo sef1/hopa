@@ -492,6 +492,35 @@ class MaiUiFallbackTests(unittest.TestCase):
         prompt = vlm.calls[-1][0][-1]["content"]
         self.assertIn("Loop detected: you have alternated", prompt)
 
+    def test_repeated_swipes_and_coarse_swipe_loop_detection(self):
+        from mai_ui_fallback import _TrajectoryItem, _detect_repeated_swipes, _swipe_direction
+        self.assertEqual(_swipe_direction({"start_coordinate": [500, 800], "end_coordinate": [500, 300]}), "up")
+        self.assertEqual(_swipe_direction({"start_coordinate": [499, 750], "end_coordinate": [499, 250]}), "up")
+        self.assertEqual(_swipe_direction({"start_coordinate": [500, 200], "end_coordinate": [500, 800]}), "down")
+        traj = [
+            _TrajectoryItem(0, "", {"action": "swipe", "start_coordinate": [500, 700], "end_coordinate": [500, 300]}),
+            _TrajectoryItem(1, "", {"action": "swipe", "start_coordinate": [499, 750], "end_coordinate": [499, 250]}),
+            _TrajectoryItem(2, "", {"action": "swipe", "start_coordinate": [498, 800], "end_coordinate": [498, 200]}),
+            _TrajectoryItem(3, "", {"action": "swipe", "start_coordinate": [500, 850], "end_coordinate": [500, 200]}),
+        ]
+        self.assertEqual(_detect_repeated_swipes(traj), ("up", 4))
+        # Jittered swipes on the same unchanged screen trigger vlm_loop_detected via coarse swipe key.
+        vlm = _StubVlm([
+            '<thinking>s1</thinking><tool_call>{"name":"mobile_use","arguments":{"action":"swipe","start_coordinate":[500,700],"end_coordinate":[500,300]}}</tool_call>',
+            '<thinking>s2</thinking><tool_call>{"name":"mobile_use","arguments":{"action":"swipe","start_coordinate":[499,760],"end_coordinate":[499,260]}}</tool_call>',
+            '<thinking>s3</thinking><tool_call>{"name":"mobile_use","arguments":{"action":"swipe","start_coordinate":[498,820],"end_coordinate":[498,210]}}</tool_call>',
+        ])
+        ctrl = MaiUiFallbackController(vlm, config=MaiUiConfig(temperature=0.0, loop_repeat_threshold=3))
+        r1 = ctrl.decide(request_id="sw", goal="Find item", step=0, screenshot_bytes=b"\x89PNG\r\n\x1a\n", screen_width=1080, screen_height=2400, screen_hash="SAME")
+        self.assertFalse(r1["stop"])
+        r2 = ctrl.decide(request_id="sw", goal="Find item", step=1, screenshot_bytes=b"\x89PNG\r\n\x1a\n", screen_width=1080, screen_height=2400, screen_hash="SAME")
+        self.assertFalse(r2["stop"])
+        # Scroll-edge warning injected on the 2nd call when the 1st swipe left the screen unchanged.
+        self.assertIn("Scroll edge reached", vlm.calls[1][0][-1]["content"])
+        r3 = ctrl.decide(request_id="sw", goal="Find item", step=2, screenshot_bytes=b"\x89PNG\r\n\x1a\n", screen_width=1080, screen_height=2400, screen_hash="SAME")
+        self.assertTrue(r3["stop"])
+        self.assertEqual(r3["reason"], "vlm_loop_detected")
+
 
 if __name__ == "__main__":
     unittest.main()
