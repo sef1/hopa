@@ -376,6 +376,22 @@ class ParamExtractorTests(unittest.TestCase):
         # Only 2 total calls (one per unique hints_key), never re-extracting on alternation.
         self.assertEqual(len(llm.calls), 2)
 
+    def test_app_for_goal_ignores_app_words_inside_filenames(self):
+        # Filename "holiday_photos.jpg" must not trigger Google Photos; "filesystem" maps to Files.
+        self.assertEqual(
+            goal_rules.app_for_goal(
+                "Move the file holiday_photos.jpg from Podcasts within the sdk_gphone_x86_64 storage area to DCIM in the Android filesystem."
+            ),
+            "files",
+        )
+        self.assertEqual(
+            goal_rules.app_for_goal("Create a note in Markor named my_camera_clock.txt"),
+            "markor",
+        )
+        self.assertIsNone(
+            goal_rules.app_for_goal("Copy the following text to the clipboard: Tracking #: 5K672F4C")
+        )
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=1)

@@ -465,7 +465,9 @@ def build_holo_system_prompt(available_apps: Optional[List[str]] = None) -> str:
         f"Available apps: {apps_json}.\n\n"
         "End the task by calling the `answer` tool with the final text or the "
         "`terminate` tool with a status. Only call `answer` once the requested "
-        "result is visible on screen."
+        "result is visible on screen. NEVER call `ask_user` — there is no human "
+        "user available to reply; use the exact literal names and values from the "
+        "goal, inspect the screen (scroll/open/back as needed), and proceed autonomously."
     )
 
 

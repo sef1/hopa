@@ -6,7 +6,7 @@ texts_for_goal: quoted strings, in goal order, then 'named/called/titled/with na
 Both return None/[] when nothing matches; the caller records that as unsupported.
 """
 import re
-KEYWORD_APPS = {"contact": "contacts"}
+KEYWORD_APPS = {"contact": "contacts", "filesystem": "files"}
 SETTINGS_KW = ("wifi", "wi-fi", "bluetooth", "brightness", "volume", "airplane", "do not disturb", "dark mode")
 
 def _vocab():
@@ -22,7 +22,7 @@ def app_for_goal(goal):
     if _VOCAB is None: _VOCAB = _vocab()
     g = goal.lower()
     for n in _VOCAB:
-        if re.search(r"(?<![a-z0-9])" + re.escape(n.lower()) + r"(?![a-z0-9])", g):
+        if re.search(r"(?<![a-z0-9_.\-/])" + re.escape(n.lower()) + r"(?![a-z0-9_.\-/])", g):
             return n
     for k, a in KEYWORD_APPS.items():
         if k in g: return a
