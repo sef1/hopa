@@ -392,6 +392,7 @@ class HopaAWAgentWithMaiFallback(p6.HopaAWAgentP6):
                 telemetry_logger=self.telemetry_logger,
                 model_name=self.mai_config.model_name,
                 quantization=self.mai_config.quantization,
+                max_tokens=384,
             )
             if vlm_client is not None and not isinstance(vlm_client, _MockMaiUiVlm)
             else None
@@ -1256,6 +1257,17 @@ class HopaAWAgentWithMaiFallback(p6.HopaAWAgentP6):
         # Read-only query goals have nothing to type; extracting slots would only
         # waste latency and can mis-fire on e.g. a calendar search bar.
         if query_goal.is_query_goal(goal):
+            return
+        # External-source / resend / forward goals do not contain the literal data
+        # to enter in the goal text; extracting slots causes hallucinated values
+        # (e.g. using a source filename like 'recipes.txt' as a new item title).
+        if re.search(
+            r"(?i)(?:\bfrom\s+(?:the\s+)?(?:gallery|markor|images?|videos?)\b|"
+            r"\bfrom\s+[\w.\-]+\.(?:txt|md|csv|json|png|jpg|jpeg|mp4)\b|"
+            r"\bthat\s+.+?\s+just\s+sent\b|\bresend\b)",
+            goal or "",
+        ):
+            self._extracted_params = None
             return
         # Picker rule drives Material TimePicker hour/minute boxes deterministically;
         # skip redundant ParamExtractor calls on numeric picker EditTexts.
