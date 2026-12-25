@@ -646,6 +646,32 @@ class HopaAWAgentWithMaiFallback(p6.HopaAWAgentP6):
         )
 
     @staticmethod
+    def _pending_repeat_hint(
+        extracted_params: Optional[dict],
+        visible_blob: str,
+        picker_open: bool = False,
+    ) -> str:
+        """Emit a generic reminder when an extracted repeat/recurrence value isn't shown yet."""
+        if picker_open or not extracted_params:
+            return ""
+        raw_rep = str(
+            extracted_params.get("repeat")
+            or extracted_params.get("recurrence")
+            or extracted_params.get("repeats")
+            or ""
+        ).strip()
+        if not raw_rep or raw_rep.lower() in ("none", "never", "no", "false", "once"):
+            return ""
+        rep_low = raw_rep.lower()
+        blob = (visible_blob or "").lower()
+        if re.search(rf"\b{re.escape(rep_low)}\b", blob):
+            return ""
+        return (
+            f"Pending repeat setting: '{raw_rep}' is not shown yet — "
+            f"set recurrence to {raw_rep} before saving."
+        )
+
+    @staticmethod
     def _extracted_category_values(extracted_params: Optional[dict]) -> list[str]:
         if not extracted_params:
             return []
@@ -909,6 +935,9 @@ class HopaAWAgentWithMaiFallback(p6.HopaAWAgentP6):
                 et_hint = self._derived_end_time_hint(extracted, visible_blob, picker_open=bool(pk_hint))
                 if et_hint:
                     focus_hints.append(et_hint)
+                rep_hint = self._pending_repeat_hint(extracted, visible_blob, picker_open=bool(pk_hint))
+                if rep_hint:
+                    focus_hints.append(rep_hint)
                 if not pk_hint:
                     sc_hint = generic_guards.scrollable_unfilled_hint(
                         els, pending_scroll_vals, vis_editables, screen=screen_pair
@@ -1283,7 +1312,7 @@ class HopaAWAgentWithMaiFallback(p6.HopaAWAgentP6):
                 if callable(next_fn) and self._extracted_params is not None:
                     prior_labels = getattr(self.dev, "prior_labels", None) or {}
                     used_all = set(typed_used) | {str(v).strip() for v in prior_labels.values() if v}
-                    nxt = next_fn(used_all, goal=goal, request_id=run_id, step_index=step_idx)
+                    nxt = next_fn(used_all, goal=goal, request_id=run_id, step_index=step_idx, **hint_kwargs)
                     if nxt:
                         merged_multi = dict(self._extracted_params)
                         merged_multi.update(nxt)
@@ -1335,7 +1364,7 @@ class HopaAWAgentWithMaiFallback(p6.HopaAWAgentP6):
             if skill is not None and (getattr(skill, "multi_item", False) or getattr(skill, "suppress_early_commit", False)):
                 has_multi_fn = getattr(self.param_extractor, "has_unfilled_multi_items", None)
                 if callable(has_multi_fn) and has_multi_fn(
-                    goal, typed_used, request_id=run_id, step_index=step_idx
+                    goal, typed_used, request_id=run_id, step_index=step_idx, **hint_kwargs
                 ):
                     self.allow_commit = False
                 prior_labels = getattr(self.dev, "prior_labels", None) or {}
@@ -1409,8 +1438,10 @@ class HopaAWAgentWithMaiFallback(p6.HopaAWAgentP6):
                     return False
         if self.param_extractor is not None and self._extracted_params:
             run_id = getattr(self, "_current_run_id", "aw-ep-0")
+            date_hints = self._ensure_device_date_hints(goal)
+            hint_kwargs: dict[str, Any] = {"context_hints": date_hints} if date_hints else {}
             if self.param_extractor.pending_values(
-                goal, typed_used | satisfied_label_vals, request_id=run_id, step_index=step_idx
+                goal, typed_used | satisfied_label_vals, request_id=run_id, step_index=step_idx, **hint_kwargs
             ):
                 return False
         clip = (self._extracted_params or {}).get("clipboard_content")
@@ -1484,6 +1515,24 @@ class HopaAWAgentWithMaiFallback(p6.HopaAWAgentP6):
         if self.vlm_controller is not None and self._plan_picker_action() is not None:
             return self._return_vlm_fallback("unresolved_action")
         scores = self._rank(req)
+        if not picker_rule.is_time_picker_open(getattr(self.dev, "els", None)):
+            cands = req.get("candidates") or ()
+            cur_els = getattr(self.dev, "els", None) or ()
+            ext_params = getattr(self, "_extracted_params", None)
+            sat_idxs = generic_guards.satisfied_date_row_indices(cands, cur_els, ext_params)
+            time_targets = picker_rule.resolve_target_times(ext_params)
+            if time_targets:
+                sat_idxs.extend(
+                    generic_guards.satisfied_time_row_indices(
+                        cands,
+                        cur_els,
+                        start_24=time_targets.get("start_24", ""),
+                        end_24=time_targets.get("end_24", ""),
+                    )
+                )
+            for sk in sat_idxs:
+                if 0 <= sk < len(scores):
+                    scores[sk] = -1e30
         cov = self.state.coverage[-1] if getattr(self.state, "coverage", None) else {}
         fin_idx = next((k for k, c in enumerate(req["candidates"]) if c["kind"] == "finish"), None)
         # Preserve valid rule-level finishes (cap, commit) and post-action completion

@@ -817,6 +817,10 @@ class ParamExtractor:
         self._field_cache: Dict[Tuple[Any, ...], Dict[str, str]] = {}
         self._mapped_by_hints: Dict[Tuple[Tuple[str, str], ...], Dict[str, str]] = {}
         self._seen_mapped_struct_keys: Dict[Tuple[Tuple[str, str], ...], set] = {}
+        self._goal_cache: Dict[
+            Tuple[str, Tuple[Tuple[str, str], ...]],
+            Tuple[Dict[str, str], Dict[str, List[str]], int],
+        ] = {}
 
     def reset(self) -> None:
         self._goal = None
@@ -827,6 +831,7 @@ class ParamExtractor:
         self._field_cache.clear()
         self._mapped_by_hints.clear()
         self._seen_mapped_struct_keys.clear()
+        self._goal_cache.clear()
 
     def _run_text_completion(
         self,
@@ -889,6 +894,16 @@ class ParamExtractor:
         clean_hints, hints_key = self._clean_hints(context_hints)
         if self._goal == goal and self._goal_hints_key == hints_key and self._goal_slots is not None:
             return dict(self._goal_slots)
+        cache_key = (goal, hints_key)
+        cached = self._goal_cache.get(cache_key)
+        if cached is not None:
+            c_slots, c_multi, c_cnt = cached
+            self._goal = goal
+            self._goal_hints_key = hints_key
+            self._goal_slots = dict(c_slots)
+            self._multi_item_slots = {k: list(v) for k, v in c_multi.items()}
+            self._multi_item_count = c_cnt
+            return dict(self._goal_slots)
         self._goal = goal
         self._goal_hints_key = hints_key
         self._multi_item_slots.clear()
@@ -944,6 +959,11 @@ class ParamExtractor:
             self._goal_slots = slots_out
             self._multi_item_slots = multi_slots
             self._multi_item_count = multi_count
+            self._goal_cache[cache_key] = (
+                dict(slots_out),
+                {k: list(v) for k, v in multi_slots.items()},
+                multi_count,
+            )
         except Exception:
             self._goal_slots = {}
             self._multi_item_slots = {}

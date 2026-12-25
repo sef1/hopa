@@ -114,6 +114,119 @@ def classify_goal_intents(goal: str, base_verb: Optional[str] = None) -> Tuple[s
     return tuple(intents)
 
 
+_ISO_YMD_RE = re.compile(r"^(\d{4})-(\d{2})-(\d{2})$")
+_DATE_RID_RE = re.compile(r"(?i)(?:^|[_:/])(?:event_)?(?:start_)?date$")
+_MONTH_NAMES = (
+    ("jan", "january"), ("feb", "february"), ("mar", "march"), ("apr", "april"),
+    ("may", "may"), ("jun", "june"), ("jul", "july"), ("aug", "august"),
+    ("sep", "sept", "september"), ("oct", "october"), ("nov", "november"), ("dec", "december"),
+)
+
+
+def date_text_matches_iso(text: str, iso_date: str) -> bool:
+    """True when a visible date-row label (e.g. 'October 15 (Sun)' or '2023-10-15') matches `YYYY-MM-DD`."""
+    m = _ISO_YMD_RE.fullmatch((iso_date or "").strip())
+    if not m or not text:
+        return False
+    yyyy, mm, dd = int(m.group(1)), int(m.group(2)), int(m.group(3))
+    if not (1 <= mm <= 12 and 1 <= dd <= 31):
+        return False
+    s = text.strip().lower()
+    if f"{yyyy:04d}-{mm:02d}-{dd:02d}" in s:
+        return True
+    if re.search(rf"(?<!\d)0?{mm}/0?{dd}(?:/{yyyy:04d})?(?!\d)", s):
+        return True
+    mon_pat = "|".join(re.escape(tok) for tok in _MONTH_NAMES[mm - 1])
+    return bool(
+        re.search(rf"\b(?:{mon_pat})\.?\s+0?{dd}(?!\d)", s)
+        or re.search(rf"(?<!\d)0?{dd}\s+(?:{mon_pat})\.?\b", s)
+    )
+
+
+def satisfied_date_row_indices(
+    candidates: Sequence[Dict[str, Any]],
+    els: Sequence[Any],
+    extracted_params: Optional[Dict[str, Any]],
+) -> List[int]:
+    """Return candidate indices whose form start_date/date row already displays the extracted ISO date."""
+    if not extracted_params or not candidates or not els:
+        return []
+    iso = str(extracted_params.get("start_date") or extracted_params.get("date") or "").strip()
+    if not _ISO_YMD_RE.fullmatch(iso):
+        return []
+    hits: List[int] = []
+    for k, c in enumerate(candidates):
+        if not isinstance(c, dict) or c.get("kind") != "node":
+            continue
+        ref = str(c.get("ref") or "")
+        if not (ref.startswith("i") and ref[1:].isdigit()):
+            continue
+        idx = int(ref[1:])
+        if not (0 <= idx < len(els)):
+            continue
+        el = els[idx]
+        rid = _el_str(el, "resource_id", "rid")
+        rid_tail = rid.split(":id/", 1)[-1] if ":id/" in rid else rid
+        if not _DATE_RID_RE.search(rid_tail):
+            continue
+        txt = _el_str(el, "text", "content_description", "description")
+        if date_text_matches_iso(txt, iso):
+            hits.append(k)
+    return hits
+
+
+_HHMM_24_RE = re.compile(r"^(\d{2}):(\d{2})$")
+_START_TIME_RID_RE = re.compile(r"(?i)(?:^|[_:/])(?:event_)?start_time$")
+_END_TIME_RID_RE = re.compile(r"(?i)(?:^|[_:/])(?:event_)?end_time$")
+
+
+def time_text_matches_hhmm(text: str, hhmm_24: str) -> bool:
+    """True when a visible time-row label matches target `HH:MM` (24h or 12h form)."""
+    m = _HHMM_24_RE.fullmatch((hhmm_24 or "").strip())
+    if not m or not text:
+        return False
+    hh, mm = int(m.group(1)), int(m.group(2))
+    if not (0 <= hh <= 23 and 0 <= mm <= 59):
+        return False
+    s = text.strip().lower()
+    t24 = f"{hh:02d}:{mm:02d}"
+    if re.search(rf"(?<!\d){re.escape(t24)}(?!\d)", s):
+        return True
+    h12 = hh % 12 or 12
+    ap = "pm" if hh >= 12 else "am"
+    return bool(re.search(rf"(?<!\d){h12}:{mm:02d}\s*{ap}\b", s))
+
+
+def satisfied_time_row_indices(
+    candidates: Sequence[Dict[str, Any]],
+    els: Sequence[Any],
+    start_24: str = "",
+    end_24: str = "",
+) -> List[int]:
+    """Return candidate indices whose form start_time/end_time row already matches target times."""
+    if (not start_24 and not end_24) or not candidates or not els:
+        return []
+    hits: List[int] = []
+    for k, c in enumerate(candidates):
+        if not isinstance(c, dict) or c.get("kind") != "node":
+            continue
+        ref = str(c.get("ref") or "")
+        if not (ref.startswith("i") and ref[1:].isdigit()):
+            continue
+        idx = int(ref[1:])
+        if not (0 <= idx < len(els)):
+            continue
+        el = els[idx]
+        rid = _el_str(el, "resource_id", "rid")
+        rid_tail = rid.split(":id/", 1)[-1] if ":id/" in rid else rid
+        txt = _el_str(el, "text", "content_description", "description")
+        if start_24 and _START_TIME_RID_RE.search(rid_tail) and time_text_matches_hhmm(txt, start_24):
+            hits.append(k)
+        elif end_24 and _END_TIME_RID_RE.search(rid_tail) and time_text_matches_hhmm(txt, end_24):
+            hits.append(k)
+    return hits
+
+
 def goal_requires_vlm_first(goal: str, skill: Any, base_verb: Optional[str] = None) -> bool:
     """Return True when skill flags or non-tap goal intent require VLM ownership."""
     if skill is not None and getattr(skill, "vlm_first", False):

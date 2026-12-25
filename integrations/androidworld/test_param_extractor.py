@@ -359,6 +359,23 @@ class ParamExtractorTests(unittest.TestCase):
             )
         )
 
+    def test_goal_cache_survives_alternating_context_hints(self):
+        goal = "Create a calendar event tomorrow at 20h titled 'Sync'"
+        llm = _FakeLlm([
+            '{"title": "Sync", "start_time": "20:00", "date": "2023-10-16"}',
+            '{"title": "Sync", "start_time": "20:00"}',
+        ])
+        ex = ParamExtractor(llm)
+        hints = {"current_date": "2023-10-15", "current_weekday": "Sunday"}
+        s1 = ex.ensure_goal_values(goal, context_hints=hints)
+        s2 = ex.ensure_goal_values(goal, context_hints=None)
+        s3 = ex.ensure_goal_values(goal, context_hints=hints)
+        s4 = ex.ensure_goal_values(goal, context_hints=None)
+        self.assertEqual(s1, s3)
+        self.assertEqual(s2, s4)
+        # Only 2 total calls (one per unique hints_key), never re-extracting on alternation.
+        self.assertEqual(len(llm.calls), 2)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=1)

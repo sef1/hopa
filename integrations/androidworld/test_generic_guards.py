@@ -261,6 +261,41 @@ class GenericGuardsTests(unittest.TestCase):
         self.assertIn("Screen #1: Oct 01 | Running 5.2 km", hint_h2)
         self.assertNotIn("Cycling 12 km", hint_h2)
 
+    def test_satisfied_date_row_indices_matches_iso_date_forms(self):
+        self.assertTrue(gg.date_text_matches_iso("October 15 (Sun)", "2023-10-15"))
+        self.assertTrue(gg.date_text_matches_iso("Oct 15, 2023", "2023-10-15"))
+        self.assertTrue(gg.date_text_matches_iso("15 October", "2023-10-15"))
+        self.assertTrue(gg.date_text_matches_iso("10/15/2023", "2023-10-15"))
+        self.assertFalse(gg.date_text_matches_iso("October 15 (Sun)", "2023-10-16"))
+        self.assertFalse(gg.date_text_matches_iso("October 15 (Sun)", "2023-10-29"))
+        els = [
+            _El(text="October 15 (Sun)", rid="com.simplemobiletools.calendar.pro:id/event_start_date"),
+            _El(text="October 15 (Sun)", rid="com.simplemobiletools.calendar.pro:id/list_item_title"),
+        ]
+        cands = [{"kind": "node", "ref": "i0"}, {"kind": "node", "ref": "i1"}]
+        self.assertEqual(gg.satisfied_date_row_indices(cands, els, {"start_date": "2023-10-15"}), [0])
+        self.assertEqual(gg.satisfied_date_row_indices(cands, els, {"start_date": "2023-10-16"}), [])
+
+    def test_satisfied_time_row_indices_matches_24h_and_12h(self):
+        self.assertTrue(gg.time_text_matches_hhmm("14:00", "14:00"))
+        self.assertTrue(gg.time_text_matches_hhmm("2:00 PM", "14:00"))
+        self.assertFalse(gg.time_text_matches_hhmm("2:00 AM", "14:00"))
+        self.assertFalse(gg.time_text_matches_hhmm("15:00", "14:00"))
+        els = [
+            _El(text="14:00", rid="com.simplemobiletools.calendar.pro:id/event_start_time"),
+            _El(text="15:00", rid="com.simplemobiletools.calendar.pro:id/event_end_time"),
+            _El(text="14:00", rid="com.simplemobiletools.calendar.pro:id/list_item_title"),
+        ]
+        cands = [{"kind": "node", "ref": "i0"}, {"kind": "node", "ref": "i1"}, {"kind": "node", "ref": "i2"}]
+        self.assertEqual(
+            gg.satisfied_time_row_indices(cands, els, start_24="14:00", end_24="15:00"),
+            [0, 1],
+        )
+        self.assertEqual(
+            gg.satisfied_time_row_indices(cands, els, start_24="14:00", end_24="14:30"),
+            [0],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
