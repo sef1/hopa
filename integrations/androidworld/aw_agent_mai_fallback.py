@@ -377,16 +377,15 @@ class HopaAWAgentWithMaiFallback(p6.HopaAWAgentP6):
             # stops because no human input is available.
             confirmation_hook = lambda action, reason: reason != "ask_user"
         controller_cls = HoloFallbackController if backend == "holo" else MaiUiFallbackController
-        self.vlm_controller = (
-            controller_cls(
-                vlm_client=vlm_client,
-                config=self.mai_config,
-                telemetry=self.telemetry_logger,
-                confirmation_hook=confirmation_hook,
-            )
-            if vlm_client is not None
-            else None
+        ctrl_kwargs: dict[str, Any] = dict(
+            vlm_client=vlm_client,
+            config=self.mai_config,
+            telemetry=self.telemetry_logger,
+            confirmation_hook=confirmation_hook,
         )
+        if backend == "holo":
+            ctrl_kwargs["allow_ask_user"] = not auto_approve
+        self.vlm_controller = controller_cls(**ctrl_kwargs) if vlm_client is not None else None
         self.param_extractor = (
             ParamExtractor(
                 llm_client=vlm_client,
@@ -586,7 +585,20 @@ class HopaAWAgentWithMaiFallback(p6.HopaAWAgentP6):
         return getattr(self, "_clipboard_text", "") or ""
 
     def _ensure_device_date_hints(self, goal: str) -> dict[str, str]:
-        if not goal or not _REL_DATE_RE.search(goal):
+        if not goal:
+            return {}
+        needs_date = bool(_REL_DATE_RE.search(goal)) or (
+            query_goal.is_query_goal(goal)
+            and bool(re.search(
+                r"\b(?:today|tomorrow|yesterday|next|this|week|month|year|date|when|due|"
+                r"mon(?:day)?|tues?(?:day)?|wed(?:nesday)?|thurs?(?:day)?|fri(?:day)?|sat(?:urday)?|sun(?:day)?|"
+                r"jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|"
+                r"aug(?:ust)?|sep(?:t|tember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\b",
+                goal,
+                re.I,
+            ))
+        )
+        if not needs_date:
             return {}
         if not getattr(self, "_device_date_loaded", False):
             self._device_date_hints = _read_device_date(getattr(self, "env", None))
@@ -855,6 +867,17 @@ class HopaAWAgentWithMaiFallback(p6.HopaAWAgentP6):
                     focus_hints.append(
                         f"Pending selection: '{cat0}' is not currently visible — scroll/swipe to reveal and tap it before saving or finishing."
                     )
+
+        if goal and query_goal.is_query_goal(goal) and re.search(
+            r"\b(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|"
+            r"aug(?:ust)?|sep(?:t|tember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?|"
+            r"\d{4}-\d{2}-\d{2}|date|due|week|month)\b",
+            goal,
+            re.I,
+        ):
+            focus_hints.append(
+                "Note: app search bars filter by title/text, not date — browse/scroll by date instead of typing a date into search."
+            )
 
         if goal and skill_v1.goal_verb(goal) == "delete" and els:
             target = skill_v1.named_target(goal)

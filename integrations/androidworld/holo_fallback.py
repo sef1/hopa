@@ -904,6 +904,7 @@ class HoloFallbackController(MaiUiFallbackController):
         config: Optional[MaiUiConfig] = None,
         telemetry: Optional[Any] = None,
         confirmation_hook: Optional[Callable[[Dict[str, Any], str], bool]] = None,
+        allow_ask_user: bool = True,
     ) -> None:
         super().__init__(
             vlm_client,
@@ -911,6 +912,7 @@ class HoloFallbackController(MaiUiFallbackController):
             telemetry=telemetry,
             confirmation_hook=confirmation_hook,
         )
+        self.allow_ask_user = bool(allow_ask_user)
 
     def _build_decision_messages(
         self,
@@ -1020,10 +1022,15 @@ class HoloFallbackController(MaiUiFallbackController):
         temperature: float,
         max_tokens: int,
     ) -> Any:
+        tools = (
+            HOLO_TOOLS
+            if getattr(self, "allow_ask_user", True)
+            else [t for t in HOLO_TOOLS if (t.get("function") or {}).get("name") != "ask_user"]
+        )
         return self.vlm_client.complete_tools(
             messages=messages,
             images_b64=images,
-            tools=HOLO_TOOLS,
+            tools=tools,
             tool_choice="required",
             max_tokens=max_tokens,
             temperature=temperature,
