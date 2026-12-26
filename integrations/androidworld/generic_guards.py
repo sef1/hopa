@@ -227,6 +227,137 @@ def satisfied_time_row_indices(
     return hits
 
 
+_FORM_SAVE_BUTTON_RE = re.compile(r"^(?:save|submit|done|create)\b", re.I)
+
+
+def unsatisfied_date_row_indices(
+    candidates: Sequence[Dict[str, Any]],
+    els: Sequence[Any],
+    extracted_params: Optional[Dict[str, Any]],
+) -> List[int]:
+    """Return candidate indices whose form start_date/date row does NOT match extracted ISO date."""
+    if not extracted_params or not candidates or not els:
+        return []
+    iso = str(extracted_params.get("start_date") or extracted_params.get("date") or "").strip()
+    if not _ISO_YMD_RE.fullmatch(iso):
+        return []
+    hits: List[int] = []
+    for k, c in enumerate(candidates):
+        if not isinstance(c, dict) or c.get("kind") != "node":
+            continue
+        ref = str(c.get("ref") or "")
+        if not (ref.startswith("i") and ref[1:].isdigit()):
+            continue
+        idx = int(ref[1:])
+        if not (0 <= idx < len(els)):
+            continue
+        el = els[idx]
+        rid = _el_str(el, "resource_id", "rid")
+        rid_tail = rid.split(":id/", 1)[-1] if ":id/" in rid else rid
+        if not _DATE_RID_RE.search(rid_tail):
+            continue
+        txt = _el_str(el, "text", "content_description", "description")
+        if txt and not date_text_matches_iso(txt, iso):
+            hits.append(k)
+    return hits
+
+
+def unsatisfied_time_row_indices(
+    candidates: Sequence[Dict[str, Any]],
+    els: Sequence[Any],
+    start_24: str = "",
+    end_24: str = "",
+) -> List[int]:
+    """Return candidate indices whose form start_time/end_time row does NOT match target times."""
+    if (not start_24 and not end_24) or not candidates or not els:
+        return []
+    hits: List[int] = []
+    for k, c in enumerate(candidates):
+        if not isinstance(c, dict) or c.get("kind") != "node":
+            continue
+        ref = str(c.get("ref") or "")
+        if not (ref.startswith("i") and ref[1:].isdigit()):
+            continue
+        idx = int(ref[1:])
+        if not (0 <= idx < len(els)):
+            continue
+        el = els[idx]
+        rid = _el_str(el, "resource_id", "rid")
+        rid_tail = rid.split(":id/", 1)[-1] if ":id/" in rid else rid
+        txt = _el_str(el, "text", "content_description", "description")
+        if not txt:
+            continue
+        if start_24 and _START_TIME_RID_RE.search(rid_tail) and not time_text_matches_hhmm(txt, start_24):
+            hits.append(k)
+        elif end_24 and _END_TIME_RID_RE.search(rid_tail) and not time_text_matches_hhmm(txt, end_24):
+            hits.append(k)
+    return hits
+
+
+def form_save_button_indices(
+    candidates: Sequence[Dict[str, Any]],
+    els: Sequence[Any],
+) -> List[int]:
+    """Return candidate indices for non-editable Save/Submit/Done/Create commit buttons."""
+    if not candidates or not els:
+        return []
+    hits: List[int] = []
+    for k, c in enumerate(candidates):
+        if not isinstance(c, dict) or c.get("kind") != "node":
+            continue
+        ref = str(c.get("ref") or "")
+        if not (ref.startswith("i") and ref[1:].isdigit()):
+            continue
+        idx = int(ref[1:])
+        if not (0 <= idx < len(els)):
+            continue
+        el = els[idx]
+        if _el_bool(el, "is_editable", False):
+            continue
+        rid = _el_str(el, "resource_id", "rid")
+        rid_tail = rid.split(":id/", 1)[-1] if ":id/" in rid else rid
+        txt = _el_str(el, "text")
+        desc = _el_str(el, "content_description", "description")
+        if any(s and _FORM_SAVE_BUTTON_RE.match(s.strip()) for s in (txt, desc, rid_tail)):
+            hits.append(k)
+    return hits
+
+
+def unsatisfied_datetime_summary(
+    els: Sequence[Any],
+    extracted_params: Optional[Dict[str, Any]],
+    start_24: str = "",
+    end_24: str = "",
+) -> str:
+    """Return a concise VLM focus hint listing any visible date/time rows not yet at target."""
+    if not els or (not extracted_params and not start_24 and not end_24):
+        return ""
+    iso = str((extracted_params or {}).get("start_date") or (extracted_params or {}).get("date") or "").strip()
+    has_iso = bool(_ISO_YMD_RE.fullmatch(iso))
+    mismatches: List[str] = []
+    for el in els:
+        if not _el_bool(el, "is_visible", True):
+            continue
+        rid = _el_str(el, "resource_id", "rid")
+        rid_tail = rid.split(":id/", 1)[-1] if ":id/" in rid else rid
+        txt = _el_str(el, "text", "content_description", "description").strip()
+        if not txt:
+            continue
+        if has_iso and _DATE_RID_RE.search(rid_tail) and not date_text_matches_iso(txt, iso):
+            mismatches.append(f"{rid_tail} shows '{txt}' (target {iso})")
+        elif start_24 and _START_TIME_RID_RE.search(rid_tail) and not time_text_matches_hhmm(txt, start_24):
+            mismatches.append(f"{rid_tail} shows '{txt}' (target {start_24})")
+        elif end_24 and _END_TIME_RID_RE.search(rid_tail) and not time_text_matches_hhmm(txt, end_24):
+            mismatches.append(f"{rid_tail} shows '{txt}' (target {end_24})")
+    if not mismatches:
+        return ""
+    return (
+        "Unsatisfied form fields: "
+        + "; ".join(mismatches)
+        + " — update these before saving."
+    )
+
+
 def goal_requires_vlm_first(goal: str, skill: Any, base_verb: Optional[str] = None) -> bool:
     """Return True when skill flags or non-tap goal intent require VLM ownership."""
     if skill is not None and getattr(skill, "vlm_first", False):

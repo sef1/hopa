@@ -392,6 +392,27 @@ class ParamExtractorTests(unittest.TestCase):
             goal_rules.app_for_goal("Copy the following text to the clipboard: Tracking #: 5K672F4C")
         )
 
+    def test_relative_date_deterministic_backfill(self):
+        import datetime as _dt
+        from param_extractor import resolve_relative_date_iso
+
+        ref = _dt.date(2023, 10, 15)  # Sunday
+        self.assertEqual(resolve_relative_date_iso("event tomorrow at 20h", ref), "2023-10-16")
+        self.assertEqual(resolve_relative_date_iso("event for this Thursday at 5h", ref), "2023-10-19")
+        self.assertEqual(resolve_relative_date_iso("event in two weeks from today", ref), "2023-10-29")
+        self.assertEqual(resolve_relative_date_iso("event next Thursday", ref), "2023-10-26")
+        self.assertEqual(resolve_relative_date_iso("event in 3 days", ref), "2023-10-18")
+        self.assertIsNone(resolve_relative_date_iso("event on 2023-10-29", ref))
+
+        llm = _FakeLlm(['{"title": "Standup", "start_time": "05:00", "duration": 60}'])
+        ex = ParamExtractor(llm)
+        slots = ex.ensure_goal_values(
+            "Create an event for this Thursday at 5h titled 'Standup' lasting 60 mins.",
+            context_hints={"current_date": "2023-10-15", "current_weekday": "Sunday"},
+        )
+        self.assertEqual(slots.get("date"), "2023-10-19")
+        self.assertEqual(slots.get("start_time"), "05:00")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=1)

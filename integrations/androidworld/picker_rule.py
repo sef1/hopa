@@ -237,6 +237,220 @@ def _infer_opener_role(last_tap_label: str, last_tap_rid: str) -> str:
     return ""
 
 
+_ISO_DATE_RE = re.compile(r"^(\d{4})-(\d{2})-(\d{2})$")
+_MAX_DATE_SESSION_STEPS = 12
+_MONTH_MAP_LOWER = {
+    name: idx + 1
+    for idx, names in enumerate(gg._MONTH_NAMES)
+    for name in names
+}
+_MONTH_ALT_PAT = "|".join(sorted(_MONTH_MAP_LOWER.keys(), key=len, reverse=True))
+_DAY_DESC_DMY_RE = re.compile(rf"\b(\d{{1,2}})\s+({_MONTH_ALT_PAT})\.?\s+(\d{{4}})\b", re.I)
+_DAY_DESC_MDY_RE = re.compile(rf"\b({_MONTH_ALT_PAT})\.?\s+(\d{{1,2}}),?\s+(\d{{4}})\b", re.I)
+_DAY_DESC_ISO_RE = re.compile(r"\b(\d{4})-(\d{2})-(\d{2})\b")
+_NEXT_MONTH_RE = re.compile(r"(?i)(?:next\s+month|(?:^|[_:/])next$)")
+_PREV_MONTH_RE = re.compile(r"(?i)(?:prev(?:ious)?\s+month|(?:^|[_:/])prev$)")
+
+
+def resolve_target_date_iso(extracted_params: Optional[Dict[str, Any]]) -> str:
+    """Return validated `YYYY-MM-DD` target date from `extracted_params`, else ''."""
+    if not extracted_params:
+        return ""
+    raw = str(extracted_params.get("start_date") or extracted_params.get("date") or "").strip()
+    m = _ISO_DATE_RE.fullmatch(raw)
+    if not m:
+        return ""
+    yyyy, mm, dd = int(m.group(1)), int(m.group(2)), int(m.group(3))
+    if not (1900 <= yyyy <= 2100 and 1 <= mm <= 12 and 1 <= dd <= 31):
+        return ""
+    return f"{yyyy:04d}-{mm:02d}-{dd:02d}"
+
+
+def _parse_day_desc_ymd(desc: str) -> Optional[Tuple[int, int, int]]:
+    s = (desc or "").strip()
+    if not s:
+        return None
+    m = _DAY_DESC_ISO_RE.search(s)
+    if m:
+        return int(m.group(1)), int(m.group(2)), int(m.group(3))
+    m = _DAY_DESC_DMY_RE.search(s)
+    if m:
+        return int(m.group(3)), _MONTH_MAP_LOWER[m.group(2).lower()], int(m.group(1))
+    m = _DAY_DESC_MDY_RE.search(s)
+    if m:
+        return int(m.group(3)), _MONTH_MAP_LOWER[m.group(1).lower()], int(m.group(2))
+    return None
+
+
+def _find_date_ok_button(els: Any, screen: Tuple[int, int]) -> Optional[Tuple[Tuple[int, int], Tuple[int, int]]]:
+    fallback_ok: Optional[Tuple[Tuple[int, int], Tuple[int, int]]] = None
+    for e in (els or ()):
+        if not gg._el_bool(e, "is_visible", True) or _is_ime_el(e):
+            continue
+        rid = gg._el_str(e, "resource_id", "rid").lower()
+        txt = gg._el_str(e, "text", "content_description", "description").strip().lower()
+        if rid.endswith(":id/button1") or "confirm_button" in rid:
+            coords = gg._el_coords(e, screen)
+            if coords is not None:
+                return coords
+        if fallback_ok is None and txt == "ok" and gg._el_bool(e, "is_clickable", True):
+            coords = gg._el_coords(e, screen)
+            if coords is not None:
+                fallback_ok = coords
+    return fallback_ok
+
+
+def is_date_picker_open(els: Any) -> bool:
+    """True when a visible Android/Material DatePicker dialog (with OK/confirm) is open."""
+    if not els:
+        return False
+    has_widget = False
+    has_ok = False
+    day_cells = 0
+    for e in els:
+        if not gg._el_bool(e, "is_visible", True) or _is_ime_el(e):
+            continue
+        cls_rid = f"{gg._el_str(e, 'class_name', 'cls')} {gg._el_str(e, 'resource_id', 'rid')}"
+        if _TIME_PICKER_RE.search(cls_rid):
+            return False
+        if _DATE_PICKER_RE.search(cls_rid) or "mtrl_picker" in cls_rid.lower() or "date_picker" in cls_rid.lower():
+            has_widget = True
+        rid_l = gg._el_str(e, "resource_id", "rid").lower()
+        txt_l = gg._el_str(e, "text", "content_description", "description").strip().lower()
+        if (rid_l.endswith(":id/button1") or "confirm_button" in rid_l or txt_l == "ok") and gg._el_bool(e, "is_clickable", True):
+            has_ok = True
+        t_raw = gg._el_str(e, "text").strip()
+        desc_raw = gg._el_str(e, "content_description", "description").strip()
+        if t_raw.isdigit() and 1 <= int(t_raw) <= 31 and _parse_day_desc_ymd(desc_raw) is not None:
+            day_cells += 1
+    return has_ok and (has_widget or day_cells >= 7)
+
+
+def _find_day_cell(
+    els: Any,
+    target_iso: str,
+    screen: Tuple[int, int],
+) -> Optional[Tuple[Tuple[int, int], Tuple[int, int], bool]]:
+    ty, tm, td = (int(p) for p in target_iso.split("-"))
+    for e in (els or ()):
+        if not gg._el_bool(e, "is_visible", True) or _is_ime_el(e):
+            continue
+        t_raw = gg._el_str(e, "text").strip()
+        if not (t_raw.isdigit() and int(t_raw) == td):
+            continue
+        desc_raw = gg._el_str(e, "content_description", "description").strip()
+        parsed = _parse_day_desc_ymd(desc_raw)
+        if parsed == (ty, tm, td):
+            coords = gg._el_coords(e, screen)
+            if coords is not None:
+                selected = bool(gg._el_bool(e, "is_selected", False) or gg._el_bool(e, "is_checked", False))
+                return coords[0], coords[1], selected
+    return None
+
+
+def _displayed_year_month(els: Any) -> Optional[Tuple[int, int]]:
+    counts: Dict[Tuple[int, int], int] = {}
+    for e in (els or ()):
+        if not gg._el_bool(e, "is_visible", True) or _is_ime_el(e):
+            continue
+        t_raw = gg._el_str(e, "text").strip()
+        if not (t_raw.isdigit() and 1 <= int(t_raw) <= 31):
+            continue
+        desc_raw = gg._el_str(e, "content_description", "description").strip()
+        parsed = _parse_day_desc_ymd(desc_raw)
+        if parsed is not None:
+            ym = (parsed[0], parsed[1])
+            counts[ym] = counts.get(ym, 0) + 1
+    if not counts:
+        return None
+    return max(counts.items(), key=lambda kv: kv[1])[0]
+
+
+def _find_month_nav_button(
+    els: Any,
+    direction: str,
+    screen: Tuple[int, int],
+) -> Optional[Tuple[Tuple[int, int], Tuple[int, int]]]:
+    pat = _NEXT_MONTH_RE if direction == "next" else _PREV_MONTH_RE
+    for e in (els or ()):
+        if not gg._el_bool(e, "is_visible", True) or _is_ime_el(e):
+            continue
+        rid = gg._el_str(e, "resource_id", "rid")
+        rid_tail = rid.split(":id/", 1)[-1] if ":id/" in rid else rid
+        desc = gg._el_str(e, "content_description", "description")
+        if (desc and pat.search(desc)) or (rid_tail and pat.search(rid_tail)):
+            coords = gg._el_coords(e, screen)
+            if coords is not None:
+                return coords
+    return None
+
+
+class DatePickerSession:
+    """Per-episode state machine driving standard Android/Material DatePicker dialogs."""
+
+    def __init__(self) -> None:
+        self.reset()
+
+    def reset(self) -> None:
+        self._tapped_target_iso: str = ""
+        self._steps_in_session: int = 0
+        self._pending_reply: Optional[Dict[str, Any]] = None
+
+    def peek_pending(self) -> Optional[Dict[str, Any]]:
+        return self._pending_reply
+
+    def consume_pending(self) -> Optional[Dict[str, Any]]:
+        rep = self._pending_reply
+        self._pending_reply = None
+        return rep
+
+    def plan_next_action(
+        self,
+        els: Any,
+        extracted_params: Optional[Dict[str, Any]],
+        *,
+        screen: Tuple[int, int] = (1080, 2400),
+    ) -> Optional[Dict[str, Any]]:
+        """Return a structured action dict if a DatePicker step should run, else `None`."""
+        self._pending_reply = None
+        if not is_date_picker_open(els):
+            self._tapped_target_iso = ""
+            self._steps_in_session = 0
+            return None
+        target_iso = resolve_target_date_iso(extracted_params)
+        if not target_iso or self._steps_in_session >= _MAX_DATE_SESSION_STEPS:
+            return None
+        day_hit = _find_day_cell(els, target_iso, screen)
+        if day_hit is not None:
+            px, norm, is_sel = day_hit
+            if self._tapped_target_iso == target_iso or is_sel:
+                ok_btn = _find_date_ok_button(els, screen)
+                if ok_btn is not None:
+                    self._steps_in_session += 1
+                    self._tapped_target_iso = ""
+                    rep = _click_reply(ok_btn[0], ok_btn[1], f"confirm date {target_iso}")
+                    self._pending_reply = rep
+                    return rep
+                return None
+            self._tapped_target_iso = target_iso
+            self._steps_in_session += 1
+            rep = _click_reply(px, norm, f"select date {target_iso}")
+            self._pending_reply = rep
+            return rep
+        disp_ym = _displayed_year_month(els)
+        if disp_ym is not None:
+            ty, tm, _td = (int(p) for p in target_iso.split("-"))
+            direction = "next" if (ty, tm) > disp_ym else "prev"
+            if (ty, tm) != disp_ym:
+                nav = _find_month_nav_button(els, direction, screen)
+                if nav is not None:
+                    self._steps_in_session += 1
+                    rep = _click_reply(nav[0], nav[1], f"navigate {direction} month toward {target_iso}")
+                    self._pending_reply = rep
+                    return rep
+        return None
+
+
 class TimePickerSession:
     """Per-episode state machine driving standard Material TimePicker dialogs via text input."""
 

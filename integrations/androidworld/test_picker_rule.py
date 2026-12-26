@@ -214,6 +214,39 @@ class TimePickerRuleTests(unittest.TestCase):
         f3 = sess3.plan_next_action(hour_stale, params3)
         self.assertIn("confirm end time 20:30", f3["thinking"])
 
+    def test_date_picker_selects_day_navigates_month_and_confirms(self):
+        oct_els = [
+            _El(cls="android.widget.DatePicker", rid="android:id/datePicker", bbox=[100, 400, 980, 1600]),
+            _El(text="15", desc="15 October 2023", bbox=[200, 900, 300, 1000], selected=True),
+            _El(text="19", desc="19 October 2023", bbox=[500, 900, 600, 1000]),
+            _El(text="29", desc="29 October 2023", bbox=[200, 1100, 300, 1200]),
+            _El(desc="Next month", rid="android:id/next", bbox=[820, 600, 920, 700]),
+            _El(text="OK", rid="android:id/button1", bbox=[700, 1700, 900, 1820]),
+        ]
+        self.assertTrue(pr.is_date_picker_open(oct_els))
+        sess = pr.DatePickerSession()
+        a1 = sess.plan_next_action(oct_els, {"date": "2023-10-29"})
+        self.assertEqual(a1["action"]["action"], "click")
+        self.assertEqual(a1["action"]["pixel_coordinate"], [250, 1150])
+        self.assertIn("select date 2023-10-29", a1["thinking"])
+
+        a2 = sess.plan_next_action(oct_els, {"date": "2023-10-29"})
+        self.assertEqual(a2["action"]["pixel_coordinate"], [800, 1760])
+        self.assertIn("confirm date 2023-10-29", a2["thinking"])
+
+        # Target in November -> navigate Next month first.
+        sess2 = pr.DatePickerSession()
+        n1 = sess2.plan_next_action(oct_els, {"date": "2023-11-05"})
+        self.assertEqual(n1["action"]["pixel_coordinate"], [870, 650])
+        self.assertIn("navigate next month", n1["thinking"])
+
+        # Main calendar screen without OK button must NOT trigger DatePickerSession.
+        main_cal = [
+            _El(cls="android.widget.TextView", text="October", rid="com.app:id/top_value"),
+            _El(text="15", desc="15 October 2023", bbox=[200, 900, 300, 1000]),
+        ]
+        self.assertFalse(pr.is_date_picker_open(main_cal))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -45,7 +45,13 @@ from mai_ui_fallback import (
     format_prior_actions,
     select_type_target_ref,
 )
-from param_extractor import ParamExtractor, _REL_DATE_RE, _WEEKDAY_MAP, is_value_used
+from param_extractor import (
+    ParamExtractor,
+    _REL_DATE_RE,
+    _WEEKDAY_MAP,
+    is_value_used,
+    resolve_relative_date_iso,
+)
 from runtime_logger import ModelRuntimeLogger, TimedScorer
 
 
@@ -404,6 +410,8 @@ class HopaAWAgentWithMaiFallback(p6.HopaAWAgentP6):
         self._device_date_hints = {}
         self._device_date_loaded = False
         self._picker_session = picker_rule.TimePickerSession()
+        self._date_picker_session = picker_rule.DatePickerSession()
+        self._date_picker_session = picker_rule.DatePickerSession()
         self._tap_trace: list[tuple[str, str]] = []
         self._tap_trace_prior_len = 0
         self._last_step_was_vlm = False
@@ -607,19 +615,29 @@ class HopaAWAgentWithMaiFallback(p6.HopaAWAgentP6):
         return dict(getattr(self, "_device_date_hints", None) or {})
 
     def _plan_picker_action(self) -> Optional[dict]:
-        session = getattr(self, "_picker_session", None)
-        if session is None:
-            return None
         els = getattr(self.dev, "els", None)
+        extracted = getattr(self, "_extracted_params", None)
         screen = tuple(getattr(self.dev, "screen", (1080, 2400)) or (1080, 2400))
         screen_pair = (int(screen[0]), int(screen[1]))
-        return session.plan_next_action(
-            els,
-            getattr(self, "_extracted_params", None),
-            screen=screen_pair,
-            last_tap_label=str(getattr(self.dev, "last_tap", None) or ""),
-            last_tap_rid=str(getattr(self.dev, "last_tap_rid", None) or ""),
-        )
+        session = getattr(self, "_picker_session", None)
+        if session is not None:
+            rep = session.plan_next_action(
+                els,
+                extracted,
+                screen=screen_pair,
+                last_tap_label=str(getattr(self.dev, "last_tap", None) or ""),
+                last_tap_rid=str(getattr(self.dev, "last_tap_rid", None) or ""),
+            )
+            if rep is not None:
+                return rep
+        dsession = getattr(self, "_date_picker_session", None)
+        if dsession is not None:
+            return dsession.plan_next_action(
+                els,
+                extracted,
+                screen=screen_pair,
+            )
+        return None
 
     @staticmethod
     def _derived_end_time_hint(
@@ -747,28 +765,13 @@ class HopaAWAgentWithMaiFallback(p6.HopaAWAgentP6):
             ref = _dt.date.fromisoformat(cur)
         except ValueError:
             return msg
-        g_low = (goal or "").lower()
-        target: Optional[_dt.date] = None
-        if re.search(r"\b(?:two|2)\s+weeks\b", g_low):
-            target = ref + _dt.timedelta(days=14)
-        elif re.search(r"\btomorrow\b", g_low):
-            target = ref + _dt.timedelta(days=1)
-        elif re.search(r"\byesterday\b", g_low):
-            target = ref - _dt.timedelta(days=1)
-        elif re.search(r"\btoday\b", g_low):
-            target = ref
-        else:
-            for wname, widx in _WEEKDAY_MAP.items():
-                if re.search(rf"\bthis\s+{wname}\b", g_low):
-                    delta = (widx - ref.weekday()) % 7
-                    target = ref + _dt.timedelta(days=delta)
-                    break
-                if re.search(rf"\bnext\s+{wname}\b", g_low):
-                    delta = ((widx - ref.weekday()) % 7) or 7
-                    target = ref + _dt.timedelta(days=delta + (7 if delta < 7 else 0))
-                    break
-        if target is not None:
-            msg += f" Target date: {target.isoformat()} ({target.strftime('%A')})."
+        rel_iso = resolve_relative_date_iso(goal, ref)
+        if rel_iso:
+            try:
+                target = _dt.date.fromisoformat(rel_iso)
+                msg += f" Target date: {target.isoformat()} ({target.strftime('%A')})."
+            except ValueError:
+                pass
         return msg
 
     def _build_vlm_turn_feedback(
@@ -959,6 +962,16 @@ class HopaAWAgentWithMaiFallback(p6.HopaAWAgentP6):
                 et_hint = self._derived_end_time_hint(extracted, visible_blob, picker_open=bool(pk_hint))
                 if et_hint:
                     focus_hints.append(et_hint)
+                if not picker_rule.is_time_picker_open(els) and not picker_rule.is_date_picker_open(els):
+                    time_targets = picker_rule.resolve_target_times(extracted)
+                    unsat_msg = generic_guards.unsatisfied_datetime_summary(
+                        els,
+                        extracted,
+                        start_24=(time_targets or {}).get("start_24", ""),
+                        end_24=(time_targets or {}).get("end_24", ""),
+                    )
+                    if unsat_msg:
+                        focus_hints.append(unsat_msg)
                 rep_hint = self._pending_repeat_hint(extracted, visible_blob, picker_open=bool(pk_hint))
                 if rep_hint:
                     focus_hints.append(rep_hint)
@@ -1005,12 +1018,18 @@ class HopaAWAgentWithMaiFallback(p6.HopaAWAgentP6):
 
     def _vlm_decide(self, req: dict) -> dict:
         session = getattr(self, "_picker_session", None)
-        if session is not None:
-            picker_rep = session.consume_pending()
+        dsession = getattr(self, "_date_picker_session", None)
+        if session is not None or dsession is not None:
+            picker_rep = session.consume_pending() if session is not None else None
+            if picker_rep is None and dsession is not None:
+                picker_rep = dsession.consume_pending()
             if picker_rep is None:
                 picker_rep = self._plan_picker_action()
                 if picker_rep is not None:
-                    session.consume_pending()
+                    if session is not None:
+                        session.consume_pending()
+                    if dsession is not None:
+                        dsession.consume_pending()
             if picker_rep is not None:
                 self._last_step_was_vlm = True
                 return picker_rep
@@ -1269,14 +1288,18 @@ class HopaAWAgentWithMaiFallback(p6.HopaAWAgentP6):
         ):
             self._extracted_params = None
             return
-        # Picker rule drives Material TimePicker hour/minute boxes deterministically;
-        # skip redundant ParamExtractor calls on numeric picker EditTexts.
-        if (
-            self._extracted_params
-            and picker_rule.is_time_picker_open(getattr(self.dev, "els", None))
-            and picker_rule.resolve_target_times(self._extracted_params) is not None
-        ):
-            return
+        # Picker rules drive Material TimePicker / DatePicker dialogs deterministically;
+        # skip redundant ParamExtractor calls while a picker dialog is open.
+        if self._extracted_params:
+            cur_els_pe = getattr(self.dev, "els", None)
+            if (
+                picker_rule.is_time_picker_open(cur_els_pe)
+                and picker_rule.resolve_target_times(self._extracted_params) is not None
+            ) or (
+                picker_rule.is_date_picker_open(cur_els_pe)
+                and bool(picker_rule.resolve_target_date_iso(self._extracted_params))
+            ):
+                return
         clipboard_text = self._ensure_clipboard(goal)
         date_hints = self._ensure_device_date_hints(goal)
         hint_kwargs: dict[str, Any] = {"context_hints": date_hints} if date_hints else {}
@@ -1550,24 +1573,43 @@ class HopaAWAgentWithMaiFallback(p6.HopaAWAgentP6):
         if self.vlm_controller is not None and self._plan_picker_action() is not None:
             return self._return_vlm_fallback("unresolved_action")
         scores = self._rank(req)
-        if not picker_rule.is_time_picker_open(getattr(self.dev, "els", None)):
+        cur_els_rank = getattr(self.dev, "els", None) or ()
+        if not picker_rule.is_time_picker_open(cur_els_rank) and not picker_rule.is_date_picker_open(cur_els_rank):
             cands = req.get("candidates") or ()
-            cur_els = getattr(self.dev, "els", None) or ()
             ext_params = getattr(self, "_extracted_params", None)
-            sat_idxs = generic_guards.satisfied_date_row_indices(cands, cur_els, ext_params)
+            sat_idxs = generic_guards.satisfied_date_row_indices(cands, cur_els_rank, ext_params)
+            unsat_idxs = generic_guards.unsatisfied_date_row_indices(cands, cur_els_rank, ext_params)
             time_targets = picker_rule.resolve_target_times(ext_params)
             if time_targets:
+                s24 = time_targets.get("start_24", "")
+                e24 = time_targets.get("end_24", "")
                 sat_idxs.extend(
                     generic_guards.satisfied_time_row_indices(
-                        cands,
-                        cur_els,
-                        start_24=time_targets.get("start_24", ""),
-                        end_24=time_targets.get("end_24", ""),
+                        cands, cur_els_rank, start_24=s24, end_24=e24
+                    )
+                )
+                unsat_idxs.extend(
+                    generic_guards.unsatisfied_time_row_indices(
+                        cands, cur_els_rank, start_24=s24, end_24=e24
                     )
                 )
             for sk in sat_idxs:
                 if 0 <= sk < len(scores):
                     scores[sk] = -1e30
+            if unsat_idxs and scores:
+                save_idxs = set(generic_guards.form_save_button_indices(cands, cur_els_rank))
+                if save_idxs:
+                    raw_argmax = max(range(len(scores)), key=lambda i: scores[i])
+                    for sk in save_idxs:
+                        if 0 <= sk < len(scores):
+                            scores[sk] = -1e30
+                    post_argmax = max(range(len(scores)), key=lambda i: scores[i])
+                    if (
+                        raw_argmax in save_idxs
+                        and post_argmax not in set(unsat_idxs)
+                        and self.vlm_controller is not None
+                    ):
+                        return self._return_vlm_fallback("unresolved_action")
         cov = self.state.coverage[-1] if getattr(self.state, "coverage", None) else {}
         fin_idx = next((k for k, c in enumerate(req["candidates"]) if c["kind"] == "finish"), None)
         # Preserve valid rule-level finishes (cap, commit) and post-action completion
@@ -1700,6 +1742,8 @@ class HopaAWAgentWithMaiFallback(p6.HopaAWAgentP6):
         self._device_date_hints = {}
         self._device_date_loaded = False
         self._picker_session = picker_rule.TimePickerSession()
+        self._date_picker_session = picker_rule.DatePickerSession()
+        self._date_picker_session = picker_rule.DatePickerSession()
         self._tap_trace = []
         self._tap_trace_prior_len = 0
         self._last_step_was_vlm = False

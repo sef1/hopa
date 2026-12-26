@@ -513,6 +513,42 @@ def _extract_corpus_dates(corpus: str) -> List[Tuple[Optional[int], int, int]]:
     return out
 
 
+def resolve_relative_date_iso(goal: str, ref_date: Optional[datetime.date]) -> Optional[str]:
+    """Deterministically resolve relative date expressions in `goal` against `ref_date`."""
+    if not goal or ref_date is None:
+        return None
+    g_low = goal.lower()
+    if re.search(r"\btomorrow\b", g_low):
+        return (ref_date + datetime.timedelta(days=1)).isoformat()
+    if re.search(r"\byesterday\b", g_low):
+        return (ref_date - datetime.timedelta(days=1)).isoformat()
+    m_in = re.search(
+        r"\bin\s+(\d+|a|an|one|two|three|four|five|six|seven|eight|nine|ten|twelve)\s+(day|week)s?\b",
+        g_low,
+    )
+    if m_in:
+        raw_n = m_in.group(1)
+        if raw_n in ("a", "an"):
+            n_val = 1
+        elif raw_n in _NUM_WORDS:
+            n_val = int(_NUM_WORDS[raw_n])
+        else:
+            n_val = int(raw_n)
+        unit = m_in.group(2)
+        days = n_val * 7 if unit == "week" else n_val
+        return (ref_date + datetime.timedelta(days=days)).isoformat()
+    for wname, widx in _WEEKDAY_MAP.items():
+        if re.search(rf"\bthis\s+{wname}\b", g_low):
+            delta = (widx - ref_date.weekday()) % 7
+            return (ref_date + datetime.timedelta(days=delta)).isoformat()
+        if re.search(rf"\bnext\s+{wname}\b", g_low):
+            delta = (widx - ref_date.weekday()) % 7
+            return (ref_date + datetime.timedelta(days=delta + 7)).isoformat()
+    if re.search(r"\btoday\b", g_low):
+        return ref_date.isoformat()
+    return None
+
+
 def _is_grounded_date(value: str, goal: str, hints: Dict[str, str]) -> bool:
     d = _parse_date_value(value)
     if d is None:
@@ -540,8 +576,9 @@ def _is_grounded_date(value: str, goal: str, hints: Dict[str, str]) -> bool:
         return delta == 1
     if re.search(r"\byesterday\b", g_low):
         return delta == -1
-    if re.search(r"\b(?:two|2)\s+weeks\b", g_low):
-        return delta == 14
+    resolved = resolve_relative_date_iso(goal, ref_date)
+    if resolved is not None and not re.search(r"\b(?:this|next)\s+(?:mon|tues?|wed(?:nes)?|thurs?|fri|sat(?:ur)?|sun)(?:day)?\b", g_low):
+        return d.isoformat() == resolved
     for wname, widx in _WEEKDAY_MAP.items():
         if re.search(rf"\b(?:this|next)\s+{wname}\b", g_low):
             return 0 <= delta <= 14 and d.weekday() == widx
@@ -956,6 +993,22 @@ class ParamExtractor:
                             multi_count = max(multi_count, len(distinct))
                 elif _is_grounded_value(k, v, goal, clean_hints):
                     slots_out[k] = v
+            # Deterministic relative-date backfill: small text LLMs occasionally omit
+            # `date` for relative phrasing ("tomorrow", "this Thursday", "in two weeks").
+            if (
+                "date" not in slots_out
+                and "start_date" not in slots_out
+                and not _extract_corpus_dates(goal)
+                and _REL_DATE_RE.search(goal)
+            ):
+                ref_raw = next(
+                    (clean_hints[k] for k in ("current_date", "today", "reference_date") if clean_hints.get(k)),
+                    None,
+                )
+                ref_date = _parse_date_value(ref_raw) if ref_raw else None
+                rel_iso = resolve_relative_date_iso(goal, ref_date)
+                if rel_iso:
+                    slots_out["date"] = rel_iso
             self._goal_slots = slots_out
             self._multi_item_slots = multi_slots
             self._multi_item_count = multi_count

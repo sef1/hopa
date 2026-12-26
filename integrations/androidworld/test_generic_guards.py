@@ -296,6 +296,27 @@ class GenericGuardsTests(unittest.TestCase):
             [0],
         )
 
+    def test_unsatisfied_datetime_rows_and_save_button_indices(self):
+        els = [
+            _El(text="Save", desc="Save", rid="com.app:id/save", bbox=[900, 80, 1020, 180]),
+            _El(text="October 15 (Sun)", rid="com.app:id/event_start_date"),
+            _El(text="13:00", rid="com.app:id/event_start_time"),
+            _El(text="13:30", rid="com.app:id/event_end_time"),
+            _El(text="OK", rid="android:id/button1"),
+        ]
+        cands = [{"kind": "node", "ref": f"i{i}"} for i in range(len(els))]
+        self.assertEqual(gg.unsatisfied_date_row_indices(cands, els, {"date": "2023-10-29"}), [1])
+        self.assertEqual(gg.unsatisfied_date_row_indices(cands, els, {"date": "2023-10-15"}), [])
+        self.assertEqual(gg.unsatisfied_time_row_indices(cands, els, start_24="13:00", end_24="14:00"), [3])
+        self.assertEqual(gg.unsatisfied_time_row_indices(cands, els, start_24="13:00", end_24="13:30"), [])
+        self.assertEqual(gg.form_save_button_indices(cands, els), [0])
+        msg = gg.unsatisfied_datetime_summary(els, {"date": "2023-10-29"}, start_24="13:00", end_24="14:00")
+        self.assertIn("event_start_date", msg)
+        self.assertIn("2023-10-29", msg)
+        self.assertIn("event_end_time", msg)
+        self.assertIn("14:00", msg)
+        self.assertNotIn("event_start_time", msg)
+
 
 if __name__ == "__main__":
     unittest.main()
