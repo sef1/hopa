@@ -411,7 +411,6 @@ class HopaAWAgentWithMaiFallback(p6.HopaAWAgentP6):
         self._device_date_loaded = False
         self._picker_session = picker_rule.TimePickerSession()
         self._date_picker_session = picker_rule.DatePickerSession()
-        self._date_picker_session = picker_rule.DatePickerSession()
         self._tap_trace: list[tuple[str, str]] = []
         self._tap_trace_prior_len = 0
         self._last_step_was_vlm = False
@@ -1742,7 +1741,6 @@ class HopaAWAgentWithMaiFallback(p6.HopaAWAgentP6):
         self._device_date_hints = {}
         self._device_date_loaded = False
         self._picker_session = picker_rule.TimePickerSession()
-        self._date_picker_session = picker_rule.DatePickerSession()
         self._date_picker_session = picker_rule.DatePickerSession()
         self._tap_trace = []
         self._tap_trace_prior_len = 0
