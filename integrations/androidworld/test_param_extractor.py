@@ -64,6 +64,17 @@ class ParamExtractorTests(unittest.TestCase):
         out = parse_json_object(truncated)
         self.assertEqual(out, {"title": "Team Sync", "description": "Quarterly review"})
 
+    def test_parse_json_object_repairs_unquoted_time_values(self):
+        raw = (
+            '{\n'
+            '  "playlist_title": "Reggae Rhythms 51",\n'
+            '  "duration": 45,\n'
+            '  "songs": [{"title": "One Love", "duration": 3:30}]\n'
+            '}'
+        )
+        out = parse_json_object(raw)
+        self.assertEqual(out, {"playlist_title": "Reggae Rhythms 51", "duration": "45"})
+
     def test_filters_hallucinated_values_and_caches_per_goal(self):
         llm = _FakeLlm([
             '{"filename": "2023_01_26_wise_yacht.md", "body": "Ignorance is bliss.", "fake": "not in goal"}'

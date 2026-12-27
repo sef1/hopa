@@ -230,6 +230,7 @@ def _single_to_double_quotes(src: str) -> str:
 
 _PY_LITERAL_RE = re.compile(r":\s*\b(None|True|False)\b")
 _PY_LIT_MAP = {"None": "null", "True": "true", "False": "false"}
+_UNQUOTED_TIME_RE = re.compile(r'(:\s*)(\d{1,2}:\d{2}(?::\d{2})?)(\s*[,}\]\n])')
 
 
 def _salvage_truncated_json(span: str) -> str:
@@ -252,6 +253,7 @@ def parse_json_object_with_lists(raw_text: str) -> Tuple[Dict[str, str], Dict[st
     if not span:
         return {}, {}
     repaired = _TRAILING_COMMA_RE.sub(r"\1", _single_to_double_quotes(span))
+    repaired = _UNQUOTED_TIME_RE.sub(r'\1"\2"\3', repaired)
     repaired_py = _PY_LITERAL_RE.sub(lambda m: f": {_PY_LIT_MAP[m.group(1)]}", repaired)
     salvaged = _salvage_truncated_json(repaired_py)
     candidates = [
